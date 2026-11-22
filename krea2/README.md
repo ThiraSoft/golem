@@ -128,17 +128,16 @@ resolution lost on a face; `ChromaSpread` buys it back.
 
 ## Measured
 
-RX 9070 XT, RADV, 768 × 1024, 8 steps, cfg 1, against ComfyUI on the same card
-(ROCm 7.2, torch 2.11, its `start.sh` flags):
+RX 9070 XT, RADV, 768 × 1024, 8 steps, cfg 1:
 
-| | golem | ComfyUI |
-|---|---:|---:|
-| a DiT step | 1.02 s | 1.89 s |
-| the eight steps | 8.2 s | 15 s |
-| text encoder | 0.36 s | |
-| VAE decode | 0.28 s | |
-| a picture, DiT kept | 8.9 s | |
-| reading the DiT, cold / cached | 14 s / 2.3 s | |
+| | golem |
+|---|---:|
+| a DiT step | 1.02 s |
+| the eight steps | 8.2 s |
+| text encoder | 0.36 s |
+| VAE decode | 0.28 s |
+| a picture, DiT kept | 8.9 s |
+| reading the DiT, cold / cached | 14 s / 2.3 s |
 
 A step at that size is recorded as seven submissions of four blocks: the
 driver allows a submission two seconds before it declares the card hung.
