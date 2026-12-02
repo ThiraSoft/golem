@@ -306,7 +306,7 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 		}
 		progress("load", expert, 2)
 		tl := time.Now()
-		m, err := OpenDiT(p.d, path, plane/4, 512<<20)
+		m, err := OpenDiT(p.d, path, plane/4, ditReserve)
 		if err != nil {
 			return tm, err
 		}
@@ -410,3 +410,9 @@ func (p *Pipeline) Close() {
 		p.d = nil
 	}
 }
+
+// ditReserve is what an expert leaves free on the card beside its blocks and
+// its arena. With half a gigabyte the arena, asked for last, landed partly in
+// system memory in the pipeline (where the VAE's weights are on the card
+// too), and a step at 832 × 480 took 29 s where it takes 18.
+const ditReserve = 1 << 30

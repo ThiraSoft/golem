@@ -20,6 +20,13 @@ func TestStepProfile(t *testing.T) {
 	needFile(t, o.High)
 	T, H, W := 21, 60, 104
 	d := device(t)
+	var early *LoRA
+	if os.Getenv("GOLEM_WAN_LORA_FIRST") != "" {
+		var err error
+		if early, err = OpenLoRA(o.LoRAHigh); err != nil {
+			t.Fatal(err)
+		}
+	}
 	m, err := OpenDiT(d, o.High, T*H*W/4, 512<<20)
 	if err != nil {
 		t.Fatal(err)
@@ -27,7 +34,11 @@ func TestStepProfile(t *testing.T) {
 	defer m.Close()
 	card, host, cb, hb := m.Placement()
 	t.Logf("%d blocks on the card (%d MB), %d in system memory (%d MB)", card, cb>>20, host, hb>>20)
-	if os.Getenv("GOLEM_WAN_LORA") != "" {
+	if early != nil {
+		if err := m.SetLoRA(early, 1); err != nil {
+			t.Fatal(err)
+		}
+	} else if os.Getenv("GOLEM_WAN_LORA") != "" {
 		l, err := OpenLoRA(o.LoRAHigh)
 		if err != nil {
 			t.Fatal(err)
