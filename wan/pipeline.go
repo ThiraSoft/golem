@@ -617,7 +617,27 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 		for j := range rgb {
 			rgb[j] = min(max(rgb[j], 0), 1)
 		}
-		holdColour(rgb, ref, r.HoldColour)
+		// Going on from frames that were held already, the hold starts at
+		// nothing where the clips join and comes up to its strength over a
+		// second: at full strength from the join it would pull the new
+		// frames a second time towards the reference, away from the held
+		// ones before them, which is a jump of its own.
+		hold := r.HoldColour
+		if r.Context != nil {
+			if i < len(known) {
+				hold = 0
+			} else {
+				hold *= float32(1 - math.Exp(-float64(i-len(known)+1)/stepFade))
+			}
+		}
+		var before [3]float32
+		if debugJoin && r.Context != nil && i >= len(known)-1 && i <= len(known)+1 {
+			before = meanRGB(rgb)
+		}
+		holdColour(rgb, ref, hold)
+		if debugJoin && r.Context != nil && i >= len(known)-1 && i <= len(known)+1 {
+			fmt.Fprintf(os.Stderr, "frame %d: before hold %v, after %v, last known %v, step %v, hold %.3f\n", i, before, meanRGB(rgb), meanRGB(known[len(known)-1]), step, hold)
+		}
 		return emit(i, Frame(rgb, r.Width, r.Height))
 	}
 	err = v.Decode(x, T, h, w, func(i int, rgb []float32) error {
@@ -703,6 +723,8 @@ func matchColour(got, want [][]float32) (gain, off [3]float32) {
 	}
 	return gain, off
 }
+
+var debugJoin = os.Getenv("GOLEM_WAN_DEBUG") != ""
 
 // stepFade is how many frames the colour step at a join takes to fade: a
 // second at the model's 16 a second.
