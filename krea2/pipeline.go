@@ -93,12 +93,12 @@ type Timings struct {
 // Pipeline holds the device, the tokenizer, the text encoder in system
 // memory, the VAE, and the DiT while it is kept.
 type Pipeline struct {
-	o     Options
-	d     *vk.Device
-	vocab *bytebpe.Vocab
-	enc   *Encoder
-	dit   *DiT
-	vae   *VAE
+	o        Options
+	d        *vk.Device
+	vocab    *bytebpe.Vocab
+	enc      *Encoder
+	dit      *DiT
+	vae      *VAE
 	loras    map[string]*LoRA // the last ones asked for, by file name
 	combo    *LoRA            // the last several combined
 	comboKey string
