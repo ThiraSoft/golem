@@ -18,7 +18,7 @@ _LLMs, vision, speech, images and decisions. No Python, no cgo. CPU, or GPU with
 
 A golem is inert matter given a voice. That is what these engines do to a file of weights.
 
-**Golem** runs Gemma 4, Qwen3, Qwen3.8, Bonsai 2, Kyutai's speech models, Krea 2 and Laya on your own machine. It is one Go binary of about twelve megabytes, with nothing else to install, and it keeps pace with llama.cpp while doing it.
+**Golem** runs Gemma 4, Qwen3, Qwen3.8, Bonsai 2, Kyutai's speech models, Krea 2, Wan 2.2 and Laya on your own machine. It is one Go binary of about twelve megabytes, with nothing else to install, and it keeps pace with llama.cpp while doing it.
 
 ```bash
 go install github.com/ThiraSoft/golem/cmd/golem-cli@latest
@@ -37,12 +37,18 @@ On one RX 9070 XT, every figure a benchmark in this repository:
 - **Bonsai 2 27B at 46 tokens a second**, and 63 when it drafts.
 - **A Krea 2 picture in 8.9 seconds**, the same picture ComfyUI draws for the same seed.
 - **A FLUX 3 Image Klein picture in 8.0 seconds**, 16 steps (6.0 s at 768 × 1024, 4.4 s at 8 steps), the same picture ComfyUI draws for the same seed (34.1 dB); at the workflows' 4 MP, 2048 × 2048, in 47.9 s, and with four references in 120 s.
+- **A five-second Wan 2.2 video in 131 seconds**, 81 frames at 832 × 480 from a picture and a sentence, the 14B experts in fp8, four steps with lightx2v's LoRAs; each network within half a percent of ComfyUI's own on the same inputs.
 - **A Laya decision in 7.8 ms**, two and a half times faster than the checkpoint's own PyTorch.
 - **A 195-second YuE2 song in 59.7 seconds**, the 7303 score and code tokens yue2.cpp draws in 108.6 s taken a decode step each, then the flow and the decoder; replaying the codes, 23.1 s against 70.3.
 
 <p align="center">
   <img src="assets/krea2-golem.jpg" alt="A clay golem reading a book at a desk beside an old computer terminal, drawn by golem's Krea 2 engine" width="720"><br>
   <sub>Drawn by golem's Krea 2 engine: 1280 × 720, eight steps, 10.4 s on an RX 9070 XT.</sub>
+</p>
+
+<p align="center">
+  <img src="assets/wan-golem.webp" alt="The same clay golem turning a page and looking up, the camera pushing in, made from the picture above by golem's Wan 2.2 engine" width="720"><br>
+  <sub>The same picture set moving by golem's Wan 2.2 engine: "a clay golem reading a book at a desk turns a page and looks up, camera slowly pushes in", 832 × 480, 81 frames, 131 s on an RX 9070 XT.</sub>
 </p>
 
 ## What it does
@@ -54,6 +60,7 @@ On one RX 9070 XT, every figure a benchmark in this repository:
 | **Audio in** | Gemma 4 hears WAV, MP3 and FLAC. Kyutai STT transcribes English and French, live from the microphone |
 | **Audio out** | Kyutai Pocket TTS, 12 shipped models across 6 languages, and voice cloning from 20 seconds of audio |
 | **Images** | Krea 2 (with LoRA) and FLUX 3 Image Klein from ComfyUI's files, multi-reference, the same picture as ComfyUI |
+| **Video** | Wan 2.2 image to video, the 14B experts from ComfyUI's files: a picture and a sentence to five seconds, with lightx2v's four-step LoRAs |
 | **Music** | YuE2, style tags and lyrics to a stereo song at 48 kHz, from yue2.cpp's request JSON and GGUF files |
 | **Decisions** | Laya, the open Jev: a state and typed questions in, calibrated probabilities out, in one encoder pass |
 | **Embeddings** | nomic-embed-text-v2-moe, behind OpenAI's and ollama's endpoints |

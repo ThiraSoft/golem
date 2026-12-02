@@ -1,0 +1,93 @@
+# wan
+
+Wan 2.2's image to video, the way ComfyUI's "Image to Video (Wan 2.2)"
+template makes it: the same six files, the same sampler, the same defaults.
+
+| file, under ComfyUI's `models/` | what it is |
+|---|---|
+| `diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors` | the expert for the first half of the steps, 40 blocks of 5120, fp8 with a scale a tensor |
+| `diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors` | the expert for the second half |
+| `loras/wan2.2_i2v_lightx2v_4steps_lora_v1_{high,low}_noise.safetensors` | lightx2v's four-step LoRAs, rank 64 on every product |
+| `text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors` | umT5-XXL's encoder, and its tokenizer as a tensor of bytes |
+| `vae/wan_2.1_vae.safetensors` | the Wan 2.1 VAE, causal in time |
+
+They are not in this repository. `ref/wan/README.md` says how the fixtures the
+tests compare against are recorded.
+
+```go
+p, err := wan.Open(wan.Default()) // or wan.ComfyUI(dir)
+tm, err := p.Generate(wan.Request{Image: start, Prompt: "the cat turns its head", Seed: 42},
+	func(i int, frame *image.NRGBA) error { return mp4.Write(frame) }, nil)
+```
+
+`cmd/wan` makes one from the command line into an MP4 (through ffmpeg), and
+`golem-server -wan DIR` serves `POST /v1/videos/generations`.
+
+The defaults are the template's: 640 × 640, 81 frames (five seconds at 16 a
+second), shift 5, euler over the simple schedule, four steps with the LoRAs
+and no guidance, the high-noise expert for the first two. `NoLoRA` is the
+template's other half: twenty steps at a guidance of 3.5 with its negative
+prompt.
+
+## The same video
+
+Each network is checked against ComfyUI's float32 forward on the CPU with the
+same inputs (`ref/wan/dump.py`):
+
+| what | rms error |
+|---|---:|
+| the tokens, the template's Chinese negative prompt included | the same ids |
+| umT5's conditioning | 0.02 - 0.07% |
+| one call of an expert, without LoRA | 0.10% (high), 0.13% (low) |
+| one call with the LoRA (ComfyUI's bypass loader) | 0.14 - 0.51% |
+| the VAE: a conditioning video encoded, a clip with motion encoded and decoded | 0.02% |
+| a whole tiny clip, 96 × 64, 9 frames: the frames | 2.8% (about 39 dB) |
+
+The products read their operand as fp16 where ComfyUI on the CPU stays in
+float32; the low-noise expert takes the high one's small part and makes it 2%
+of its last answer.
+
+## Speed
+
+One RX 9070 XT (16 GB), 832 × 480, 81 frames, four steps with the LoRAs,
+from `cmd/wan`:
+
+| stage | time |
+|---|---:|
+| the prompt (umT5, its weights in system memory) | 5.4 s |
+| the conditioning video through the VAE's encoder | 6.7 s |
+| the two experts and their LoRAs read and put on the card | 24.0 s |
+| four steps | 74.0 s (18.5 s each) |
+| 81 frames decoded | 21.1 s |
+| **total** | **131.3 s** |
+
+It was 216 s before four things:
+
+- **An expert does not fit.** 14.3 GB of weights and the 4.4 GB of arena a
+  step at this size wants: 28 of its 40 blocks go on the card and the rest
+  stay in system memory. Read across the bus by the products, a block took
+  1.55 s where one on the card takes 0.44: a product reads its weights again
+  for every band of columns. Copied into slots on the card before it runs
+  (`vk.K2.CopyWeights`, 28 ms a block at 12.5 GB/s), it takes 0.46. A step
+  went from 30.6 to 17.9 s.
+- **The models sit on an NTFS volume** (ntfs3), where a read through the page
+  cache goes at a hundred megabytes a second. Read with O_DIRECT, eight
+  pieces at a time (`direct.go`), an expert loads in 12 s where it took 22,
+  and a LoRA in 1.8 s.
+- **The conditioning video is one frame and eighty grey ones.** The encoder's
+  first two levels look back a bounded number of frames, so past 26 equal
+  frames in a row their answer cannot change: they are skipped, and the
+  latent is the same to the bit (`TestVAESteadyFramesExact`). 12.3 to 5.8 s.
+- **A gigabyte left beside each expert.** With half of one, the arena, asked
+  for last, landed partly in system memory when the VAE's weights were on
+  the card too, and a step took 29 s.
+
+Where a step goes, a block on the card (`TestStepProfile`, 32 760 tokens):
+the attention over every patch of every frame 224 ms (51%, about 98 TFLOPS,
+FLUX 3's kernel), the feed forward 82 ms, the eight other products 110 ms,
+the norms, the rotary position and the cross attention the rest.
+
+The decoder is the next thing: its convolutions run at about 16 TFLOPS,
+gathering their fp32 input a tap at a time (`TestVAEProfile`).
+
+ComfyUI was not timed against it: on this card, with these files, it crashes.
