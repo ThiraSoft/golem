@@ -150,6 +150,9 @@ const (
 	k2Yue2QKRope
 	k2Yue2KVImport
 	k2Yue2Axpy
+	k2WanNorm
+	k2WanGate
+	k2WanT5Attn
 	k2Kernels
 )
 
@@ -405,6 +408,9 @@ var k2Specs = [k2Kernels]struct {
 	k2Yue2QKRope:      {&yue2QKRopeSPIRV, unsafe.Sizeof(K2Yue2QKRope{})},
 	k2Yue2KVImport:    {&yue2KVImportSPIRV, unsafe.Sizeof(k2Yue2KVImportPush{})},
 	k2Yue2Axpy:        {&yue2AxpySPIRV, unsafe.Sizeof(K2Yue2Axpy{})},
+	k2WanNorm:         {&wanNormSPIRV, unsafe.Sizeof(K2WanNorm{})},
+	k2WanGate:         {&wanGateSPIRV, unsafe.Sizeof(K2WanGate{})},
+	k2WanT5Attn:       {&wanT5AttnSPIRV, unsafe.Sizeof(K2WanT5Attn{})},
 }
 
 // NewK2 makes the pipelines, an arena of arenaFloats and a parameter buffer

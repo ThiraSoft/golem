@@ -1,0 +1,62 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// umT5's attention, one query of one head a workgroup: scores q·k with no
+// scale (T5 folds it into its weights), plus the layer's relative position
+// bias, softmax in float32, then the mix of the values. The bias is the
+// layer's table of 32 buckets × heads in the parameters, indexed by the
+// bucket of key - query, which the host tabulated as floats at bucket.
+// A head is 64 wide; at most 512 keys.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) buffer A { float a[]; };
+layout(std430, binding = 2) readonly buffer P { float par[]; };
+
+layout(push_constant) uniform Push {
+    uint q, k, v, o, stride; // token-major, heads side by side
+    uint tokens, heads;
+    uint bias, bucket;       // parameters: [32][heads]; [2·512 - 1] buckets
+} p;
+
+shared float qs[64];
+shared float sc[512];
+shared float red[2];
+
+void main() {
+    uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (wg >= p.tokens * p.heads) return;
+    uint head = wg % p.heads, query = wg / p.heads;
+    uint t = gl_LocalInvocationID.x;
+    qs[t] = a[p.q + query * p.stride + head * 64u + t];
+    barrier();
+    float m = -1e30;
+    for (uint key = t; key < p.tokens; key += 64u) {
+        uint kb = p.k + key * p.stride + head * 64u;
+        float s = 0.0;
+        for (uint d = 0u; d < 64u; d++) s += qs[d] * a[kb + d];
+        uint b = uint(par[p.bucket + key + 511u - query]);
+        s += par[p.bias + b * p.heads + head];
+        sc[key] = s;
+        m = max(m, s);
+    }
+    m = subgroupMax(m);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = m;
+    barrier();
+    m = (gl_NumSubgroups > 1u) ? max(red[0], red[1]) : red[0];
+    barrier();
+    float z = 0.0;
+    for (uint key = t; key < p.tokens; key += 64u) {
+        float e = exp(sc[key] - m);
+        sc[key] = e;
+        z += e;
+    }
+    z = subgroupAdd(z);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = z;
+    barrier();
+    z = (gl_NumSubgroups > 1u) ? red[0] + red[1] : red[0];
+    float acc = 0.0;
+    for (uint key = 0u; key < p.tokens; key++) acc += sc[key] * a[p.v + key * p.stride + head * 64u + t];
+    a[p.o + query * p.stride + head * 64u + t] = acc / z;
+}

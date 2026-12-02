@@ -8,6 +8,7 @@
 //   3  x = x + y
 //   4  x = y
 //   5  x = silu(x)
+//   6  x = gelu(x) · y, tanh form        (umT5's gated feed forward)
 // x and y are strided rows: n entries a row, rows of them.
 //
 // With half set, x is left as it is and the answer goes to dst instead, as
@@ -43,6 +44,9 @@ float f(uint xi, uint yi) {
         v = v + a[yi];
     } else if (p.op == 4u) {
         v = a[yi];
+    } else if (p.op == 6u) {
+        float u = 0.7978845608028654 * (v + 0.044715 * v * v * v);
+        v = 0.5 * v * (1.0 + tanh(clamp(u, -15.0, 15.0))) * a[yi];
     } else {
         v = v / (1.0 + exp(-v));
     }

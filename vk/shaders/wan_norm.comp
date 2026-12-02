@@ -1,0 +1,82 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Wan's LayerNorm, one row a workgroup, in float32: (x - mean) / sqrt(var +
+// eps), then optionally an affine weight and bias from the parameters (the
+// blocks' norm3), then optionally the modulation x·(1 + s) + h, where s and
+// h are each the sum of a vector in the arena (the step's) and one in the
+// parameters (the block's own). With rms set it is an RMS norm instead, no
+// mean taken: the queries' and keys' norm over the whole width.
+//
+// With halves set the answer is fp16, clamped, at dst counted in halves.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) buffer A { float a[]; };
+layout(std430, binding = 2) readonly buffer P { float par[]; };
+layout(std430, binding = 1) buffer AH { uint ah[]; };
+
+layout(push_constant) uniform Push {
+    uint src, srcStride;
+    uint dst, dstStride;
+    uint n, rows;
+    uint weight, bias; // parameters; ~0 for none
+    uint sa, sb;       // scale: arena, parameters; ~0 for none
+    uint ha, hb;       // shift
+    float eps;
+    uint rms;
+    uint halves;
+} p;
+
+shared float red[8];
+
+float wsum(float v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = v;
+    barrier();
+    float s = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) s += red[i];
+    barrier();
+    return s;
+}
+
+float at(uint src, uint i, float mean, float inv) {
+    float v = (a[src + i] - mean) * inv;
+    if (p.weight != ~0u) v *= par[p.weight + i];
+    if (p.bias != ~0u) v += par[p.bias + i];
+    if (p.sa != ~0u) {
+        float s = a[p.sa + i] + par[p.sb + i];
+        float h = a[p.ha + i] + par[p.hb + i];
+        v = v * (1.0 + s) + h;
+    }
+    return v;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row >= p.rows) return;
+    uint t = gl_LocalInvocationID.x;
+    uint src = p.src + row * p.srcStride, dst = p.dst + row * p.dstStride;
+    float mean = 0.0;
+    if (p.rms == 0u) {
+        float s = 0.0;
+        for (uint i = t; i < p.n; i += 256u) s += a[src + i];
+        mean = wsum(s) / float(p.n);
+    }
+    float ss = 0.0;
+    for (uint i = t; i < p.n; i += 256u) {
+        float d = a[src + i] - mean;
+        ss += d * d;
+    }
+    float inv = inversesqrt(wsum(ss) / float(p.n) + p.eps);
+    if (p.halves != 0u) {
+        for (uint i = 2u * t; i < p.n; i += 512u) {
+            vec2 v = clamp(vec2(at(src, i, mean, inv), at(src, i + 1u, mean, inv)), vec2(-65504.0), vec2(65504.0));
+            ah[(dst + i) >> 1] = packFloat2x16(f16vec2(v));
+        }
+        return;
+    }
+    for (uint i = t; i < p.n; i += 256u) a[dst + i] = at(src, i, mean, inv);
+}
