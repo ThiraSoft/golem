@@ -281,9 +281,14 @@ func OpenDiTLoRA(d *vk.Device, path string, maxTokens int, reserve uint64, loraR
 		blockBytes += p.rows * p.cols
 	}
 	free := d.DeviceLocalFree()
+	// The LoRAs go on after the blocks (SetLoRA): their room is kept now,
+	// or at rank 192 (lightx2v's and SVI's) their 1.8 GB of A's and B's
+	// landed in system memory when the card was full, and a step took 29 s
+	// where it takes 19.
+	need := working + reserve + uint64(m.cardBytes) + loraBytes(m.loraRank)
 	room := 0
-	if free > working+reserve+uint64(m.cardBytes) {
-		room = int(free - working - reserve - uint64(m.cardBytes))
+	if free > need {
+		room = int(free - need)
 	}
 	if free == 0 { // no budget extension: trust the card is ours
 		room = 1 << 62
@@ -339,6 +344,13 @@ func (m *DiT) layout(a *arena, N int) {
 	m.patches = a.take(N * ditPatchK)
 	m.out = a.take(N * ditHeadOut)
 	m.loraT = a.take(N * 3 * max(m.loraRank, 32))
+}
+
+// loraBytes is what LoRAs of rank r on every product of every block take
+// on the card: A and B in fp16, the stacks padded as SetLoRA pads them.
+func loraBytes(r int) uint64 {
+	perRank := 8*(ditWidth+ditWidth) + (ditFFN + ditWidth) + (ditWidth + ditFFN)
+	return uint64(ditBlocks*perRank*r) * 2
 }
 
 // ArenaBytes is what an expert's arena takes for a video of tokens patches

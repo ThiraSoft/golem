@@ -29,6 +29,47 @@ and no guidance, the high-noise expert for the first two. `NoLoRA` is the
 template's other half: twenty steps at a guidance of 3.5 with its negative
 prompt.
 
+## Going on: Stable Video Infinity 2.0 Pro
+
+A clip goes on from another the way SVI 2.0 Pro does (`svi.go`, notes in
+`docs/superpowers/specs/2026-12-02-wan-svi-notes.md`): `Request.Latent` hands
+out the clip's last latent frames as the sampler leaves them and the anchor
+(its start image's latent frame); `Request.Motion` takes them back. The new
+clip's conditioning is the anchor, known, the last latent frame, to make,
+and zeros; SVI's LoRAs
+(`loras/SVI_Wan2.2-I2V-A14B_{high,low}_noise_lora_v2.0_pro.safetensors`,
+`epfl-vita/svi-model` on Hugging Face) go on at 1 beside lightx2v's, which go
+down to 0.5 on the high-noise expert as SVI's authors advise. The first five
+frames remake the anchor and the end of the clip before and are not emitted:
+a clip of 81 adds 76. golem-server reads `latent` and answers `b64_latent`.
+
+Against ComfyUI running KJNodes' `WanImageToVideoSVIPro` on the tiny clip:
+the conditioning 0.01%, a call of the high expert 1%, of the low one 5% (not
+explained; the frames still end 2.7% off, as the first clip's 2.8%).
+
+The golem at 832 × 480, three clips of 81 frames, four steps, seed 1234
+(`cmd/wan -extend 2`, measured by `ref/wan/joins.py`: the mean luma
+difference between frames side by side):
+
+| going on from | into the joins | median elsewhere | a clip after the first |
+|---|---:|---:|---:|
+| the last 17 frames as known (before) | 5.11, 5.72 | 2.38 | 130 s |
+| SVI, lightx2v 0.5 / 1 | 3.49, 3.35 | 1.77 | 132 s |
+| SVI, lightx2v 1 / 1 | 3.35, 3.41 | 2.10 | 132 s |
+| SVI, two motion latents | 4.39, 5.85 | 2.07 | 132 s |
+
+With SVI the step at a join is the size of the frames around it (2.7 to 3.4
+after it): the camera keeps pushing in and the golem keeps moving, no stop
+and go. Lightx2v at 1 joins as well and moves a little more, but the
+golem's eyes lose their glow by the third clip; 0.5 keeps them. The colour
+hold still matters: without it the red mean climbs 15.5 levels over three
+clips, with 0.6 it climbs 6.3 (the latent handed on is the sampler's,
+before the hold).
+
+At rank 192 (lightx2v's 64 and SVI's 128) the LoRAs are 1.8 GB on the card:
+an expert now keeps their room before it places its blocks, or they landed
+in system memory when the card was full and a step took 29 s instead of 19.
+
 ## The same video
 
 Each network is checked against ComfyUI's float32 forward on the CPU with the
