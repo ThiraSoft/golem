@@ -71,3 +71,56 @@ func (k *K2) WanT5Attn(r *Recorder, a K2WanT5Attn) {
 	}
 	k.dispatch(r, k2WanT5Attn, -1, int(a.Tokens*a.Heads), unsafe.Pointer(&a))
 }
+
+// Side buffers: storage on the card beside the arena, which no kernel binds
+// and which copies go to and from. The video VAE keeps there the frames its
+// causal convolutions look back on, gigabytes the arena's four could not
+// hold with the frame being worked on.
+
+// NewSide makes a side buffer of bytes on the card, zeroed.
+func (k *K2) NewSide(bytes int) (*Buffer, error) {
+	b, err := k.d.Local(bytes, bufferUsageStorage|bufferUsageTransferSrc|bufferUsageTransferDst)
+	if err != nil {
+		return nil, err
+	}
+	p, err := k.d.Compile(func(r *Recorder) { r.Fill(b, 0) })
+	if err != nil {
+		b.Close()
+		return nil, err
+	}
+	defer p.Close()
+	if err := p.Run(); err != nil {
+		b.Close()
+		return nil, err
+	}
+	return b, nil
+}
+
+// ToSide records a copy of n floats from the arena at arenaAt to the side
+// buffer at sideAt (both in floats), then a barrier.
+func (k *K2) ToSide(r *Recorder, side *Buffer, sideAt, arenaAt, n uint32) {
+	region := bufferCopy{srcOffset: 4 * uint64(arenaAt), dstOffset: 4 * uint64(sideAt), size: 4 * uint64(n)}
+	vkCmdCopyBuffer(r.cb, k.arena.handle, side.handle, 1, &region)
+	r.Barrier()
+}
+
+// FromSide records a copy of n floats from the side buffer at sideAt to the
+// arena at arenaAt, then a barrier.
+func (k *K2) FromSide(r *Recorder, side *Buffer, sideAt, arenaAt, n uint32) {
+	region := bufferCopy{srcOffset: 4 * uint64(sideAt), dstOffset: 4 * uint64(arenaAt), size: 4 * uint64(n)}
+	vkCmdCopyBuffer(r.cb, side.handle, k.arena.handle, 1, &region)
+	r.Barrier()
+}
+
+// SideToSide records a copy of n floats inside side buffers.
+func (k *K2) SideToSide(r *Recorder, dst *Buffer, dstAt uint32, src *Buffer, srcAt, n uint32) {
+	region := bufferCopy{srcOffset: 4 * uint64(srcAt), dstOffset: 4 * uint64(dstAt), size: 4 * uint64(n)}
+	vkCmdCopyBuffer(r.cb, src.handle, dst.handle, 1, &region)
+	r.Barrier()
+}
+
+// ZeroSide records a fill of a side buffer with zeros.
+func (k *K2) ZeroSide(r *Recorder, side *Buffer) {
+	r.Fill(side, 0)
+	r.Barrier()
+}
