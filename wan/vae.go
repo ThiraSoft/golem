@@ -26,6 +26,8 @@ package wan
 import (
 	"fmt"
 	"math"
+	"strings"
+	"time"
 
 	"github.com/ThiraSoft/golem/vk"
 )
@@ -89,6 +91,9 @@ type VAE struct {
 	hand       [3]uint32 // frames handed between the encoder's levels
 	attn       uint32    // the attention's q, k, v and answer
 	programs   map[string]*vk.Program
+	// times, in the profile tests, gets each program's wall time by name.
+	times    map[string]time.Duration
+	timeline *vk.Timeline
 }
 
 // OpenVAE reads the VAE for frames of up to height × width pixels, both
@@ -305,6 +310,7 @@ func (v *VAE) conv2d(r *vk.Recorder, c *vconv, w int, h, wd, x, y, residual, bia
 	}
 	v.k.Conv(r, c.w[w], vk.K2Conv{Outputs: c.outs, Inputs: c.ins, H: h, W: wd, Taps: c.taps, KStride: c.row,
 		X: x, Y: y, Bias: bias, Residual: residual, Up: u, Down: dn})
+	v.timeline.Stamp(r, fmt.Sprintf("conv %d>%d %dx%d", c.ins, c.outs, h, wd))
 }
 
 // causal records a convolution at one frame: in is its input frame, out its
@@ -320,6 +326,7 @@ func (v *VAE) causal(r *vk.Recorder, c *vconv, h, w, in, out, skip uint32) {
 	v.k.FromSide(r, c.side, n, v.stage[1], n)
 	v.k.SideToSide(r, c.side, 0, c.side, n, n)
 	v.k.ToSide(r, c.side, n, in, n)
+	v.timeline.Stamp(r, "history copies")
 	v.conv2d(r, c, 0, h, w, v.stage[0], out, skip, vk.K2None, false, false)
 	v.conv2d(r, c, 1, h, w, v.stage[1], out, out, vk.K2None, false, false)
 	v.conv2d(r, c, 2, h, w, in, out, out, c.bias, false, false)
@@ -339,6 +346,7 @@ func (v *VAE) norm(r *vk.Recorder, src, dst, c, h, w, gamma uint32, silu bool) {
 		s = 1
 	}
 	v.k.Pix(r, vk.K2Pix{Src: src, Dst: dst, C: c, H: h, W: w, Gamma: gamma, SiLU: s, Op: vk.K2ChanNorm})
+	v.timeline.Stamp(r, "norm")
 }
 
 // residual records a residual block on the frame in b[0]; the returned order
@@ -390,7 +398,12 @@ func (v *VAE) run(key string, record func(r *vk.Recorder)) error {
 	if err != nil {
 		return err
 	}
-	return p.Run()
+	start := time.Now()
+	err = p.Run()
+	if v.times != nil {
+		v.times[strings.TrimRight(key, "0123456789x/")] += time.Since(start)
+	}
+	return err
 }
 
 func (v *VAE) decoderConvs() []*vconv {
@@ -637,14 +650,12 @@ func (v *VAE) Encode(frames [][]float32, height, width int) ([]float32, error) {
 		nOut++
 		return nil
 	}
+	same := 0 // frames in a row equal to the one before
 	for f := 0; f < F; f++ {
-		for i := 0; i < int(P); i++ {
-			for c := 0; c < 3; c++ {
-				planes[c*int(P)+i] = 2*frames[f][3*i+c] - 1
-			}
-		}
-		if err := v.k.Write(int(v.inE), planes); err != nil {
-			return nil, err
+		if f > 0 && sameFrame(frames[f], frames[f-1]) {
+			same++
+		} else {
+			same = 0
 		}
 		// Full size to a quarter, and the first downsampler in time.
 		mode := "emit"
@@ -655,7 +666,25 @@ func (v *VAE) Encode(frames [][]float32, height, width int) ([]float32, error) {
 			mode = "keep"
 		}
 		n2++
-		if err := v.run("e12"+size+mode, func(r *vk.Recorder) {
+		// The first two levels look back a bounded number of frames: past
+		// steadyFrames equal ones, every one of their histories holds what
+		// this frame would put there and their answer is the one already
+		// handed on, to the bit. A conditioning video is one frame then
+		// grey ones.
+		steady := same >= steadyFrames && !noSteady
+		if !steady {
+			for i := 0; i < int(P); i++ {
+				for c := 0; c < 3; c++ {
+					planes[c*int(P)+i] = 2*frames[f][3*i+c] - 1
+				}
+			}
+			if err := v.k.Write(int(v.inE), planes); err != nil {
+				return nil, err
+			}
+		}
+		if steady {
+			// Nothing to run.
+		} else if err := v.run("e12"+size+mode, func(r *vk.Recorder) {
 			b := v.bufs
 			v.causal(r, v.eConv1, H, W, v.inE, b[0], vk.K2None)
 			b = v.residual(r, b, v.eDowns[0].(vres), H, W)
@@ -722,6 +751,33 @@ func (v *VAE) Encode(frames [][]float32, height, width int) ([]float32, error) {
 		return nil, fmt.Errorf("wan: encoded %d latent frames, want %d", nOut, T)
 	}
 	return latent, nil
+}
+
+// steadyFrames is how many equal frames in a row the encoder's first two
+// levels need before their answer stops changing. Counting their causal
+// convolutions (nine, two frames back each) and the time downsampler's two
+// gives 21, and 21 is not enough: TestVAESteadyFramesExact finds the latent
+// changed at 21 and the same to the bit from 24. The count misses something;
+// 26 leaves room.
+const steadyFrames = 26
+
+// noSteady turns the skipping off, for the test that it changes nothing.
+var noSteady bool
+
+// sameFrame says whether two frames hold the same values.
+func sameFrame(a, b []float32) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) > 0 && &a[0] == &b[0] {
+		return true
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // Trim gives the VAE's working memory and histories back to the card.

@@ -117,3 +117,79 @@ func TestLoadTime(t *testing.T) {
 		m.Close()
 	}
 }
+
+// TestVAEProfile times the encoder on a conditioning video and the decoder
+// on a latent, at 832 × 480 and 81 frames.
+func TestVAEProfile(t *testing.T) {
+	if os.Getenv("GOLEM_WAN_PROFILE") == "" {
+		t.Skip("GOLEM_WAN_PROFILE=1 to run")
+	}
+	o := Default()
+	H, W, F := 480, 832, 81
+	v, err := OpenVAE(device(t), o.VAE, H, W)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	frames := make([][]float32, F)
+	grey := make([]float32, 3*H*W)
+	for i := range grey {
+		grey[i] = 0.5
+	}
+	for i := range frames {
+		frames[i] = grey
+	}
+	v.times = map[string]time.Duration{}
+	start := time.Now()
+	lat, err := v.Encode(frames, H, W)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("encode %v: %v", time.Since(start), v.times)
+	v.times = map[string]time.Duration{}
+	start = time.Now()
+	if err := v.Decode(lat, 21, H/8, W/8, func(int, []float32) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("decode %v: %v", time.Since(start), v.times)
+
+	// One frame of the decoder's top two levels, step by step.
+	tl, err := v.k.Device().NewTimeline(512)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tl.Close()
+	b := v.bufs
+	p, err := v.k.Compile(func(r *vk.Recorder) {
+		tl.Reset(r)
+		v.timeline = tl
+		tl.Stamp(r, "start")
+		h, w := uint32(H/2), uint32(W/2)
+		v.conv2d(r, v.dUps[7].(*vconv), 0, h, w, v.outB, b[0], vk.K2None, v.dUps[7].(*vconv).bias, true, false)
+		for i := 8; i < 11; i++ {
+			b = v.residual(r, b, v.dUps[i].(vres), h, w)
+		}
+		h, w = uint32(H), uint32(W)
+		v.conv2d(r, v.dUps[11].(*vconv), 0, h, w, b[0], b[1], vk.K2None, v.dUps[11].(*vconv).bias, true, false)
+		b = [3]uint32{b[1], b[0], b[2]}
+		for i := 12; i < 15; i++ {
+			b = v.residual(r, b, v.dUps[i].(vres), h, w)
+		}
+		v.norm(r, b[0], b[1], 96, h, w, v.dHeadGamma, true)
+		v.causal(r, v.dHead, h, w, b[1], b[2], vk.K2None)
+		v.timeline = nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	start = time.Now()
+	if err := p.Run(); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := tl.Report(time.Since(start))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("top two levels, one frame:\n%s", rep)
+}

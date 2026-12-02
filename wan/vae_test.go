@@ -52,3 +52,55 @@ func TestVAEMatchesComfyUI(t *testing.T) {
 	t.Logf("decode %v", time.Since(start))
 	compareRMS(t, "wave frames", got, want, 0.01)
 }
+
+// The encoder skips its first two levels past a run of equal frames; the
+// latent must be, to the bit, the one it gives running them.
+func TestVAESteadyFramesExact(t *testing.T) {
+	o := Default()
+	needFile(t, o.VAE)
+	H, W, F := 64, 96, 61
+	v, err := OpenVAE(device(t), o.VAE, H, W)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	frames := make([][]float32, F)
+	first := make([]float32, 3*H*W)
+	for i := range first {
+		first[i] = float32(i%97) / 97
+	}
+	frames[0] = first
+	for i := 1; i < F; i++ {
+		g := make([]float32, 3*H*W)
+		for j := range g {
+			g[j] = 0.5
+		}
+		frames[i] = g
+	}
+	noSteady = true
+	again, err := v.Encode(frames, H, W)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noSteady = false
+	skipped, err := v.Encode(frames, H, W)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noSteady = true
+	defer func() { noSteady = false }()
+	full, err := v.Encode(frames, H, W)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range full {
+		if full[i] != again[i] {
+			t.Fatalf("not deterministic: value %d: %g then %g", i, again[i], full[i])
+		}
+	}
+	for i := range full {
+		if full[i] != skipped[i] {
+			t.Fatalf("value %d: %g skipping, %g not", i, skipped[i], full[i])
+		}
+	}
+}

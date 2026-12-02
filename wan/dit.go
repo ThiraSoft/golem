@@ -110,7 +110,7 @@ type DiT struct {
 	timeline *vk.Timeline
 	// partTimes, when not nil, gets each part's wall time of a call.
 	partTimes []time.Duration
-	ropeKey  [3]int
+	ropeKey   [3]int
 }
 
 type progKey struct {
