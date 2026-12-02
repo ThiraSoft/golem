@@ -141,6 +141,11 @@ func OpenEncoder(d *vk.Device, path string) (*Encoder, error) {
 	if e.k, err = vk.NewK2(d, a.n, par.data); err != nil {
 		return fail(err)
 	}
+	dr, err := newDirectReader(ck.m)
+	if err != nil {
+		return fail(err)
+	}
+	defer dr.close()
 	shapes := [7][2]int{{encWidth, encWidth}, {encWidth, encWidth}, {encWidth, encWidth}, {encWidth, encWidth},
 		{encFFN, encWidth}, {encFFN, encWidth}, {encWidth, encFFN}}
 	for i := range e.layers {
@@ -152,7 +157,11 @@ func OpenEncoder(d *vk.Device, path string) (*Encoder, error) {
 			if err != nil {
 				return fail(err)
 			}
-			if *handles[j], err = e.k.AddHostWeights(t.Raw); err != nil {
+			raw, err := dr.read(t)
+			if err != nil {
+				return fail(err)
+			}
+			if *handles[j], err = e.k.AddHostWeights(raw); err != nil {
 				return fail(err)
 			}
 		}

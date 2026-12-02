@@ -74,6 +74,22 @@ func OpenLoRA(path string) (*LoRA, error) {
 		tt := t
 		*slot = &tt
 	}
+	// On this machine's NTFS volume the mmap reads at a hundred megabytes
+	// a second (direct.go): the matrices come through direct reads.
+	dr, err := newDirectReader(m)
+	if err != nil {
+		return nil, err
+	}
+	defer dr.close()
+	direct := func(t *tensors.Tensor) ([]float32, error) {
+		raw, err := dr.read(*t)
+		if err != nil {
+			return nil, err
+		}
+		tt := *t
+		tt.Raw = raw
+		return floats(tt)
+	}
 	for target, p := range found {
 		if p.a == nil || p.b == nil {
 			return nil, fmt.Errorf("wan: LoRA %s: %s has one of its two matrices", path, target)
@@ -86,10 +102,10 @@ func OpenLoRA(path string) (*LoRA, error) {
 			return nil, fmt.Errorf("wan: LoRA %s: rank %d, this reads multiples of 32 up to 64", path, r)
 		}
 		d := &loraDelta{out: p.b.Shape[0], in: p.a.Shape[1], rank: r, alpha: 1}
-		if d.a, err = floats(*p.a); err != nil {
+		if d.a, err = direct(p.a); err != nil {
 			return nil, err
 		}
-		if d.b, err = floats(*p.b); err != nil {
+		if d.b, err = direct(p.b); err != nil {
 			return nil, err
 		}
 		if p.alpha != nil {
