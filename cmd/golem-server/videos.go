@@ -36,8 +36,8 @@ type videoRequest struct {
 	// video this one continues; Image is then not needed.
 	Context []string `json:"context"`
 	// Loras are Wan LoRAs on top of lightx2v's, {high, low, strength}.
-	Loras []wan.LoRAUse `json:"loras"`
-	Stream         bool     `json:"stream"`
+	Loras  []wan.LoRAUse `json:"loras"`
+	Stream bool          `json:"stream"`
 }
 
 type videoMaker struct {
