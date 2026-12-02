@@ -162,3 +162,12 @@ func (k *K2) CopyWeights(r *Recorder, dst, src int) {
 	vkCmdCopyBuffer(r.cb, s.handle, d.handle, 1, &region)
 	r.Barrier()
 }
+
+// SetParams writes floats into the parameter buffer at an offset in floats:
+// a LoRA that changes biases and norm weights changes them there.
+func (k *K2) SetParams(at int, data []float32) error {
+	if len(data) == 0 {
+		return nil
+	}
+	return k.d.CopyInto(k.params, at*4, floatBytes(data))
+}

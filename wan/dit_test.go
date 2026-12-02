@@ -1,6 +1,9 @@
 package wan
 
 import (
+	"math"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -112,5 +115,116 @@ func TestDiTLoRAMatchesComfyUI(t *testing.T) {
 				compareRMS(t, call+"out", out, f.read(t, call+"out"), 0.02)
 			}
 		})
+	}
+}
+
+func TestMaxTokens(t *testing.T) {
+	n := MaxTokens(LightRank)
+	t.Logf("an expert's arena holds %d tokens: 832 × 480 up to %d frames, 1280 × 720 up to %d", n,
+		1+4*(n/(60*104/4)-1), 1+4*(n/(90*160/4)-1))
+	if ArenaBytes(n, LightRank) >= 1<<32 || ArenaBytes(n+1, LightRank) < 1<<32 {
+		t.Fatal("not the largest")
+	}
+}
+
+// Combine's change is the sum of each LoRA's at its strength.
+func TestCombineAddsTheChanges(t *testing.T) {
+	mk := func(name string, rank int, alpha float32, seed float32) *LoRA {
+		d := &loraDelta{out: 3, in: 4, rank: rank, alpha: alpha, a: make([]float32, rank*4), b: make([]float32, 3*rank)}
+		for i := range d.a {
+			d.a[i] = seed + float32(i)/8
+		}
+		for i := range d.b {
+			d.b[i] = seed - float32(i)/16
+		}
+		return &LoRA{Name: name, deltas: map[string]*loraDelta{"w": d}}
+	}
+	change := func(d *loraDelta, s float32) []float64 {
+		out := make([]float64, d.out*d.in)
+		for o := 0; o < d.out; o++ {
+			for i := 0; i < d.in; i++ {
+				for r := 0; r < d.rank; r++ {
+					out[o*d.in+i] += float64(s * d.alpha * d.b[o*d.rank+r] * d.a[r*d.in+i])
+				}
+			}
+		}
+		return out
+	}
+	a, b := mk("a", 64, 1, 0.25), mk("b", 32, 0.5, -0.5)
+	c, err := Combine([]*LoRA{a, b}, []float32{1, 0.75})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := change(c.deltas["w"], 1)
+	wa, wb := change(a.deltas["w"], 1), change(b.deltas["w"], 0.75)
+	for i := range got {
+		if d := got[i] - (wa[i] + wb[i]); d > 1e-3 || d < -1e-3 {
+			t.Fatalf("entry %d: %g, want %g", i, got[i], wa[i]+wb[i])
+		}
+	}
+	if c.Rank() != 96 {
+		t.Errorf("rank %d, want 96", c.Rank())
+	}
+}
+
+// A LoRA of the kind people train on Wan 2.2: rank 30, with changes to the
+// biases and the norms beside its matrices, on the embeddings and the head
+// as well as the blocks. GOLEM_WAN_EXTRA_LORA names one in ComfyUI's loras.
+func TestExtraLoRA(t *testing.T) {
+	name := os.Getenv("GOLEM_WAN_EXTRA_LORA")
+	if name == "" {
+		t.Skip("GOLEM_WAN_EXTRA_LORA=file to run")
+	}
+	f := loadFixtures(t)
+	o := Default()
+	l, err := OpenLoRA(filepath.Join(o.LoRAs, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%s: %d products, %d small tensors, rank %d", l.Name, len(l.deltas), len(l.diffs), l.Rank())
+	light, err := OpenLoRA(o.LoRAHigh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := Combine([]*LoRA{light, l}, []float32{1, 0.8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh := f.shape(t, "i2v/high/call0/x")
+	T, H, W := sh[1], sh[2], sh[3]
+	m, err := OpenDiTLoRA(device(t), o.High, T*H*W/4, 1<<30, c.Rank())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if err := m.SetText(f.read(t, "i2v/high/call0/ctx")); err != nil {
+		t.Fatal(err)
+	}
+	x, ts := f.read(t, "i2v/high/call0/x"), f.read(t, "i2v/high/call0/t")[0]
+	call := func(l *LoRA) []float32 {
+		if err := m.SetLoRA(l, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.SetText(f.read(t, "i2v/high/call0/ctx")); err != nil {
+			t.Fatal(err)
+		}
+		out, err := m.Call(x, T, H, W, ts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	both := call(c)
+	alone := call(light)
+	again := call(c)
+	for i := range both {
+		if math.IsNaN(float64(both[i])) {
+			t.Fatal("NaN")
+		}
+	}
+	t.Logf("the extra LoRA moves the answer by %.2f%% (rms); put on again, %.4f%%", rmsError(both, alone)*100, rmsError(again, both)*100)
+	compareRMS(t, "lightx2v alone against ComfyUI", alone, f.read(t, "i2v/high/call0/out"), 0.02)
+	if rmsError(again, both) > 1e-6 {
+		t.Error("taking a LoRA off does not give the parameters back")
 	}
 }

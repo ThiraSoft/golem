@@ -20,6 +20,7 @@ func comfyDir() string {
 type Options struct {
 	High, Low         string // the two experts, fp8 with a scale a tensor
 	LoRAHigh, LoRALow string // lightx2v's four-step LoRAs; "" for none
+	LoRAs             string // the directory a request's LoRAs are named in
 	Encoder           string // umT5-XXL, fp8 with a scale a tensor
 	VAE               string // the Wan 2.1 VAE
 	// Keep leaves the experts' host copies mapped between videos.
@@ -35,6 +36,7 @@ func ComfyUI(dir string) Options {
 		Low:      filepath.Join(m, "diffusion_models", "wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors"),
 		LoRAHigh: filepath.Join(m, "loras", "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors"),
 		LoRALow:  filepath.Join(m, "loras", "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors"),
+		LoRAs:    filepath.Join(m, "loras"),
 		Encoder:  filepath.Join(m, "text_encoders", "umt5_xxl_fp8_e4m3fn_scaled.safetensors"),
 		VAE:      filepath.Join(m, "vae", "wan_2.1_vae.safetensors"),
 	}

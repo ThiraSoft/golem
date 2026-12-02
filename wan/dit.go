@@ -88,6 +88,7 @@ type DiT struct {
 	k         *vk.K2
 	ck        *checkpoint
 	maxTokens int
+	loraRank  int // the room t has, in rows of a product
 
 	blocks               [ditBlocks]ditBlock
 	patch, text0, text2  product
@@ -103,7 +104,12 @@ type DiT struct {
 	ctx, ctxE, ctxT, tsin, temb, tA, e0    uint32
 	patches, out, loraT                    uint32
 
-	lora     *loraState
+	lora *loraState
+	// paramAt is where each small tensor sits in the parameters, and base
+	// the parameters as the checkpoint has them, which a LoRA's changes to
+	// biases and norms are added to.
+	paramAt  map[string]paramVec
+	base     []float32
 	programs map[progKey]*vk.Program
 	// timeline, in the profile tests, gets a stamp after each step of a
 	// block, named for what it was.
@@ -112,6 +118,8 @@ type DiT struct {
 	partTimes []time.Duration
 	ropeKey   [3]int
 }
+
+type paramVec struct{ at, n int }
 
 type progKey struct {
 	part      int // -1 the head, 0..39 a block, 40 the tail, 41 the text
@@ -124,6 +132,16 @@ type progKey struct {
 // room for them and the arena with reserve bytes to spare, and in system
 // memory after that.
 func OpenDiT(d *vk.Device, path string, maxTokens int, reserve uint64) (*DiT, error) {
+	return OpenDiTLoRA(d, path, maxTokens, reserve, LightRank)
+}
+
+// LightRank is lightx2v's LoRAs' rank, what an expert keeps room for by
+// default.
+const LightRank = 64
+
+// OpenDiTLoRA is OpenDiT with room for LoRAs of up to loraRank, all of them
+// together (Combine adds the ranks up).
+func OpenDiTLoRA(d *vk.Device, path string, maxTokens int, reserve uint64, loraRank int) (*DiT, error) {
 	if maxTokens < 1 {
 		return nil, fmt.Errorf("wan: a DiT for %d tokens", maxTokens)
 	}
@@ -131,12 +149,13 @@ func OpenDiT(d *vk.Device, path string, maxTokens int, reserve uint64) (*DiT, er
 	if err != nil {
 		return nil, err
 	}
-	m := &DiT{ck: ck, maxTokens: maxTokens, products: map[string]*product{}, programs: map[progKey]*vk.Program{}}
+	m := &DiT{ck: ck, maxTokens: maxTokens, loraRank: max(loraRank, 0), products: map[string]*product{}, programs: map[progKey]*vk.Program{}}
 	fail := func(err error) (*DiT, error) {
 		m.Close()
 		return nil, err
 	}
 	var par params
+	m.paramAt = map[string]paramVec{}
 	vec := func(name string, n int) uint32 {
 		if err != nil {
 			return 0
@@ -145,7 +164,9 @@ func OpenDiT(d *vk.Device, path string, maxTokens int, reserve uint64) (*DiT, er
 		if v, err = ck.floats(name, n); err != nil {
 			return 0
 		}
-		return par.add(v)
+		at := par.add(v)
+		m.paramAt[name] = paramVec{int(at), n}
+		return at
 	}
 	prod := func(name string, rows, cols int) product {
 		p := product{name: name, rows: rows, cols: cols, fp8: true, scale: 1}
@@ -195,31 +216,17 @@ func OpenDiT(d *vk.Device, path string, maxTokens int, reserve uint64) (*DiT, er
 
 	var a arena
 	N := maxTokens
-	m.nh = a.take(N * ditWidth / 2)
-	m.ffH = a.take(ffnChunk * ditFFN / 2)
-	m.x = a.take(N * ditWidth)
-	m.q = a.take(N * ditWidth)
-	m.kb = a.take(max(N, TextLen) * ditWidth)
-	m.vb = a.take(max(N, TextLen) * ditWidth)
-	m.att = a.take(N * ditWidth)
-	m.ffY = a.take(ffnChunk * ditFFN)
-	m.table = a.take(N * ditHeadDim)
-	m.ctx = a.take(TextLen * ditTextIn)
-	m.ctxE = a.take(TextLen * ditWidth)
-	m.ctxT = a.take(TextLen * ditWidth)
-	m.tsin = a.take(ditTDim)
-	m.temb = a.take(ditWidth)
-	m.tA = a.take(ditWidth)
-	m.e0 = a.take(6 * ditWidth)
-	m.patches = a.take(N * ditPatchK)
-	m.out = a.take(N * ditHeadOut)
-	m.loraT = a.take(N * loraMaxGroup)
+	m.layout(&a, N)
+	if a.n == 0 {
+		return fail(fmt.Errorf("wan: no arena"))
+	}
 	if uint64(a.n)*4 >= 1<<32 {
 		return fail(fmt.Errorf("wan: a DiT arena for %d tokens is %d bytes, past the 4 GiB one storage buffer holds", N, uint64(a.n)*4))
 	}
 	if m.k, err = vk.NewK2(d, a.n, par.data); err != nil {
 		return fail(err)
 	}
+	m.base = par.data
 	m.k.ReserveAttention(max(N, TextLen), ditHeads)
 	working := uint64(a.n)*4 + uint64(m.k.KVBytes())
 
@@ -309,6 +316,53 @@ func OpenDiT(d *vk.Device, path string, maxTokens int, reserve uint64) (*DiT, er
 		}
 	}
 	return m, nil
+}
+
+// layout places the arena's buffers for N tokens.
+func (m *DiT) layout(a *arena, N int) {
+	m.nh = a.take(N * ditWidth / 2)
+	m.ffH = a.take(ffnChunk * ditFFN / 2)
+	m.x = a.take(N * ditWidth)
+	m.q = a.take(N * ditWidth)
+	m.kb = a.take(max(N, TextLen) * ditWidth)
+	m.vb = a.take(max(N, TextLen) * ditWidth)
+	m.att = a.take(N * ditWidth)
+	m.ffY = a.take(ffnChunk * ditFFN)
+	m.table = a.take(N * ditHeadDim)
+	m.ctx = a.take(TextLen * ditTextIn)
+	m.ctxE = a.take(TextLen * ditWidth)
+	m.ctxT = a.take(TextLen * ditWidth)
+	m.tsin = a.take(ditTDim)
+	m.temb = a.take(ditWidth)
+	m.tA = a.take(ditWidth)
+	m.e0 = a.take(6 * ditWidth)
+	m.patches = a.take(N * ditPatchK)
+	m.out = a.take(N * ditHeadOut)
+	m.loraT = a.take(N * 3 * max(m.loraRank, 32))
+}
+
+// ArenaBytes is what an expert's arena takes for a video of tokens patches
+// (T·H·W/4 of a T × H × W latent): it has to stay under the 4 GiB one
+// storage buffer holds.
+func ArenaBytes(tokens, loraRank int) uint64 {
+	var a arena
+	(&DiT{loraRank: loraRank}).layout(&a, tokens)
+	return uint64(a.n) * 4
+}
+
+// MaxTokens is the most patches an expert's arena holds with LoRAs of
+// loraRank in all.
+func MaxTokens(loraRank int) int {
+	lo, hi := 1, 1<<20
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if ArenaBytes(mid, loraRank) < 1<<32 {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return lo
 }
 
 func (b *ditBlock) all() []*product {

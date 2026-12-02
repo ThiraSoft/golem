@@ -22,9 +22,6 @@ import (
 	"github.com/ThiraSoft/golem/vk"
 )
 
-// loraMaxGroup bounds a stack's rows: three products of rank 64.
-const loraMaxGroup = 3 * 64
-
 type loraDelta struct {
 	out, in, rank int
 	a, b          []float32
@@ -35,6 +32,9 @@ type loraDelta struct {
 type LoRA struct {
 	Name   string
 	deltas map[string]*loraDelta // by product name, "blocks.0.self_attn.q"
+	// diffs are changes to the small tensors, added as they are: a bias
+	// (diff_b) or a norm's weight (diff), by the tensor's name.
+	diffs map[string][]float32
 }
 
 // OpenLoRA reads kohya's lora_down / lora_up / alpha, named after the
@@ -46,7 +46,7 @@ func OpenLoRA(path string) (*LoRA, error) {
 		return nil, fmt.Errorf("wan: LoRA %s: %w", path, err)
 	}
 	defer m.Close()
-	l := &LoRA{Name: strings.TrimSuffix(filepath.Base(path), ".safetensors"), deltas: map[string]*loraDelta{}}
+	l := &LoRA{Name: strings.TrimSuffix(filepath.Base(path), ".safetensors"), deltas: map[string]*loraDelta{}, diffs: map[string][]float32{}}
 	type parts struct{ a, b, alpha *tensors.Tensor }
 	found := map[string]*parts{}
 	for _, name := range m.Names() {
@@ -55,6 +55,21 @@ func OpenLoRA(path string) (*LoRA, error) {
 			return nil, err
 		}
 		key := strings.TrimPrefix(name, "diffusion_model.")
+		if strings.HasSuffix(key, ".diff_b") || strings.HasSuffix(key, ".diff") {
+			if len(t.Shape) != 1 {
+				return nil, fmt.Errorf("wan: LoRA %s: %s changes a whole matrix, which this does not read", path, name)
+			}
+			v, err := floats(t)
+			if err != nil {
+				return nil, err
+			}
+			if base, ok := strings.CutSuffix(key, ".diff_b"); ok {
+				l.diffs[base+".bias"] = v
+			} else {
+				l.diffs[strings.TrimSuffix(key, ".diff")+".weight"] = v
+			}
+			continue
+		}
 		var target string
 		var slot **tensors.Tensor
 		for _, s := range []struct {
@@ -100,15 +115,26 @@ func OpenLoRA(path string) (*LoRA, error) {
 			return nil, fmt.Errorf("wan: LoRA %s: %s is %v by %v", path, target, p.b.Shape, p.a.Shape)
 		}
 		r := p.a.Shape[0]
-		if r%32 != 0 || r > 64 {
-			return nil, fmt.Errorf("wan: LoRA %s: rank %d, this reads multiples of 32 up to 64", path, r)
+		if r > 256 {
+			return nil, fmt.Errorf("wan: LoRA %s: rank %d, this reads up to 256", path, r)
 		}
-		d := &loraDelta{out: p.b.Shape[0], in: p.a.Shape[1], rank: r, alpha: 1}
-		if d.a, err = direct(p.a); err != nil {
+		// The products step through a rank 32 at a time: a rank of 30 is
+		// padded with zeros, rows of A and columns of B.
+		pad := (r + 31) / 32 * 32
+		d := &loraDelta{out: p.b.Shape[0], in: p.a.Shape[1], rank: pad, alpha: 1}
+		a, err := direct(p.a)
+		if err != nil {
 			return nil, err
 		}
-		if d.b, err = direct(p.b); err != nil {
+		b, err := direct(p.b)
+		if err != nil {
 			return nil, err
+		}
+		d.a = make([]float32, pad*d.in)
+		copy(d.a, a)
+		d.b = make([]float32, d.out*pad)
+		for o := 0; o < d.out; o++ {
+			copy(d.b[o*pad:o*pad+r], b[o*r:(o+1)*r])
 		}
 		if p.alpha != nil {
 			var v float64
@@ -126,7 +152,7 @@ func OpenLoRA(path string) (*LoRA, error) {
 		}
 		l.deltas[target] = d
 	}
-	if len(l.deltas) == 0 {
+	if len(l.deltas) == 0 && len(l.diffs) == 0 {
 		return nil, fmt.Errorf("wan: LoRA %s changes nothing", path)
 	}
 	return l, nil
@@ -169,9 +195,15 @@ func (m *DiT) SetLoRA(l *LoRA, strength float32) error {
 	epoch := m.loraEpoch() + 1
 	m.forget()
 	m.dropLoRA()
+	if err := m.setDiffs(nil, 0); err != nil {
+		return err
+	}
 	if l == nil {
 		m.lora = &loraState{epoch: epoch}
 		return nil
+	}
+	if err := m.setDiffs(l, strength); err != nil {
+		return err
 	}
 	for name, d := range l.deltas {
 		p, ok := m.products[name]
@@ -203,9 +235,13 @@ func (m *DiT) SetLoRA(l *LoRA, strength float32) error {
 		mult float32
 	}
 	var bfills []bfill
+	groups := [][]*product{{&m.text0}, {&m.text2}, {&m.time0}, {&m.time2}, {&m.tproj}, {&m.head}}
 	for i := range m.blocks {
 		b := &m.blocks[i]
-		for _, g := range [][]*product{{&b.sq, &b.sk, &b.sv}, {&b.ck, &b.cv}, {&b.so}, {&b.cq}, {&b.co}, {&b.f0}, {&b.f2}} {
+		groups = append(groups, [][]*product{{&b.sq, &b.sk, &b.sv}, {&b.ck, &b.cv}, {&b.so}, {&b.cq}, {&b.co}, {&b.f0}, {&b.f2}}...)
+	}
+	{
+		for _, g := range groups {
 			var sa stackA
 			rows, size := 0, 0
 			for _, p := range g {
@@ -231,6 +267,9 @@ func (m *DiT) SetLoRA(l *LoRA, strength float32) error {
 				rows += d.rank
 				sa.ons = append(sa.ons, lo)
 				st.on[p] = lo
+			}
+			if rows > 3*m.loraRank {
+				return fmt.Errorf("wan: LoRA %s stacks %d rows on %s, past the %d this expert was opened for", l.Name, rows, g[0].name, 3*m.loraRank)
 			}
 			for _, lo := range sa.ons {
 				lo.rows = uint32(rows)
@@ -322,4 +361,85 @@ func (m *DiT) withLoRA(r *vk.Recorder, p *product, mm vk.K2MM) vk.K2MM {
 	}
 	mm.LoRAAt, mm.LoRARank, mm.LoRAT, mm.LoRATStride = lo.bAt, lo.rank, m.loraT+lo.at, lo.rows
 	return mm
+}
+
+// Rank is the largest rank the LoRA puts on a product.
+func (l *LoRA) Rank() int {
+	r := 0
+	for _, d := range l.deltas {
+		r = max(r, d.rank)
+	}
+	return r
+}
+
+// Combine is several LoRAs at their strengths as one, to be put on at 1:
+// for every product any of them changes, their A's stacked and their B's
+// side by side, each B times its strength and its alpha. The ranks add up.
+func Combine(ls []*LoRA, strengths []float32) (*LoRA, error) {
+	if len(ls) != len(strengths) || len(ls) == 0 {
+		return nil, fmt.Errorf("wan: %d LoRAs and %d strengths", len(ls), len(strengths))
+	}
+	names := make([]string, len(ls))
+	for i, l := range ls {
+		names[i] = l.Name
+	}
+	c := &LoRA{Name: strings.Join(names, "+"), deltas: map[string]*loraDelta{}, diffs: map[string][]float32{}}
+	for i, l := range ls {
+		for name, d := range l.diffs {
+			cd := c.diffs[name]
+			if cd == nil {
+				cd = make([]float32, len(d))
+				c.diffs[name] = cd
+			}
+			if len(cd) != len(d) {
+				return nil, fmt.Errorf("wan: LoRAs change %s by %d and %d values", name, len(cd), len(d))
+			}
+			for j, v := range d {
+				cd[j] += strengths[i] * v
+			}
+		}
+		for target, d := range l.deltas {
+			cd := c.deltas[target]
+			if cd == nil {
+				cd = &loraDelta{out: d.out, in: d.in, alpha: 1}
+				c.deltas[target] = cd
+			}
+			if cd.out != d.out || cd.in != d.in {
+				return nil, fmt.Errorf("wan: LoRAs %s and %s change %s by %d × %d and %d × %d", c.Name, l.Name, target, cd.out, cd.in, d.out, d.in)
+			}
+			rank := cd.rank + d.rank
+			a := append(cd.a, d.a...)
+			b := make([]float32, d.out*rank)
+			f := strengths[i] * d.alpha
+			for o := 0; o < d.out; o++ {
+				copy(b[o*rank:], cd.b[o*cd.rank:(o+1)*cd.rank])
+				for j := 0; j < d.rank; j++ {
+					b[o*rank+cd.rank+j] = f * d.b[o*d.rank+j]
+				}
+			}
+			cd.a, cd.b, cd.rank = a, b, rank
+		}
+	}
+	return c, nil
+}
+
+// setDiffs puts the parameters back as the checkpoint has them, then adds a
+// LoRA's changes to its biases and norms at a strength.
+func (m *DiT) setDiffs(l *LoRA, strength float32) error {
+	par := append([]float32(nil), m.base...)
+	if l != nil {
+		for name, d := range l.diffs {
+			pv, ok := m.paramAt[name]
+			if !ok {
+				return fmt.Errorf("wan: LoRA %s changes %s, which is not one of the expert's tensors", l.Name, name)
+			}
+			if len(d) != pv.n {
+				return fmt.Errorf("wan: LoRA %s changes %s by %d values, and it has %d", l.Name, name, len(d), pv.n)
+			}
+			for i, v := range d {
+				par[pv.at+i] += strength * v
+			}
+		}
+	}
+	return m.k.SetParams(0, par)
 }

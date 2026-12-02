@@ -32,6 +32,11 @@ type videoRequest struct {
 	CFG            *float32 `json:"cfg"`
 	Seed           *int64   `json:"seed"`
 	NoLoRA         bool     `json:"no_lora"`
+	// Context is the frames to go on from (base64 pictures), the last of a
+	// video this one continues; Image is then not needed.
+	Context []string `json:"context"`
+	// Loras are Wan LoRAs on top of lightx2v's, {high, low, strength}.
+	Loras []wan.LoRAUse `json:"loras"`
 	Stream         bool     `json:"stream"`
 }
 
@@ -48,14 +53,24 @@ func (req videoRequest) wanRequest() (wan.Request, int, error) {
 	if strings.TrimSpace(req.Prompt) == "" {
 		return r, 0, fmt.Errorf("a video wants a prompt")
 	}
-	if req.Image == "" {
-		return r, 0, fmt.Errorf("a video wants a start image")
+	if req.Image == "" && len(req.Context) == 0 {
+		return r, 0, fmt.Errorf("a video wants a start image, or frames to go on from")
 	}
-	img, err := decodeImageBase64(req.Image)
-	if err != nil {
-		return r, 0, err
+	if req.Image != "" {
+		img, err := decodeImageBase64(req.Image)
+		if err != nil {
+			return r, 0, err
+		}
+		r.Image = img
 	}
-	r.Image = img
+	for i, c := range req.Context {
+		img, err := decodeImageBase64(c)
+		if err != nil {
+			return r, 0, fmt.Errorf("context frame %d: %w", i, err)
+		}
+		r.Context = append(r.Context, img)
+	}
+	r.LoRAs = req.Loras
 	if req.Size != "" {
 		w, h, ok := strings.Cut(req.Size, "x")
 		wi, e1 := strconv.Atoi(w)

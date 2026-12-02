@@ -15,11 +15,14 @@ import (
 	"fmt"
 	"image"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"github.com/ThiraSoft/golem/krea2"
+	"github.com/ThiraSoft/golem/tensors"
 	"github.com/ThiraSoft/golem/vk"
 )
 
@@ -53,9 +56,32 @@ type Request struct {
 	Switch int
 	// NoLoRA leaves the four-step LoRAs off, for the twenty-step template.
 	NoLoRA bool
+	// Context, when set, is the frames the video starts from instead of
+	// Image: the last frames of a video it goes on from, 1 + 4k of them
+	// (more are cut to that). The model sees them as known and goes on
+	// moving the way they move; the answer begins with them, remade.
+	Context []image.Image
+	// LoRAs are more LoRAs of Wan, files in Options.LoRAs, on top of
+	// lightx2v's: a file named for the high-noise expert goes on that one
+	// and its low-noise twin on the other; a file named for neither goes on
+	// both.
+	LoRAs []LoRAUse
 
 	start []float32 // in tests, the start frame already sized
 }
+
+// LoRAUse is a LoRA and how much of it: High and Low name its files for
+// each expert (either may be empty); Name, when they are not given, is one
+// file whose twin is found by its name (twinFor).
+type LoRAUse struct {
+	Name     string  `json:"name,omitempty"`
+	High     string  `json:"high,omitempty"`
+	Low      string  `json:"low,omitempty"`
+	Strength float32 `json:"strength"`
+}
+
+// MaxLoRAs is how many LoRAs a video may have besides lightx2v's.
+const MaxLoRAs = 4
 
 // Timings is where a video's time went.
 type Timings struct {
@@ -130,8 +156,12 @@ func (p *Pipeline) Resolve(r *Request) error {
 		r.Negative = DefaultNegative
 	}
 	switch {
-	case r.Image == nil:
+	case r.Image == nil && len(r.Context) == 0:
 		return fmt.Errorf("wan: no start image")
+	case len(r.Context) >= r.Frames:
+		return fmt.Errorf("wan: %d frames to go on from for a video of %d", len(r.Context), r.Frames)
+	case len(r.LoRAs) > MaxLoRAs:
+		return fmt.Errorf("wan: %d LoRAs, at most %d", len(r.LoRAs), MaxLoRAs)
 	case r.Width%16 != 0 || r.Height%16 != 0 || r.Width < 16 || r.Height < 16:
 		return fmt.Errorf("wan: %d × %d, want multiples of 16", r.Width, r.Height)
 	case r.Width*r.Height > 1280*720:
@@ -141,7 +171,120 @@ func (p *Pipeline) Resolve(r *Request) error {
 	case r.Steps < 1 || r.Steps > 100 || r.Switch < 0 || r.Switch > r.Steps:
 		return fmt.Errorf("wan: %d steps switching at %d", r.Steps, r.Switch)
 	}
+	if len(r.Context) > 0 {
+		r.Context = r.Context[:1+(len(r.Context)-1)/4*4]
+	}
+	rank := 0
+	for e := 0; e < 2; e++ {
+		files, err := p.loraFiles(*r, e)
+		if err != nil {
+			return err
+		}
+		n := 0
+		for _, f := range files {
+			k, err := loraRankOf(f.path)
+			if err != nil {
+				return err
+			}
+			n += k
+		}
+		rank = max(rank, n)
+	}
+	tokens := (1 + (r.Frames-1)/4) * (r.Height / 16) * (r.Width / 16)
+	if limit := MaxTokens(max(rank, 32)); tokens > limit {
+		most := 1 + 4*(limit/((r.Height/16)*(r.Width/16))-1)
+		return fmt.Errorf("wan: %d frames of %d × %d is past what the card holds: at most %d at that size", r.Frames, r.Width, r.Height, most)
+	}
 	return nil
+}
+
+// loraFile is one LoRA put on an expert.
+type loraFile struct {
+	path     string
+	strength float32
+}
+
+// loraFiles is the LoRAs expert e (0 high, 1 low) wears for r: lightx2v's,
+// then the request's, each named for the expert or for both.
+func (p *Pipeline) loraFiles(r Request, e int) ([]loraFile, error) {
+	var out []loraFile
+	if !r.NoLoRA {
+		light := []string{p.o.LoRAHigh, p.o.LoRALow}[e]
+		if light != "" {
+			out = append(out, loraFile{light, 1})
+		}
+	}
+	for _, u := range r.LoRAs {
+		if u.Strength == 0 {
+			continue
+		}
+		if u.Strength < 0 || u.Strength > 2 {
+			return nil, fmt.Errorf("wan: LoRA %s at %g, from 0 to 2", u.Name, u.Strength)
+		}
+		var name string
+		if u.High != "" || u.Low != "" {
+			name = []string{u.High, u.Low}[e]
+		} else {
+			name = twinFor(p.o.LoRAs, u.Name, e)
+		}
+		if name != "" && (name != filepath.Base(name) || strings.HasPrefix(name, ".")) {
+			return nil, fmt.Errorf("wan: LoRA %q is not a file name", name)
+		}
+		if name == "" {
+			continue
+		}
+		out = append(out, loraFile{filepath.Join(p.o.LoRAs, name), u.Strength})
+	}
+	return out, nil
+}
+
+// twinFor is the file of a LoRA's pair for expert e: Wan 2.2's LoRAs come as
+// a high-noise file and a low-noise one, named alike. A name with neither in
+// it is the same file for both; a name for one expert whose twin is not
+// there goes on that expert alone.
+func twinFor(dir, name string, e int) string {
+	lower := strings.ToLower(name)
+	hi, lo := strings.Contains(lower, "high"), strings.Contains(lower, "low")
+	if hi == lo {
+		return name
+	}
+	mine := (hi && e == 0) || (lo && e == 1)
+	if mine {
+		return name
+	}
+	from, to := "high", "low"
+	if lo {
+		from, to = "low", "high"
+	}
+	for _, c := range [][2]string{{from, to}, {strings.ToUpper(from), strings.ToUpper(to)},
+		{strings.ToUpper(from[:1]) + from[1:], strings.ToUpper(to[:1]) + to[1:]}} {
+		if i := strings.LastIndex(name, c[0]); i >= 0 {
+			twin := name[:i] + c[1] + name[i+len(c[0]):]
+			if _, err := os.Stat(filepath.Join(dir, twin)); err == nil {
+				return twin
+			}
+		}
+	}
+	return ""
+}
+
+// loraRankOf is the rank of a LoRA file, from its header.
+func loraRankOf(path string) (int, error) {
+	m, err := tensors.Open(path)
+	if err != nil {
+		return 0, fmt.Errorf("wan: LoRA %s: %w", path, err)
+	}
+	defer m.Close()
+	r := 0
+	for _, n := range m.Names() {
+		if strings.HasSuffix(n, ".lora_down.weight") || strings.HasSuffix(n, ".lora_A.weight") {
+			t, _ := m.Get(n)
+			if len(t.Shape) == 2 {
+				r = max(r, t.Shape[0])
+			}
+		}
+	}
+	return r, nil
 }
 
 // encode is the prompt's conditioning, from a cache of the last few.
@@ -213,15 +356,33 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 		err error
 	}
 	var loras [2]chan loraRead
-	for i, lp := range []string{p.o.LoRAHigh, p.o.LoRALow} {
-		if r.NoLoRA || lp == "" {
+	for e := 0; e < 2; e++ {
+		files, err := p.loraFiles(r, e)
+		if err != nil {
+			return tm, err
+		}
+		if len(files) == 0 {
 			continue
 		}
-		loras[i] = make(chan loraRead, 1)
-		go func(c chan loraRead, path string) {
-			l, err := OpenLoRA(path)
+		loras[e] = make(chan loraRead, 1)
+		go func(c chan loraRead, files []loraFile) {
+			ls := make([]*LoRA, len(files))
+			ss := make([]float32, len(files))
+			for i, f := range files {
+				l, err := OpenLoRA(f.path)
+				if err != nil {
+					c <- loraRead{nil, err}
+					return
+				}
+				ls[i], ss[i] = l, f.strength
+			}
+			if len(ls) == 1 && ss[0] == 1 {
+				c <- loraRead{ls[0], nil}
+				return
+			}
+			l, err := Combine(ls, ss)
 			c <- loraRead{l, err}
-		}(loras[i], lp)
+		}(loras[e], files)
 	}
 	defer func() { // a video that fails early leaves none behind
 		for _, c := range loras {
@@ -249,17 +410,25 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 	if err != nil {
 		return tm, err
 	}
-	start0 := r.start
-	if start0 == nil {
-		start0 = StartFrame(r.Image, r.Width, r.Height)
+	// The frames it starts from: the start image, or the context's.
+	var known [][]float32
+	switch {
+	case r.start != nil:
+		known = [][]float32{r.start}
+	case len(r.Context) > 0:
+		for _, c := range r.Context {
+			known = append(known, StartFrame(c, r.Width, r.Height))
+		}
+	default:
+		known = [][]float32{StartFrame(r.Image, r.Width, r.Height)}
 	}
-	grey := make([]float32, len(start0))
+	grey := make([]float32, len(known[0]))
 	for i := range grey {
 		grey[i] = 0.5
 	}
 	frames := make([][]float32, r.Frames)
-	frames[0] = start0
-	for i := 1; i < r.Frames; i++ {
+	copy(frames, known)
+	for i := len(known); i < r.Frames; i++ {
 		frames[i] = grey
 	}
 	img, err := v.Encode(frames, r.Height, r.Width)
@@ -273,8 +442,11 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 	T, h, w := 1+(r.Frames-1)/4, r.Height/8, r.Width/8
 	plane := T * h * w
 	cond := make([]float32, ditIn*plane)
+	// The mask: the latent frames the known frames fill are known
+	// (WanImageToVideo's ((frames - 1) // 4) + 1 of them).
+	knownT := (len(known)-1)/4 + 1
 	for c := 0; c < 4; c++ {
-		for i := 0; i < h*w; i++ { // the start image's latent frame
+		for i := 0; i < knownT*h*w; i++ {
 			cond[(16+c)*plane+i] = 1
 		}
 	}
@@ -306,7 +478,19 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 		}
 		progress("load", expert, 2)
 		tl := time.Now()
-		m, err := OpenDiT(p.d, path, plane/4, ditReserve)
+		rank := LightRank
+		if c := loras[expert]; c != nil {
+			// The combined LoRA's rank sizes the expert's room for it.
+			got := <-c
+			if got.err != nil {
+				return tm, got.err
+			}
+			rank = max(rank, got.l.Rank())
+			ready := make(chan loraRead, 1)
+			ready <- got
+			loras[expert] = ready
+		}
+		m, err := OpenDiTLoRA(p.d, path, plane/4, ditReserve, rank)
 		if err != nil {
 			return tm, err
 		}
