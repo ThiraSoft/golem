@@ -5,6 +5,10 @@ package main
 // MP4 out, base64 in the answer. With stream set, server-sent events as the
 // pictures' are: video_generation.progress with the stage and its step, then
 // video_generation.completed with the video, or error. One video at a time.
+//
+// The answer carries b64_latent besides: the clip's anchor and last latent
+// frames (wan.Latent's file), which a request's latent sends back to go on
+// from the clip the way Stable Video Infinity 2.0 Pro does.
 
 import (
 	"encoding/base64"
@@ -40,8 +44,17 @@ type videoRequest struct {
 	HoldColour float32 `json:"hold_colour"`
 	Reference  string  `json:"reference"`
 	// Loras are Wan LoRAs on top of lightx2v's, {high, low, strength}.
-	Loras  []wan.LoRAUse `json:"loras"`
-	Stream bool          `json:"stream"`
+	Loras []wan.LoRAUse `json:"loras"`
+	// Latent is a b64_latent of an answer: this clip goes on from it,
+	// with SVI's LoRAs (wan.Request.Motion); Image is then not needed.
+	Latent        string `json:"latent"`
+	MotionLatents int    `json:"motion_latents"`
+	// SVI makes a first clip SVI's way too.
+	SVI bool `json:"svi"`
+	// Light is lightx2v's strength on the high-noise and the low-noise
+	// expert; absent for golem's choice.
+	Light  []float32 `json:"light"`
+	Stream bool      `json:"stream"`
 }
 
 type videoMaker struct {
@@ -57,7 +70,7 @@ func (req videoRequest) wanRequest() (wan.Request, int, error) {
 	if strings.TrimSpace(req.Prompt) == "" {
 		return r, 0, fmt.Errorf("a video wants a prompt")
 	}
-	if req.Image == "" && len(req.Context) == 0 {
+	if req.Image == "" && len(req.Context) == 0 && req.Latent == "" {
 		return r, 0, fmt.Errorf("a video wants a start image, or frames to go on from")
 	}
 	if req.Image != "" {
@@ -76,6 +89,24 @@ func (req videoRequest) wanRequest() (wan.Request, int, error) {
 	}
 	r.LoRAs = req.Loras
 	r.HoldColour = req.HoldColour
+	r.SVI, r.MotionLatents = req.SVI, req.MotionLatents
+	if req.Latent != "" {
+		data, err := base64.StdEncoding.DecodeString(req.Latent)
+		if err != nil {
+			return r, 0, fmt.Errorf("latent: %w", err)
+		}
+		r.Motion = &wan.Latent{}
+		if err := r.Motion.UnmarshalBinary(data); err != nil {
+			return r, 0, err
+		}
+	}
+	switch len(req.Light) {
+	case 0:
+	case 2:
+		r.Light = [2]float32{req.Light[0], req.Light[1]}
+	default:
+		return r, 0, fmt.Errorf("light is two strengths, high and low")
+	}
 	if req.Reference != "" {
 		img, err := decodeImageBase64(req.Reference)
 		if err != nil {
@@ -107,14 +138,16 @@ func (req videoRequest) wanRequest() (wan.Request, int, error) {
 	return r, fps, nil
 }
 
-// make makes the video into an MP4 and returns its bytes.
-func (v *videoMaker) make(r wan.Request, fps int, progress wan.Progress) ([]byte, wan.Timings, error) {
+// make makes the video into an MP4 and returns its bytes, and its latent's.
+func (v *videoMaker) make(r wan.Request, fps int, progress wan.Progress) ([]byte, []byte, wan.Timings, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	f, err := os.CreateTemp("", "golem-wan-*.mp4")
 	if err != nil {
-		return nil, wan.Timings{}, err
+		return nil, nil, wan.Timings{}, err
 	}
+	var latent []byte
+	r.Latent = func(l *wan.Latent) { latent, _ = l.MarshalBinary() }
 	path := f.Name()
 	f.Close()
 	defer os.Remove(path)
@@ -134,10 +167,10 @@ func (v *videoMaker) make(r wan.Request, fps int, progress wan.Progress) ([]byte
 		}
 	}
 	if err != nil {
-		return nil, tm, err
+		return nil, nil, tm, err
 	}
 	data, err := os.ReadFile(path)
-	return data, tm, err
+	return data, latent, tm, err
 }
 
 func (s *Server) videos(w http.ResponseWriter, r *http.Request) {
@@ -159,24 +192,30 @@ func (s *Server) videos(w http.ResponseWriter, r *http.Request) {
 			rec.reason = fmt.Sprintf("%dx%d, %d frames, %d steps, seed %d, %s", wr.Width, wr.Height, wr.Frames, wr.Steps, wr.Seed, tm.Total.Round(time.Millisecond))
 		}
 	}
-	answer := func(data []byte) map[string]any {
+	// Going on from a latent, the clip's first frames are not in the video.
+	emitted := wr.Frames
+	if wr.Motion != nil {
+		emitted -= 1 + 4*wr.MotionLatents
+	}
+	answer := func(data, latent []byte) map[string]any {
 		return map[string]any{
 			"created_at": time.Now().Unix(),
 			"b64_mp4":    base64.StdEncoding.EncodeToString(data),
+			"b64_latent": base64.StdEncoding.EncodeToString(latent),
 			"seed":       wr.Seed,
 			"size":       fmt.Sprintf("%dx%d", wr.Width, wr.Height),
-			"frames":     wr.Frames,
+			"frames":     emitted,
 			"fps":        fps,
 		}
 	}
 	if !req.Stream {
-		data, tm, err := s.video.make(wr, fps, nil)
+		data, latent, tm, err := s.video.make(wr, fps, nil)
 		note(tm)
 		if err != nil {
 			refuse(w, http.StatusInternalServerError, "server_error", err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, answer(data))
+		writeJSON(w, http.StatusOK, answer(data, latent))
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -196,7 +235,7 @@ func (s *Server) videos(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, data)
 		flusher.Flush()
 	}
-	data, tm, err := s.video.make(wr, fps, func(stage string, step, steps int) {
+	data, latent, tm, err := s.video.make(wr, fps, func(stage string, step, steps int) {
 		send("video_generation.progress", map[string]any{"stage": stage, "step": step, "steps": steps})
 	})
 	note(tm)
@@ -204,5 +243,5 @@ func (s *Server) videos(w http.ResponseWriter, r *http.Request) {
 		send("error", map[string]any{"error": map[string]any{"type": "server_error", "message": err.Error()}})
 		return
 	}
-	send("video_generation.completed", answer(data))
+	send("video_generation.completed", answer(data, latent))
 }

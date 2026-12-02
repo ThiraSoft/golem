@@ -33,10 +33,15 @@ y = concat([msk, y])
 - **Mask marks only the anchor known.** The motion latent is given as
   conditioning but marked to generate.
 - **Padding is zero latents**, not VAE-encoded grey frames (what golem and
-  WanImageToVideo do today). Unverified: whether zeros are taken before or
-  after the Wan21 latent normalisation (KJNodes' `WanImageToVideoSVIPro`
-  reportedly passes them through `process_out`; DiffSynth's are raw zeros in
-  its own latent space). To settle by reading KJNodes' code.
+  WanImageToVideo do today), zeros in the model's normalised latent space.
+  Verified (KJNodes `nodes/nodes.py`, `WanImageToVideoSVIPro.execute`, read
+  2026-12-02): the padding is `Wan21().process_out(zeros)`, raw latents equal
+  to the mean, and ComfyUI's `WAN21.concat_cond` runs `process_latent_in` on
+  `concat_latent_image`, which turns them back into 0. The anchor is the
+  start image encoded alone (one latent frame), the motion
+  `prev_samples[:, :, -motion_latent_count:]`, the mask
+  `ones(1, 1, T, H, W)` with frame 0 at 0, which `concat_cond` inverts: 1
+  (known) on latent frame 0 only. Same as DiffSynth.
 
 ## Stitching
 
@@ -46,16 +51,20 @@ prompt per clip. The same negative throughout.
 
 ## Weights and settings
 
-- `vita-video-gen/svi-model` on Hugging Face, `version-2.0/`:
+- `vita-video-gen/svi-model` (now `epfl-vita/svi-model`) on Hugging Face, `version-2.0/`:
   `SVI_Wan2.2-I2V-A14B_{high,low}_noise_lora_v2.0_pro.safetensors`, strength
   1 on each expert. Kijai repacks them in `Kijai/WanVideo_comfy`,
   `LoRAs/Stable-Video-Infinity/v2.0` (names unverified).
 - Official: 50 steps, cfg 4, shift 5, the switch at timestep 875, Wan 2.1 VAE,
   832 × 480 (sic, height 832 width 480 in their command), 15 fps.
-- **lightx2v conflicts with SVI** (branch README; details in
-  `docs/svi/comfyui.md`, not read). Community: lightx2v at about 0.6, ~10
-  steps, cfg 3.5 high / 4 low. To measure here: 4 steps at full lightx2v may
-  not hold.
+- **lightx2v conflicts with SVI**. `docs/svi/comfyui.md` (read 2026-12-02):
+  at 1.0, lightx2v gives "clearly worse dynamics and text-following", and
+  the reference frame can reappear; their best setting is 0.5 on the
+  high-noise expert (large motions) and 1.0 on the low; 0.6 moves less than
+  0.5. Their 2.0 workflow (`comfyui_workflow/SVI-Wan22-1210-4-Clips.json`,
+  WanVideoWrapper) uses 6 steps, cfg 1.5 to 2, shift 8, dpm++_sde, the
+  high/low switch at step 3 of 6. For 2.0 Pro they only say the earlier
+  workflows do not apply. Measured here: see the README of wan/.
 
 ## What golem needs
 
@@ -68,3 +77,10 @@ prompt per clip. The same negative throughout.
    with rank padding and bias/norm diffs).
 4. The page: store `<video>.latent` beside each MP4, send it back on
    Prolonger; seed changed per clip.
+
+## Loading the LoRAs
+
+The Pro LoRAs are PEFT's: `blocks.N.<product>.lora_{A,B}.default.weight`,
+rank 128, bf16, no alpha (a scale of 1). ComfyUI reads the `.default`
+names, but its key map for Wan wants `diffusion_model.` in front: without
+it, it warns "lora key not loaded" for every one and runs without them.

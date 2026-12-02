@@ -26,6 +26,12 @@ together. Stages, in the order they depend on each other:
 - i2v_low: the last two steps on the low-noise expert, the latent, the frames
 - dit_high, dit_low: one call of each expert without LoRA on the inputs
   i2v recorded, with waypoints inside
+- svi_high, svi_low: a second tiny clip going on from i2v's, the way
+  Stable Video Infinity 2.0 Pro makes it (KJNodes' WanImageToVideoSVIPro,
+  its code copied below): the start image's latent as the anchor, i2v's last
+  latent frame as the motion, zeros after; lightx2v at 0.5 on the high
+  expert and 1 on the low, SVI's LoRAs at 1, all through the bypass loader;
+  seed 8. Every call, the latents, the frames.
 """
 
 import json
@@ -60,6 +66,9 @@ HIGH = "wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors"
 LOW = "wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors"
 LORA_HIGH = "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors"
 LORA_LOW = "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors"
+SVI_HIGH = "SVI_Wan2.2-I2V-A14B_high_noise_lora_v2.0_pro.safetensors"
+SVI_LOW = "SVI_Wan2.2-I2V-A14B_low_noise_lora_v2.0_pro.safetensors"
+SVI_SEED = 8
 CLIP = "umt5_xxl_fp8_e4m3fn_scaled.safetensors"
 VAE = "wan_2.1_vae.safetensors"
 SHIFT = 5.0
@@ -186,13 +195,46 @@ def conditioning():
     return pos, neg, latent
 
 
-def expert(name, lora):
+def expert(name, lora, *more):
+    """The expert with LoRAs in bypass: lora at 1, then more as (file, strength).
+
+    ComfyUI's bypass loader keeps only the last LoRA put on a product when
+    two are put on one after the other (measured: lightx2v then SVI gives
+    SVI's answer alone), so several are first made one, their A's stacked
+    and their B's side by side times strength · alpha / rank, an alpha
+    equal to the rank of the whole: the same change, which is what golem's
+    Combine does."""
     unet = nodes.UNETLoader().load_unet(name, "default")[0]
     unet = ModelSamplingSD3().patch(unet, SHIFT)[0]
-    if lora:
-        l = comfy.utils.load_torch_file(os.path.join(COMFY, "models/loras", lora), safe_load=True)
-        unet = comfy.sd.load_bypass_lora_for_models(unet, None, l, 1.0, 0)[0]
-    return unet
+    loras = ([(lora, 1.0)] if lora else []) + list(more)
+    if not loras:
+        return unet
+    parts = {}
+    for f, strength in loras:
+        l = comfy.utils.load_torch_file(os.path.join(COMFY, "models/loras", f), safe_load=True)
+        found = {}
+        for k, v in l.items():
+            k = k.removeprefix("diffusion_model.").replace(".default.weight", ".weight")
+            for suf, slot in ((".lora_down.weight", "a"), (".lora_A.weight", "a"), (".lora_up.weight", "b"),
+                              (".lora_B.weight", "b"), (".alpha", "alpha")):
+                if k.endswith(suf):
+                    found.setdefault(k[:-len(suf)], {})[slot] = v
+                    break
+            else:
+                raise SystemExit("dump.py: %s in %s is not read" % (k, f))
+        for base, d in found.items():
+            r = d["a"].shape[0]
+            scale = float(d["alpha"]) / r if "alpha" in d else 1.0
+            parts.setdefault(base, []).append((d["a"].float(), d["b"].float() * strength * scale))
+    # SVI's are named from the blocks: ComfyUI's map for Wan wants
+    # "diffusion_model." in front, or it loads none of them.
+    one = {}
+    for base, ps in parts.items():
+        a = torch.cat([p[0] for p in ps], 0)
+        one["diffusion_model.%s.lora_down.weight" % base] = a
+        one["diffusion_model.%s.lora_up.weight" % base] = torch.cat([p[1] for p in ps], 1)
+        one["diffusion_model.%s.alpha" % base] = torch.tensor(float(a.shape[0]))
+    return comfy.sd.load_bypass_lora_for_models(unet, None, one, 1.0, 0)[0]
 
 
 def record_calls(unet, tag):
@@ -253,6 +295,66 @@ def stage_i2v(which):
     print("i2v", which, len(calls), "calls", tuple(out.shape))
 
 
+def svi_conditioning():
+    """KJNodes' WanImageToVideoSVIPro.execute (nodes/nodes.py), length 9, one
+    motion latent: the anchor the start image alone through the VAE, the
+    motion i2v's last latent frame, the padding process_out of zeros, the
+    mask 0 (known, once ComfyUI inverts it) on latent frame 0 only."""
+    import comfy.latent_formats
+    vae = nodes.VAELoader().load_vae(VAE)[0]
+    img = comfy.utils.common_upscale(start_image().movedim(-1, 1), WIDTH, HEIGHT, "bilinear", "center").movedim(1, -1)
+    anchor_latent = vae.encode(img[:1])
+    prev = load_arr("i2v/latent_low")[None]
+    motion_latent_count = 1
+    B, C, T, H, W = anchor_latent.shape
+    total_latents = (LENGTH - 1) // 4 + 1
+    empty_latent = torch.zeros([B, 16, total_latents, H, W])
+    motion_latent = prev[:, :, -motion_latent_count:].clone()
+    padding_size = total_latents - anchor_latent.shape[2] - motion_latent.shape[2]
+    image_cond_latent = torch.cat([anchor_latent, motion_latent], dim=2)
+    padding = torch.zeros(1, C, padding_size, H, W, dtype=anchor_latent.dtype)
+    padding = comfy.latent_formats.Wan21().process_out(padding)
+    image_cond_latent = torch.cat([image_cond_latent, padding], dim=2)
+    mask = torch.ones((1, 1, total_latents, H, W), dtype=anchor_latent.dtype)
+    mask[:, :, :1] = 0.0
+    import node_helpers
+    pos = [[load_arr("text/prompt/cond")[None], {}]]
+    neg = [[load_arr("text/negative/cond")[None], {}]]
+    pos = node_helpers.conditioning_set_values(pos, {"concat_latent_image": image_cond_latent, "concat_mask": mask})
+    neg = node_helpers.conditioning_set_values(neg, {"concat_latent_image": image_cond_latent, "concat_mask": mask})
+    return pos, neg, {"samples": empty_latent}, anchor_latent
+
+
+def stage_svi(which):
+    pos, neg, latent, anchor = svi_conditioning()
+    if which == "high":
+        save("svi/anchor", anchor[0])
+        ms = expert(HIGH, None, (LORA_HIGH, 0.5), (SVI_HIGH, 1.0))
+        noise = comfy.sample.prepare_noise(latent["samples"], SVI_SEED, None)
+        start, last, lat_in, disable = 0, SWITCH, latent["samples"], False
+    else:
+        ms = expert(LOW, None, (LORA_LOW, 1.0), (SVI_LOW, 1.0))
+        lat_in = load_arr("svi/latent_high")[None]
+        noise = torch.zeros_like(lat_in)
+        start, last, disable = SWITCH, STEPS, True
+    calls, hooks = record_calls(ms, which)
+    out = comfy.sample.sample(ms, noise, STEPS, 1.0, "euler", "simple", pos, neg, lat_in,
+                              denoise=1.0, disable_noise=disable, start_step=start, last_step=last,
+                              force_full_denoise=(which == "low"), noise_mask=None,
+                              disable_pbar=True, seed=SVI_SEED)
+    for h in hooks:
+        h.remove()
+    for i, c in enumerate(calls):
+        for k, v in c.items():
+            save("svi/%s/call%d/%s" % (which, i, k), v[0] if v.ndim > 1 else v)
+    save("svi/latent_%s" % which, out[0])
+    if which == "low":
+        vae = nodes.VAELoader().load_vae(VAE)[0]
+        frames = vae.decode(out)
+        save("svi/frames", frames.reshape(-1, *frames.shape[-3:]))
+    print("svi", which, len(calls), "calls", tuple(out.shape))
+
+
 def stage_dit(which):
     ms = expert(HIGH if which == "high" else LOW, None)
     comfy.model_management.load_models_gpu([ms])
@@ -294,6 +396,8 @@ if __name__ == "__main__":
             stage_vae()
         elif STAGE in ("i2v_high", "i2v_low"):
             stage_i2v(STAGE[4:])
+        elif STAGE in ("svi_high", "svi_low"):
+            stage_svi(STAGE[4:])
         elif STAGE in ("dit_high", "dit_low"):
             stage_dit(STAGE[4:])
         else:

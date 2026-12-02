@@ -76,6 +76,25 @@ type Request struct {
 	// and its low-noise twin on the other; a file named for neither goes on
 	// both.
 	LoRAs []LoRAUse
+	// SVI makes the clip Stable Video Infinity 2.0 Pro's way (svi.go): its
+	// LoRAs on top of lightx2v's, the start image the only known frame and
+	// zeros after it; going on from Motion, that clip's last latent frames
+	// right after the start image's.
+	SVI bool
+	// Motion is the clip this one goes on from, as Latent was handed it.
+	// It sets SVI; Image is then not needed when Motion has an anchor, and
+	// the size is Motion's. The frames emitted begin past the
+	// 1 + 4·MotionLatents that remake the end of that clip.
+	Motion *Latent
+	// MotionLatents is how many of Motion's last latent frames the clip is
+	// given; 0 for DefaultMotionLatents.
+	MotionLatents int
+	// Light is lightx2v's strength on each expert, high-noise then low; 0
+	// for 1, or SVILight with SVI.
+	Light [2]float32
+	// Latent, when set, is handed the clip's final latent as the sampler
+	// leaves it, before decoding: what a clip going on from this one wants.
+	Latent func(*Latent)
 
 	start []float32 // in tests, the start frame already sized
 }
@@ -137,6 +156,15 @@ func Open(o Options) (*Pipeline, error) {
 
 // Resolve fills in a request's defaults and checks it.
 func (p *Pipeline) Resolve(r *Request) error {
+	if r.Motion != nil {
+		r.SVI = true
+		if r.Width == 0 && r.Height == 0 {
+			r.Width, r.Height = 8*r.Motion.W, 8*r.Motion.H
+		}
+		if r.MotionLatents == 0 {
+			r.MotionLatents = DefaultMotionLatents
+		}
+	}
 	if r.Width == 0 {
 		r.Width = DefaultWidth
 	}
@@ -166,8 +194,18 @@ func (p *Pipeline) Resolve(r *Request) error {
 		r.Negative = DefaultNegative
 	}
 	switch {
-	case r.Image == nil && len(r.Context) == 0:
+	case r.Image == nil && r.start == nil && len(r.Context) == 0 && (r.Motion == nil || r.Motion.Anchor == nil):
 		return fmt.Errorf("wan: no start image")
+	case r.SVI && len(r.Context) > 0:
+		return fmt.Errorf("wan: SVI goes on from a latent, not from frames")
+	case r.SVI && (p.o.SVIHigh == "" || p.o.SVILow == ""):
+		return fmt.Errorf("wan: SVI's LoRAs are not there")
+	case r.Motion != nil && (r.Motion.H != r.Height/8 || r.Motion.W != r.Width/8):
+		return fmt.Errorf("wan: going on from a latent of %d × %d, the video is %d × %d", 8*r.Motion.W, 8*r.Motion.H, r.Width, r.Height)
+	case r.Motion != nil && (r.MotionLatents < 1 || r.MotionLatents > r.Motion.T || 2+r.MotionLatents > 1+(r.Frames-1)/4):
+		return fmt.Errorf("wan: %d latent frames to go on from, of %d, for %d frames", r.MotionLatents, r.Motion.T, r.Frames)
+	case r.Light[0] < 0 || r.Light[0] > 2 || r.Light[1] < 0 || r.Light[1] > 2:
+		return fmt.Errorf("wan: lightx2v at %g and %g, from 0 to 2", r.Light[0], r.Light[1])
 	case len(r.Context) >= r.Frames:
 		return fmt.Errorf("wan: %d frames to go on from for a video of %d", len(r.Context), r.Frames)
 	case r.HoldColour < 0 || r.HoldColour > 1:
@@ -222,9 +260,19 @@ func (p *Pipeline) loraFiles(r Request, e int) ([]loraFile, error) {
 	var out []loraFile
 	if !r.NoLoRA {
 		light := []string{p.o.LoRAHigh, p.o.LoRALow}[e]
-		if light != "" {
-			out = append(out, loraFile{light, 1})
+		s := r.Light[e]
+		if s == 0 {
+			s = 1
+			if r.SVI {
+				s = SVILight[e]
+			}
 		}
+		if light != "" {
+			out = append(out, loraFile{light, s})
+		}
+	}
+	if r.SVI {
+		out = append(out, loraFile{[]string{p.o.SVIHigh, p.o.SVILow}[e], 1})
 	}
 	for _, u := range r.LoRAs {
 		if u.Strength == 0 {
@@ -289,7 +337,7 @@ func loraRankOf(path string) (int, error) {
 	defer m.Close()
 	r := 0
 	for _, n := range m.Names() {
-		if strings.HasSuffix(n, ".lora_down.weight") || strings.HasSuffix(n, ".lora_A.weight") {
+		if strings.HasSuffix(n, ".lora_down.weight") || strings.HasSuffix(n, ".lora_A.weight") || strings.HasSuffix(n, ".lora_A.default.weight") {
 			t, _ := m.Get(n)
 			if len(t.Shape) == 2 {
 				r = max(r, t.Shape[0])
@@ -422,6 +470,9 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 	if err != nil {
 		return tm, err
 	}
+	T, h, w := 1+(r.Frames-1)/4, r.Height/8, r.Width/8
+	plane := T * h * w
+	cond := make([]float32, ditIn*plane)
 	// The frames it starts from: the start image, or the context's.
 	var known [][]float32
 	switch {
@@ -431,38 +482,61 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 		for _, c := range r.Context {
 			known = append(known, StartFrame(c, r.Width, r.Height))
 		}
-	default:
+	case r.Image != nil:
 		known = [][]float32{StartFrame(r.Image, r.Width, r.Height)}
 	}
-	grey := make([]float32, len(known[0]))
-	for i := range grey {
-		grey[i] = 0.5
-	}
-	frames := make([][]float32, r.Frames)
-	copy(frames, known)
-	for i := len(known); i < r.Frames; i++ {
-		frames[i] = grey
-	}
-	img, err := v.Encode(frames, r.Height, r.Width)
-	if err != nil {
-		return tm, err
-	}
-	v.Trim()
-	latentIn(img)
-	tm.VAEEncode = time.Since(t0)
-
-	T, h, w := 1+(r.Frames-1)/4, r.Height/8, r.Width/8
-	plane := T * h * w
-	cond := make([]float32, ditIn*plane)
-	// The mask: the latent frames the known frames fill are known
-	// (WanImageToVideo's ((frames - 1) // 4) + 1 of them).
-	knownT := (len(known)-1)/4 + 1
-	for c := 0; c < 4; c++ {
-		for i := 0; i < knownT*h*w; i++ {
-			cond[(16+c)*plane+i] = 1
+	// anchor is the start image's latent frame, normalised: what Latent
+	// hands on, and SVI's frame 0.
+	var anchor []float32
+	if r.SVI {
+		var motion []float32
+		if r.Motion != nil {
+			anchor = r.Motion.Anchor
+			motion = r.Motion.motion(r.MotionLatents)
+		}
+		if anchor == nil {
+			// The start image alone: the VAE is causal, latent frame 0
+			// is frame 0's whatever follows it.
+			if anchor, err = v.Encode(known[:1], r.Height, r.Width); err != nil {
+				return tm, err
+			}
+			latentIn(anchor)
+		}
+		sviCond(cond, anchor, motion, r.MotionLatents, T, h, w)
+	} else {
+		grey := make([]float32, len(known[0]))
+		for i := range grey {
+			grey[i] = 0.5
+		}
+		frames := make([][]float32, r.Frames)
+		copy(frames, known)
+		for i := len(known); i < r.Frames; i++ {
+			frames[i] = grey
+		}
+		img, err := v.Encode(frames, r.Height, r.Width)
+		if err != nil {
+			return tm, err
+		}
+		latentIn(img)
+		// The mask: the latent frames the known frames fill are known
+		// (WanImageToVideo's ((frames - 1) // 4) + 1 of them).
+		knownT := (len(known)-1)/4 + 1
+		for c := 0; c < 4; c++ {
+			for i := 0; i < knownT*h*w; i++ {
+				cond[(16+c)*plane+i] = 1
+			}
+		}
+		copy(cond[20*plane:], img)
+		if len(r.Context) == 0 {
+			// Latent frame 0 of each channel.
+			anchor = make([]float32, 16*h*w)
+			for c := 0; c < 16; c++ {
+				copy(anchor[c*h*w:(c+1)*h*w], img[c*plane:])
+			}
 		}
 	}
-	copy(cond[20*plane:], img)
+	v.Trim()
+	tm.VAEEncode = time.Since(t0)
 	x := krea2.TorchCPURandn(r.Seed, 16*plane)
 	sig := Sigmas(r.Steps, Shift)
 	// noise_scaling: sigma·noise + (1 - sigma)·latent, the latent being
@@ -571,6 +645,9 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 	}
 	tm.Sample = time.Since(t0) - tm.Load
 
+	if r.Latent != nil {
+		r.Latent(keepLatent(x, anchor, T, h, w, KeepLatents))
+	}
 	progress("decode", 0, r.Frames)
 	t0 = time.Now()
 	latentOut(x)
@@ -587,11 +664,22 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 	// drifts into the look the model chose instead of jumping there.
 	var ref levels
 	if r.HoldColour > 0 {
-		if r.Reference != nil {
+		switch {
+		case r.Reference != nil:
 			ref = measure(StartFrame(r.Reference, r.Width, r.Height))
-		} else {
+		case len(known) > 0:
 			ref = measure(known[0])
 		}
+	}
+	// Going on from a latent, the first frames remake the anchor and the
+	// end of the clip before: they are decoded, for the frames after them,
+	// and not emitted. Its colour is held the same way as that clip's, at
+	// full strength from the first new frame: the latent handed on was the
+	// sampler's, before any hold, so the new frames start from the look
+	// the old ones had before it.
+	skip := 0
+	if r.Motion != nil {
+		skip = 1 + 4*r.MotionLatents
 	}
 	var held [][]float32
 	var overlap, step curves
@@ -636,6 +724,16 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 	}
 	err = v.Decode(x, T, h, w, func(i int, rgb []float32) error {
 		progress("decode", i+1, r.Frames)
+		if r.HoldColour > 0 && i == 0 && r.Reference == nil && len(known) == 0 {
+			// No picture to hold to: the anchor, as the decoder makes it.
+			ref = measure(rgb)
+		}
+		if skip > 0 {
+			if i < skip {
+				return nil
+			}
+			return out(i-skip, rgb)
+		}
 		if r.Context == nil || len(known) < 2 {
 			return out(i, rgb)
 		}

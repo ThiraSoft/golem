@@ -37,7 +37,9 @@ type LoRA struct {
 	diffs map[string][]float32
 }
 
-// OpenLoRA reads kohya's lora_down / lora_up / alpha, named after the
+// OpenLoRA reads kohya's lora_down / lora_up / alpha, or PEFT's lora_A /
+// lora_B (with ".default" before ".weight" as PEFT saves an adapter named
+// default, SVI's LoRAs among them: no alpha, a scale of 1), named after the
 // expert's products with or without "diffusion_model." in front. Anything
 // else is refused by name.
 func OpenLoRA(path string) (*LoRA, error) {
@@ -55,6 +57,7 @@ func OpenLoRA(path string) (*LoRA, error) {
 			return nil, err
 		}
 		key := strings.TrimPrefix(name, "diffusion_model.")
+		key = strings.Replace(key, ".default.weight", ".weight", 1)
 		if strings.HasSuffix(key, ".diff_b") || strings.HasSuffix(key, ".diff") {
 			if len(t.Shape) != 1 {
 				return nil, fmt.Errorf("wan: LoRA %s: %s changes a whole matrix, which this does not read", path, name)
