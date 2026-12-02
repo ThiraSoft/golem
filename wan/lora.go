@@ -14,7 +14,9 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/ThiraSoft/golem/tensors"
 	"github.com/ThiraSoft/golem/vk"
@@ -181,58 +183,95 @@ func (m *DiT) SetLoRA(l *LoRA, strength float32) error {
 		}
 	}
 	st := &loraState{of: l, strength: strength, on: map[*product]*loraOn{}, epoch: epoch}
-	var bs []byte
-	half := func(v float32) []byte {
-		if math.Abs(float64(v)) > 65504 {
-			v = float32(math.Copysign(65504, float64(v)))
-		}
-		var b [2]byte
-		binary.LittleEndian.PutUint16(b[:], floatToHalf(v))
-		return b[:]
+	// Lay the stacks and the B's out first, then fill them in parallel: a
+	// LoRA of this size is 300 million values to round to fp16.
+	type fill struct {
+		dst  []byte
+		src  []float32
+		mult float32
 	}
-	stack := func(ps []*product) error {
-		var a []byte
-		var ons []*loraOn
-		rows := 0
-		for _, p := range ps {
-			d := l.deltas[p.name]
-			if d == nil {
+	var fills []fill
+	type stackA struct {
+		a   []byte
+		ons []*loraOn
+	}
+	var stacks []stackA
+	bsLen := 0
+	type bfill struct {
+		at   int
+		src  []float32
+		mult float32
+	}
+	var bfills []bfill
+	for i := range m.blocks {
+		b := &m.blocks[i]
+		for _, g := range [][]*product{{&b.sq, &b.sk, &b.sv}, {&b.ck, &b.cv}, {&b.so}, {&b.cq}, {&b.co}, {&b.f0}, {&b.f2}} {
+			var sa stackA
+			rows, size := 0, 0
+			for _, p := range g {
+				if d := l.deltas[p.name]; d != nil {
+					size += len(d.a) * 2
+				}
+			}
+			if size == 0 {
 				continue
 			}
-			lo := &loraOn{bAt: uint32(len(bs)), in: uint32(d.in), at: uint32(rows), rank: uint32(d.rank), stacked: len(ps) > 1}
-			for _, v := range d.a {
-				a = append(a, half(v)...)
+			sa.a = make([]byte, size)
+			at := 0
+			for _, p := range g {
+				d := l.deltas[p.name]
+				if d == nil {
+					continue
+				}
+				lo := &loraOn{bAt: uint32(bsLen), in: uint32(d.in), at: uint32(rows), rank: uint32(d.rank), stacked: len(g) > 1}
+				fills = append(fills, fill{dst: sa.a[at : at+2*len(d.a)], src: d.a, mult: 1})
+				at += 2 * len(d.a)
+				bfills = append(bfills, bfill{at: bsLen, src: d.b, mult: d.alpha / p.scale})
+				bsLen += (2*len(d.b) + 15) &^ 15
+				rows += d.rank
+				sa.ons = append(sa.ons, lo)
+				st.on[p] = lo
 			}
-			f := d.alpha / p.scale
-			for _, v := range d.b {
-				bs = append(bs, half(v*f)...)
+			for _, lo := range sa.ons {
+				lo.rows = uint32(rows)
 			}
-			for len(bs)%16 != 0 {
-				bs = append(bs, 0)
-			}
-			rows += d.rank
-			ons = append(ons, lo)
-			st.on[p] = lo
+			stacks = append(stacks, sa)
 		}
-		if len(ons) == 0 {
-			return nil
-		}
-		h, err := m.k.AddWeights(a)
+	}
+	bs := make([]byte, bsLen)
+	for _, f := range bfills {
+		fills = append(fills, fill{dst: bs[f.at : f.at+2*len(f.src)], src: f.src, mult: f.mult})
+	}
+	var wg sync.WaitGroup
+	work := make(chan fill)
+	for w := 0; w < runtime.GOMAXPROCS(0); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for f := range work {
+				for i, v := range f.src {
+					v *= f.mult
+					if math.Abs(float64(v)) > 65504 {
+						v = float32(math.Copysign(65504, float64(v)))
+					}
+					binary.LittleEndian.PutUint16(f.dst[2*i:], floatToHalf(v))
+				}
+			}
+		}()
+	}
+	for _, f := range fills {
+		work <- f
+	}
+	close(work)
+	wg.Wait()
+	for _, sa := range stacks {
+		h, err := m.k.AddWeights(sa.a)
 		if err != nil {
 			return err
 		}
 		st.bufs = append(st.bufs, h)
-		for _, lo := range ons {
-			lo.a, lo.rows = h, uint32(rows)
-		}
-		return nil
-	}
-	for i := range m.blocks {
-		b := &m.blocks[i]
-		for _, g := range [][]*product{{&b.sq, &b.sk, &b.sv}, {&b.ck, &b.cv}, {&b.so}, {&b.cq}, {&b.co}, {&b.f0}, {&b.f2}} {
-			if err := stack(g); err != nil {
-				return err
-			}
+		for _, lo := range sa.ons {
+			lo.a = h
 		}
 	}
 	h, err := m.k.AddWeights(bs)

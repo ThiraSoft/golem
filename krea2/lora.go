@@ -353,3 +353,45 @@ func (m *DiT) withLoRA(r *vk.Recorder, w int, mm vk.K2MM) vk.K2MM {
 	mm.LoRAAt, mm.LoRARank, mm.LoRAT, mm.LoRATStride = lo.bAt, lo.rank, m.loraT+lo.at, lo.rows
 	return mm
 }
+
+// Combine is several LoRAs at their strengths as one LoRA, to be put on at a
+// strength of 1: for every product any of them changes, their A's stacked
+// and their B's side by side, each B times its strength and its alpha. The
+// products then add B1·s1·A1·x + B2·s2·A2·x + ..., which is what ComfyUI's
+// LoRA loaders in a row compute. The ranks add up.
+func Combine(ls []*LoRA, strengths []float32) (*LoRA, error) {
+	if len(ls) != len(strengths) || len(ls) == 0 {
+		return nil, fmt.Errorf("krea2: %d LoRAs and %d strengths", len(ls), len(strengths))
+	}
+	names := make([]string, len(ls))
+	for i, l := range ls {
+		names[i] = l.Name
+	}
+	c := &LoRA{Name: strings.Join(names, "+"), path: "+" + strings.Join(names, "+"), deltas: map[string]*loraDelta{}}
+	for i, l := range ls {
+		for target, d := range l.deltas {
+			cd := c.deltas[target]
+			if cd == nil {
+				cd = &loraDelta{out: d.out, in: d.in, alpha: 1}
+				c.deltas[target] = cd
+			}
+			if cd.out != d.out || cd.in != d.in {
+				return nil, fmt.Errorf("krea2: LoRAs %s and %s change %s by %d × %d and %d × %d", c.Name, l.Name, target, cd.out, cd.in, d.out, d.in)
+			}
+			rank := cd.rank + d.rank
+			// A's rows go after the ones before; each row of B gets this
+			// LoRA's columns after theirs.
+			a := append(cd.a, d.a...)
+			b := make([]uint16, d.out*rank)
+			f := strengths[i] * d.alpha
+			for o := 0; o < d.out; o++ {
+				copy(b[o*rank:], cd.b[o*cd.rank:(o+1)*cd.rank])
+				for j := 0; j < d.rank; j++ {
+					b[o*rank+cd.rank+j] = floatToHalf(f * halfToFloat(d.b[o*d.rank+j]))
+				}
+			}
+			cd.a, cd.b, cd.rank = a, b, rank
+		}
+	}
+	return c, nil
+}

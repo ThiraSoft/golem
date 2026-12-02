@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"image"
 	"image/png"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -40,7 +41,7 @@ func TestPNGCarriesTheRequest(t *testing.T) {
 		t.Errorf("parameters = %q", texts["parameters"])
 	}
 	var back Request
-	if err := json.Unmarshal([]byte(texts["golem"]), &back); err != nil || back != r {
+	if err := json.Unmarshal([]byte(texts["golem"]), &back); err != nil || !reflect.DeepEqual(back, r) {
 		t.Errorf("golem = %q (%v)", texts["golem"], err)
 	}
 }

@@ -26,11 +26,11 @@ import (
 func (r Request) Parameters(model string) string {
 	var b strings.Builder
 	b.WriteString(r.Prompt)
-	if r.Lora != "" && r.LoraStrength != 0 {
-		if r.Prompt != "" {
+	for i, u := range r.LoRAs() {
+		if r.Prompt != "" || i > 0 {
 			b.WriteByte(' ')
 		}
-		fmt.Fprintf(&b, "<lora:%s:%g>", strings.TrimSuffix(r.Lora, ".safetensors"), r.LoraStrength)
+		fmt.Fprintf(&b, "<lora:%s:%g>", strings.TrimSuffix(u.Name, ".safetensors"), u.Strength)
 	}
 	if r.Negative != "" {
 		fmt.Fprintf(&b, "\nNegative prompt: %s", r.Negative)

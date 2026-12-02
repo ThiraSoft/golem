@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"image"
 	"os"
+	"runtime"
+	"runtime/debug"
 	"time"
 
 	"github.com/ThiraSoft/golem/krea2"
@@ -205,6 +207,29 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 		return tm, err
 	}
 	cfg := r.CFG != 1
+	// The LoRAs read while the prompt and the start image are encoded.
+	type loraRead struct {
+		l   *LoRA
+		err error
+	}
+	var loras [2]chan loraRead
+	for i, lp := range []string{p.o.LoRAHigh, p.o.LoRALow} {
+		if r.NoLoRA || lp == "" {
+			continue
+		}
+		loras[i] = make(chan loraRead, 1)
+		go func(c chan loraRead, path string) {
+			l, err := OpenLoRA(path)
+			c <- loraRead{l, err}
+		}(loras[i], lp)
+	}
+	defer func() { // a video that fails early leaves none behind
+		for _, c := range loras {
+			if c != nil {
+				go func() { <-c }()
+			}
+		}
+	}()
 	progress("text", 0, 1)
 	t0 := time.Now()
 	prompts := []string{r.Prompt}
@@ -271,10 +296,10 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 	t0 = time.Now()
 	for _, expert := range []int{0, 1} {
 		first, last := 0, r.Switch
-		path, lpath := p.o.High, p.o.LoRAHigh
+		path := p.o.High
 		if expert == 1 {
 			first, last = r.Switch, r.Steps
-			path, lpath = p.o.Low, p.o.LoRALow
+			path = p.o.Low
 		}
 		if first == last {
 			continue
@@ -285,17 +310,29 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 		if err != nil {
 			return tm, err
 		}
-		if !r.NoLoRA && lpath != "" {
-			l, err := OpenLoRA(lpath)
+		if c := loras[expert]; c != nil {
+			got := <-c
+			loras[expert] = nil
+			err := got.err
 			if err == nil {
-				err = m.SetLoRA(l, 1)
+				err = m.SetLoRA(got.l, 1)
 			}
+			// The LoRA is on the card: its 1.2 GB of floats go back to the
+			// system, which the streamed blocks' pinned copies want.
+			got.l = nil
+			runtime.GC()
+			debug.FreeOSMemory()
 			if err != nil {
 				m.Close()
 				return tm, err
 			}
 		}
 		tm.Load += time.Since(tl)
+		if os.Getenv("GOLEM_WAN_DEBUG") != "" {
+			c, h, cb, hb := m.Placement()
+			fmt.Fprintf(os.Stderr, "expert %d: %d blocks on the card (%d MB), %d streamed (%d MB), card free %d MB\n",
+				expert, c, cb>>20, h, hb>>20, p.d.DeviceLocalFree()>>20)
+		}
 		for s := first; s < last; s++ {
 			progress("sample", s, r.Steps)
 			ts := time.Now()

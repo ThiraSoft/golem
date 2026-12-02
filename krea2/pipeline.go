@@ -42,6 +42,9 @@ type Request struct {
 	// LoraStrength how much of it, from 0 to 2; none when either is zero.
 	Lora         string  `json:"lora,omitempty"`
 	LoraStrength float32 `json:"lora_strength,omitempty"`
+	// Loras are more LoRAs on top of that one, each with its strength: their
+	// changes add up (Combine).
+	Loras []LoRAUse `json:"loras,omitempty"`
 	// Chroma, when set, is the colour the background is drawn in, #rrggbb,
 	// for a picture meant to be keyed out afterwards. ChromaStrength is how
 	// much of the colour's shift the noise takes, 1 by default, and
@@ -58,6 +61,30 @@ type Request struct {
 // MaxLoRAStrength is the front's bound on a LoRA's strength.
 const MaxLoRAStrength = 2
 
+// MaxLoRAs is how many LoRAs a picture may have at once.
+const MaxLoRAs = 4
+
+// LoRAUse is a LoRA by its file name and how much of it.
+type LoRAUse struct {
+	Name     string  `json:"name"`
+	Strength float32 `json:"strength"`
+}
+
+// LoRAs is every LoRA the request asks for with a strength that is not
+// zero: Lora first, then Loras.
+func (r Request) LoRAs() []LoRAUse {
+	var out []LoRAUse
+	if r.Lora != "" && r.LoraStrength != 0 {
+		out = append(out, LoRAUse{r.Lora, r.LoraStrength})
+	}
+	for _, u := range r.Loras {
+		if u.Name != "" && u.Strength != 0 {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
 // Timings is where a picture's time went.
 type Timings struct {
 	Encode, Load, Sample, Decode, Total time.Duration
@@ -72,7 +99,9 @@ type Pipeline struct {
 	enc   *Encoder
 	dit   *DiT
 	vae   *VAE
-	lora  *LoRA // the last one asked for, kept in memory
+	loras    map[string]*LoRA // the last ones asked for, by file name
+	combo    *LoRA            // the last several combined
+	comboKey string
 
 	// chroma is the latent shift of each colour asked for so far: finding
 	// one costs seventeen little decodes, and a picture after the first in
@@ -137,10 +166,20 @@ func (p *Pipeline) check(r Request) error {
 		return fmt.Errorf("krea2: a LoRA strength of %g, from 0 to %d", r.LoraStrength, MaxLoRAStrength)
 	case r.Lora != "" && (r.Lora != filepath.Base(r.Lora) || strings.HasPrefix(r.Lora, ".")):
 		return fmt.Errorf("krea2: LoRA %q is not a file name", r.Lora)
+	case len(r.LoRAs()) > MaxLoRAs:
+		return fmt.Errorf("krea2: %d LoRAs, at most %d", len(r.LoRAs()), MaxLoRAs)
 	case r.ChromaStrength < 0 || r.ChromaStrength > MaxChromaStrength:
 		return fmt.Errorf("krea2: a chroma strength of %g, from 0 to %d", r.ChromaStrength, MaxChromaStrength)
 	case r.ChromaSpread < 0 || r.ChromaSpread > 1:
 		return fmt.Errorf("krea2: a chroma spread of %g, from 0 to 1", r.ChromaSpread)
+	}
+	for _, u := range r.Loras {
+		if u.Strength < 0 || u.Strength > MaxLoRAStrength {
+			return fmt.Errorf("krea2: a LoRA strength of %g, from 0 to %d", u.Strength, MaxLoRAStrength)
+		}
+		if u.Name != filepath.Base(u.Name) || strings.HasPrefix(u.Name, ".") {
+			return fmt.Errorf("krea2: LoRA %q is not a file name", u.Name)
+		}
 	}
 	if r.Chroma != "" {
 		if _, err := ParseColour(r.Chroma); err != nil {
@@ -179,30 +218,69 @@ func (p *Pipeline) chromaFor(r Request) (*[16]float32, error) {
 	return &d, nil
 }
 
-// loraFor reads the request's LoRA, or keeps the one read last when it is
-// the same; nil for none.
-func (p *Pipeline) loraFor(r Request) (*LoRA, error) {
-	if r.Lora == "" || r.LoraStrength == 0 {
-		return nil, nil
+// loraFor is the change the request's LoRAs make and the strength to put it
+// on at: the one LoRA and its strength, or several combined with theirs
+// folded in, at 1; nil for none. The LoRAs read last stay in memory.
+func (p *Pipeline) loraFor(r Request) (*LoRA, float32, error) {
+	uses := r.LoRAs()
+	if len(uses) == 0 {
+		return nil, 0, nil
 	}
-	path := filepath.Join(p.o.LoRAs, r.Lora)
-	if p.lora != nil && p.lora.path == path {
-		return p.lora, nil
+	key := ""
+	for _, u := range uses {
+		key += fmt.Sprintf("%s:%g;", u.Name, u.Strength)
 	}
-	if p.dit != nil {
-		// The one on the card goes before this one is read: it is in memory
-		// only for the card's sake.
-		if err := p.dit.SetLoRA(nil, 0); err != nil {
-			return nil, err
+	if len(uses) > 1 && p.combo != nil && p.comboKey == key {
+		return p.combo, 1, nil
+	}
+	if p.loras == nil {
+		p.loras = map[string]*LoRA{}
+	}
+	var need []string
+	for _, u := range uses {
+		if p.loras[u.Name] == nil {
+			need = append(need, u.Name)
 		}
 	}
-	p.lora = nil
-	l, err := OpenLoRA(path)
-	if err != nil {
-		return nil, err
+	if len(need) > 0 && p.dit != nil {
+		// The change on the card goes before more are read: it is in
+		// memory only for the card's sake.
+		if err := p.dit.SetLoRA(nil, 0); err != nil {
+			return nil, 0, err
+		}
 	}
-	p.lora = l
-	return l, nil
+	// Only the LoRAs this picture wants stay.
+	for name := range p.loras {
+		keep := false
+		for _, u := range uses {
+			keep = keep || u.Name == name
+		}
+		if !keep {
+			delete(p.loras, name)
+		}
+	}
+	for _, name := range need {
+		l, err := OpenLoRA(filepath.Join(p.o.LoRAs, name))
+		if err != nil {
+			return nil, 0, err
+		}
+		p.loras[name] = l
+	}
+	if len(uses) == 1 {
+		p.combo, p.comboKey = nil, ""
+		return p.loras[uses[0].Name], uses[0].Strength, nil
+	}
+	ls := make([]*LoRA, len(uses))
+	ss := make([]float32, len(uses))
+	for i, u := range uses {
+		ls[i], ss[i] = p.loras[u.Name], u.Strength
+	}
+	c, err := Combine(ls, ss)
+	if err != nil {
+		return nil, 0, err
+	}
+	p.combo, p.comboKey = c, key
+	return c, 1, nil
 }
 
 // Generate draws one picture. progress, if set, hears about each step.
@@ -237,7 +315,7 @@ func (p *Pipeline) Generate(r Request, progress Progress) (*image.NRGBA, Timings
 	}
 
 	t := time.Now()
-	lora, err := p.loraFor(r)
+	lora, strength, err := p.loraFor(r)
 	if err != nil {
 		return nil, tm, err
 	}
@@ -246,7 +324,7 @@ func (p *Pipeline) Generate(r Request, progress Progress) (*image.NRGBA, Timings
 			return nil, tm, err
 		}
 	}
-	if err := p.dit.SetLoRA(lora, r.LoraStrength); err != nil {
+	if err := p.dit.SetLoRA(lora, strength); err != nil {
 		return nil, tm, err
 	}
 	tm.Load = time.Since(t)

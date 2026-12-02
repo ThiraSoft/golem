@@ -1,6 +1,7 @@
 package krea2
 
 import (
+	"math"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -164,5 +165,46 @@ func TestLoRAPictureMatchesComfyUI(t *testing.T) {
 		if got < run.min {
 			t.Errorf("%s: PSNR %.2f dB against ComfyUI's picture, want %.0f", run.tag, got, run.min)
 		}
+	}
+}
+
+// Combine's change is the sum of each LoRA's at its strength.
+func TestCombineAddsTheChanges(t *testing.T) {
+	mk := func(name string, rank int, alpha float32, seed float32) *LoRA {
+		d := &loraDelta{out: 3, in: 4, rank: rank, alpha: alpha, a: make([]uint16, rank*4), b: make([]uint16, 3*rank)}
+		for i := range d.a {
+			d.a[i] = floatToHalf(seed + float32(i)/8)
+		}
+		for i := range d.b {
+			d.b[i] = floatToHalf(seed - float32(i)/16)
+		}
+		return &LoRA{Name: name, deltas: map[string]*loraDelta{"w": d}}
+	}
+	change := func(d *loraDelta, s float32) []float32 {
+		out := make([]float32, d.out*d.in)
+		for o := 0; o < d.out; o++ {
+			for i := 0; i < d.in; i++ {
+				for r := 0; r < d.rank; r++ {
+					out[o*d.in+i] += s * d.alpha * halfToFloat(d.b[o*d.rank+r]) * halfToFloat(d.a[r*d.in+i])
+				}
+			}
+		}
+		return out
+	}
+	a, b := mk("a", 32, 0.5, 0.25), mk("b", 64, 1, -0.5)
+	c, err := Combine([]*LoRA{a, b}, []float32{1.5, 0.75})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := change(c.deltas["w"], 1)
+	wa, wb := change(a.deltas["w"], 1.5), change(b.deltas["w"], 0.75)
+	for i := range got {
+		want := wa[i] + wb[i]
+		if d := got[i] - want; d > 0.01*float32(math.Abs(float64(want)))+0.01 || -d > 0.01*float32(math.Abs(float64(want)))+0.01 {
+			t.Fatalf("entry %d: %g, want %g", i, got[i], want)
+		}
+	}
+	if c.deltas["w"].rank != 96 {
+		t.Errorf("rank %d, want 96", c.deltas["w"].rank)
 	}
 }

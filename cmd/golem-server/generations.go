@@ -43,6 +43,7 @@ type PictureRequest struct {
 	Seed           uint64
 	Lora           string
 	LoraStrength   float32
+	Loras          []krea2.LoRAUse
 	Chroma         string
 	ChromaStrength float32
 	ChromaSpread   float32
@@ -73,6 +74,7 @@ func toKrea2(r PictureRequest) krea2.Request {
 		Seed:           r.Seed,
 		Lora:           r.Lora,
 		LoraStrength:   r.LoraStrength,
+		Loras:          r.Loras,
 		Chroma:         r.Chroma,
 		ChromaStrength: r.ChromaStrength,
 		ChromaSpread:   r.ChromaSpread,
@@ -200,6 +202,8 @@ type generationRequest struct {
 	// lora_name, and its strength, 1 when not given.
 	Lora         string   `json:"lora"`
 	LoraStrength *float32 `json:"lora_strength"`
+	// Loras are more LoRAs on top of that one, each {name, strength}.
+	Loras []krea2.LoRAUse `json:"loras"`
 	// HidePrompt leaves the prompt out of the PNG's metadata.
 	HidePrompt bool `json:"hide_prompt"`
 	// Stream answers with server-sent events: one a step, then the picture.
@@ -384,6 +388,23 @@ func (req generationRequest) pictureRequest(im Imager) (PictureRequest, error) {
 		if p.LoraStrength < 0 || p.LoraStrength > krea2.MaxLoRAStrength {
 			return p, fmt.Errorf("lora_strength %g: from 0 to %d", p.LoraStrength, krea2.MaxLoRAStrength)
 		}
+	}
+	if len(req.Loras) > 0 {
+		if im != nil && !im.SupportsLoRA() {
+			return p, fmt.Errorf("loras is not supported by this model")
+		}
+		if len(req.Loras) > krea2.MaxLoRAs {
+			return p, fmt.Errorf("loras: at most %d LoRAs in all", krea2.MaxLoRAs)
+		}
+		for _, u := range req.Loras {
+			if u.Name == "" || u.Name != filepath.Base(u.Name) || strings.HasPrefix(u.Name, ".") {
+				return p, fmt.Errorf("lora %q: a file name in the LoRA directory", u.Name)
+			}
+			if u.Strength < 0 || u.Strength > krea2.MaxLoRAStrength {
+				return p, fmt.Errorf("lora strength %g: from 0 to %d", u.Strength, krea2.MaxLoRAStrength)
+			}
+		}
+		p.Loras = req.Loras
 	}
 	if len(req.Images) > 0 {
 		if im != nil && !im.SupportsImages() {

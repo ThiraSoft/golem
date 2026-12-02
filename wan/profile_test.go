@@ -193,3 +193,29 @@ func TestVAEProfile(t *testing.T) {
 	}
 	t.Logf("top two levels, one frame:\n%s", rep)
 }
+
+func TestLoRALoadTime(t *testing.T) {
+	if os.Getenv("GOLEM_WAN_PROFILE") == "" {
+		t.Skip("GOLEM_WAN_PROFILE=1 to run")
+	}
+	o := Default()
+	for _, p := range []string{o.LoRAHigh, o.LoRALow} {
+		start := time.Now()
+		if _, err := OpenLoRA(p); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("%s: %v", p, time.Since(start))
+	}
+	d := device(t)
+	m, err := OpenDiT(d, o.High, 32760, 512<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	l, _ := OpenLoRA(o.LoRAHigh)
+	start := time.Now()
+	if err := m.SetLoRA(l, 1); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("SetLoRA: %v", time.Since(start))
+}
