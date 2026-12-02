@@ -62,6 +62,15 @@ type Request struct {
 	// (more are cut to that). The model sees them as known and goes on
 	// moving the way they move; the answer begins with them, remade.
 	Context []image.Image
+	// HoldColour pulls every frame's brightness, contrast and colour that
+	// part of the way, from 0 to 1, towards those of Reference (colour.go),
+	// against the drift a clip has and a clip going on from another adds
+	// to. 0 leaves the frames as the model makes them.
+	HoldColour float32
+	// Reference is the frame the colour is held to: the first of the video
+	// a clip goes on from. When nil, the start image, or the first frame of
+	// Context.
+	Reference image.Image
 	// LoRAs are more LoRAs of Wan, files in Options.LoRAs, on top of
 	// lightx2v's: a file named for the high-noise expert goes on that one
 	// and its low-noise twin on the other; a file named for neither goes on
@@ -161,6 +170,8 @@ func (p *Pipeline) Resolve(r *Request) error {
 		return fmt.Errorf("wan: no start image")
 	case len(r.Context) >= r.Frames:
 		return fmt.Errorf("wan: %d frames to go on from for a video of %d", len(r.Context), r.Frames)
+	case r.HoldColour < 0 || r.HoldColour > 1:
+		return fmt.Errorf("wan: colour held at %g, from 0 to 1", r.HoldColour)
 	case len(r.LoRAs) > MaxLoRAs:
 		return fmt.Errorf("wan: %d LoRAs, at most %d", len(r.LoRAs), MaxLoRAs)
 	case r.Width%16 != 0 || r.Height%16 != 0 || r.Width < 16 || r.Height < 16:
@@ -575,6 +586,14 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 	// frame to the first new one, is taken off the new frames and let go
 	// over a second (stepFade frames), so that the video drifts into the
 	// colour the model chose instead of jumping there.
+	var ref levels
+	if r.HoldColour > 0 {
+		if r.Reference != nil {
+			ref = measure(StartFrame(r.Reference, r.Width, r.Height))
+		} else {
+			ref = measure(known[0])
+		}
+	}
 	var held [][]float32
 	var gain, off, step [3]float32
 	gain = [3]float32{1, 1, 1}
@@ -598,6 +617,7 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 		for j := range rgb {
 			rgb[j] = min(max(rgb[j], 0), 1)
 		}
+		holdColour(rgb, ref, r.HoldColour)
 		return emit(i, Frame(rgb, r.Width, r.Height))
 	}
 	err = v.Decode(x, T, h, w, func(i int, rgb []float32) error {

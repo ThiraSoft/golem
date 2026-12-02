@@ -35,6 +35,10 @@ type videoRequest struct {
 	// Context is the frames to go on from (base64 pictures), the last of a
 	// video this one continues; Image is then not needed.
 	Context []string `json:"context"`
+	// HoldColour, from 0 to 1, pulls every frame's levels towards those of
+	// Reference (base64), or of the first frame when there is none.
+	HoldColour float32 `json:"hold_colour"`
+	Reference  string  `json:"reference"`
 	// Loras are Wan LoRAs on top of lightx2v's, {high, low, strength}.
 	Loras  []wan.LoRAUse `json:"loras"`
 	Stream bool          `json:"stream"`
@@ -71,6 +75,14 @@ func (req videoRequest) wanRequest() (wan.Request, int, error) {
 		r.Context = append(r.Context, img)
 	}
 	r.LoRAs = req.Loras
+	r.HoldColour = req.HoldColour
+	if req.Reference != "" {
+		img, err := decodeImageBase64(req.Reference)
+		if err != nil {
+			return r, 0, fmt.Errorf("reference: %w", err)
+		}
+		r.Reference = img
+	}
 	if req.Size != "" {
 		w, h, ok := strings.Cut(req.Size, "x")
 		wi, e1 := strconv.Atoi(w)
