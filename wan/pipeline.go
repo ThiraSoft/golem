@@ -1,0 +1,375 @@
+package wan
+
+// Image to video the way ComfyUI's Wan 2.2 template makes it: the start
+// image and the prompt to 1 + 4k frames, the high-noise expert for the
+// first half of the steps and the low-noise one for the rest, euler over
+// the simple schedule at a shift of 5, and by default lightx2v's LoRAs at
+// four steps without guidance.
+//
+// One network on the card at a time: the text encoder (its weights in
+// system memory), the VAE's encoder, the high expert, the low expert, the
+// VAE's decoder. Each expert is 14 GB and loads at its turn; the card
+// holds as many of its blocks as fit and reads the rest across the bus.
+
+import (
+	"fmt"
+	"image"
+	"os"
+	"time"
+
+	"github.com/ThiraSoft/golem/krea2"
+	"github.com/ThiraSoft/golem/vk"
+)
+
+// The template's defaults.
+const (
+	DefaultWidth   = 640
+	DefaultHeight  = 640
+	DefaultFrames  = 81
+	DefaultSteps   = 4
+	DefaultCFG     = 1.0
+	DefaultFPS     = 16
+	QualitySteps   = 20 // without the LoRAs
+	QualityCFG     = 3.5
+	DefaultNegative = "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，" +
+		"JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，" +
+		"手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
+)
+
+// Request is one video.
+type Request struct {
+	Image    image.Image
+	Prompt   string
+	Negative string // "" for the template's
+	Width    int    // 0 for the defaults; multiples of 16
+	Height   int
+	Frames   int // 1 + 4k
+	Steps    int
+	CFG      float32
+	Seed     uint64
+	// Switch is the step the low-noise expert takes over at; 0 for half.
+	Switch int
+	// NoLoRA leaves the four-step LoRAs off, for the twenty-step template.
+	NoLoRA bool
+
+	start []float32 // in tests, the start frame already sized
+}
+
+// Timings is where a video's time went.
+type Timings struct {
+	Text, VAEEncode, Load, Sample, Decode, Total time.Duration
+	Steps                                        []time.Duration
+}
+
+// Progress is told what is happening: a stage, and a step of steps.
+type Progress func(stage string, step, steps int)
+
+// Pipeline holds the card and what stays loaded between videos.
+type Pipeline struct {
+	o     Options
+	d     *vk.Device
+	tok   *Tokenizer
+	vae   *VAE
+	vaeHW [2]int
+	conds map[string][]float32
+	order []string
+	// probe, in tests, sees the latents along the way.
+	probe func(name string, x []float32)
+}
+
+// Open opens the card and the tokenizer; the networks load as a video
+// wants them.
+func Open(o Options) (*Pipeline, error) {
+	for _, f := range []string{o.High, o.Low, o.Encoder, o.VAE} {
+		if _, err := os.Stat(f); err != nil {
+			return nil, fmt.Errorf("wan: %w", err)
+		}
+	}
+	d, err := vk.Open()
+	if err != nil {
+		return nil, err
+	}
+	tok, err := OpenTokenizer(o.Encoder)
+	if err != nil {
+		d.Close()
+		return nil, err
+	}
+	return &Pipeline{o: o, d: d, tok: tok, conds: map[string][]float32{}}, nil
+}
+
+// Resolve fills in a request's defaults and checks it.
+func (p *Pipeline) Resolve(r *Request) error {
+	if r.Width == 0 {
+		r.Width = DefaultWidth
+	}
+	if r.Height == 0 {
+		r.Height = DefaultHeight
+	}
+	if r.Frames == 0 {
+		r.Frames = DefaultFrames
+	}
+	lora := !r.NoLoRA && p.o.LoRAHigh != "" && p.o.LoRALow != ""
+	if r.Steps == 0 {
+		r.Steps = DefaultSteps
+		if !lora {
+			r.Steps = QualitySteps
+		}
+	}
+	if r.CFG == 0 {
+		r.CFG = DefaultCFG
+		if !lora {
+			r.CFG = QualityCFG
+		}
+	}
+	if r.Switch == 0 {
+		r.Switch = r.Steps / 2
+	}
+	if r.Negative == "" {
+		r.Negative = DefaultNegative
+	}
+	switch {
+	case r.Image == nil:
+		return fmt.Errorf("wan: no start image")
+	case r.Width%16 != 0 || r.Height%16 != 0 || r.Width < 16 || r.Height < 16:
+		return fmt.Errorf("wan: %d × %d, want multiples of 16", r.Width, r.Height)
+	case r.Width*r.Height > 1280*720:
+		return fmt.Errorf("wan: %d × %d is past 1280 × 720", r.Width, r.Height)
+	case r.Frames < 1 || (r.Frames-1)%4 != 0 || r.Frames > 161:
+		return fmt.Errorf("wan: %d frames, want 1 + 4k up to 161", r.Frames)
+	case r.Steps < 1 || r.Steps > 100 || r.Switch < 0 || r.Switch > r.Steps:
+		return fmt.Errorf("wan: %d steps switching at %d", r.Steps, r.Switch)
+	}
+	return nil
+}
+
+// encode is the prompt's conditioning, from a cache of the last few.
+func (p *Pipeline) encode(prompts ...string) ([][]float32, error) {
+	out := make([][]float32, len(prompts))
+	var missing []int
+	for i, s := range prompts {
+		if c, ok := p.conds[s]; ok {
+			out[i] = c
+		} else {
+			missing = append(missing, i)
+		}
+	}
+	if len(missing) == 0 {
+		return out, nil
+	}
+	e, err := OpenEncoder(p.d, p.o.Encoder)
+	if err != nil {
+		return nil, err
+	}
+	defer e.Close()
+	for _, i := range missing {
+		c, err := e.Encode(p.tok.Encode(prompts[i]))
+		if err != nil {
+			return nil, err
+		}
+		out[i] = c
+		p.conds[prompts[i]] = c
+		p.order = append(p.order, prompts[i])
+		if len(p.order) > 8 {
+			delete(p.conds, p.order[0])
+			p.order = p.order[1:]
+		}
+	}
+	return out, nil
+}
+
+func (p *Pipeline) openVAE(h, w int) (*VAE, error) {
+	if p.vae != nil && p.vaeHW == [2]int{h, w} {
+		return p.vae, nil
+	}
+	if p.vae != nil {
+		p.vae.Close()
+		p.vae = nil
+	}
+	v, err := OpenVAE(p.d, p.o.VAE, h, w)
+	if err != nil {
+		return nil, err
+	}
+	p.vae, p.vaeHW = v, [2]int{h, w}
+	return v, nil
+}
+
+// Generate makes the video and hands each frame to emit as the decoder
+// makes it.
+func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) error, progress Progress) (Timings, error) {
+	var tm Timings
+	start := time.Now()
+	if progress == nil {
+		progress = func(string, int, int) {}
+	}
+	if err := p.Resolve(&r); err != nil {
+		return tm, err
+	}
+	cfg := r.CFG != 1
+	progress("text", 0, 1)
+	t0 := time.Now()
+	prompts := []string{r.Prompt}
+	if cfg {
+		prompts = append(prompts, r.Negative)
+	}
+	conds, err := p.encode(prompts...)
+	if err != nil {
+		return tm, err
+	}
+	tm.Text = time.Since(t0)
+
+	// The conditioning video: the start frame, then grey.
+	progress("vae encode", 0, 1)
+	t0 = time.Now()
+	v, err := p.openVAE(r.Height, r.Width)
+	if err != nil {
+		return tm, err
+	}
+	start0 := r.start
+	if start0 == nil {
+		start0 = StartFrame(r.Image, r.Width, r.Height)
+	}
+	grey := make([]float32, len(start0))
+	for i := range grey {
+		grey[i] = 0.5
+	}
+	frames := make([][]float32, r.Frames)
+	frames[0] = start0
+	for i := 1; i < r.Frames; i++ {
+		frames[i] = grey
+	}
+	img, err := v.Encode(frames, r.Height, r.Width)
+	if err != nil {
+		return tm, err
+	}
+	v.Trim()
+	latentIn(img)
+	tm.VAEEncode = time.Since(t0)
+
+	T, h, w := 1+(r.Frames-1)/4, r.Height/8, r.Width/8
+	plane := T * h * w
+	cond := make([]float32, ditIn*plane)
+	for c := 0; c < 4; c++ {
+		for i := 0; i < h*w; i++ { // the start image's latent frame
+			cond[(16+c)*plane+i] = 1
+		}
+	}
+	copy(cond[20*plane:], img)
+	x := krea2.TorchCPURandn(r.Seed, 16*plane)
+	sig := Sigmas(r.Steps, Shift)
+	// noise_scaling: sigma·noise + (1 - sigma)·latent, the latent being
+	// process_latent_in of the empty one's zeros.
+	for c := 0; c < 16; c++ {
+		empty := -latentMean[c] / latentStd[c]
+		for i := c * plane; i < (c+1)*plane; i++ {
+			x[i] = sig[0]*x[i] + (1-sig[0])*empty
+		}
+	}
+	if p.probe != nil {
+		p.probe("cond", cond)
+	}
+
+	t0 = time.Now()
+	for _, expert := range []int{0, 1} {
+		first, last := 0, r.Switch
+		path, lpath := p.o.High, p.o.LoRAHigh
+		if expert == 1 {
+			first, last = r.Switch, r.Steps
+			path, lpath = p.o.Low, p.o.LoRALow
+		}
+		if first == last {
+			continue
+		}
+		progress("load", expert, 2)
+		tl := time.Now()
+		m, err := OpenDiT(p.d, path, plane/4, 512<<20)
+		if err != nil {
+			return tm, err
+		}
+		if !r.NoLoRA && lpath != "" {
+			l, err := OpenLoRA(lpath)
+			if err == nil {
+				err = m.SetLoRA(l, 1)
+			}
+			if err != nil {
+				m.Close()
+				return tm, err
+			}
+		}
+		tm.Load += time.Since(tl)
+		for s := first; s < last; s++ {
+			progress("sample", s, r.Steps)
+			ts := time.Now()
+			copy(cond, x)
+			if err := m.SetText(conds[0]); err != nil {
+				m.Close()
+				return tm, err
+			}
+			vel, err := m.Call(cond, T, h, w, sig[s]*1000)
+			if err != nil {
+				m.Close()
+				return tm, err
+			}
+			if cfg {
+				if err := m.SetText(conds[1]); err != nil {
+					m.Close()
+					return tm, err
+				}
+				un, err := m.Call(cond, T, h, w, sig[s]*1000)
+				if err != nil {
+					m.Close()
+					return tm, err
+				}
+				for i := range vel {
+					vel[i] = un[i] + r.CFG*(vel[i]-un[i])
+				}
+			}
+			if p.probe != nil {
+				p.probe(fmt.Sprintf("v%d", s), vel)
+			}
+			euler(x, vel, sig[s], sig[s+1])
+			tm.Steps = append(tm.Steps, time.Since(ts))
+		}
+		m.Close()
+		if p.probe != nil {
+			out := append([]float32(nil), x...)
+			latentOut(out)
+			p.probe([]string{"high", "low"}[expert], out)
+		}
+	}
+	tm.Sample = time.Since(t0) - tm.Load
+
+	progress("decode", 0, r.Frames)
+	t0 = time.Now()
+	latentOut(x)
+	err = v.Decode(x, T, h, w, func(i int, rgb []float32) error {
+		progress("decode", i+1, r.Frames)
+		return emit(i, Frame(rgb, r.Width, r.Height))
+	})
+	v.Trim()
+	tm.Decode = time.Since(t0)
+	tm.Total = time.Since(start)
+	return tm, err
+}
+
+// euler is one step of ComfyUI's euler for a flow model: the denoised
+// latent is x - sigma·v, the derivative (x - denoised) / sigma, and x moves
+// along it to the next sigma.
+func euler(x, v []float32, sigma, next float32) {
+	for i := range x {
+		den := x[i] - v[i]*sigma
+		d := (x[i] - den) / sigma
+		x[i] += d * (next - sigma)
+	}
+}
+
+// Close frees the card.
+func (p *Pipeline) Close() {
+	if p.vae != nil {
+		p.vae.Close()
+		p.vae = nil
+	}
+	if p.d != nil {
+		p.d.Close()
+		p.d = nil
+	}
+}
