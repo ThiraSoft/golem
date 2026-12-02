@@ -124,3 +124,41 @@ func (k *K2) ZeroSide(r *Recorder, side *Buffer) {
 	r.Fill(side, 0)
 	r.Barrier()
 }
+
+// Streamed weights: a network bigger than the card keeps some of its
+// weights in system memory and copies them, before they are used, into slots
+// on the card that the products read. A product reading across the bus reads
+// its weights again for every band of columns; a copy reads them once.
+
+// AddStreamedWeights keeps one tensor's bytes in system memory, to be copied
+// into a slot (CopyWeights), and returns its handle.
+func (k *K2) AddStreamedWeights(data []byte) (int, error) {
+	size := (len(data) + 15) &^ 15
+	b, err := k.d.Host(size, bufferUsageStorage|bufferUsageTransferSrc)
+	if err != nil {
+		return 0, err
+	}
+	copyWide(b.Bytes(), data)
+	k.weights = append(k.weights, b)
+	return len(k.weights) - 1, nil
+}
+
+// AddSlot makes room on the card for weights of bytes, which CopyWeights
+// fills, and returns its handle.
+func (k *K2) AddSlot(bytes int) (int, error) {
+	b, err := k.d.Local((bytes+15)&^15, bufferUsageStorage|bufferUsageTransferDst)
+	if err != nil {
+		return 0, err
+	}
+	k.weights = append(k.weights, b)
+	return len(k.weights) - 1, nil
+}
+
+// CopyWeights records a copy of the weights of handle src into the slot dst.
+// A barrier follows.
+func (k *K2) CopyWeights(r *Recorder, dst, src int) {
+	s, d := k.weights[src], k.weights[dst]
+	region := bufferCopy{size: uint64(min(s.size, d.size))}
+	vkCmdCopyBuffer(r.cb, s.handle, d.handle, 1, &region)
+	r.Barrier()
+}

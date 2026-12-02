@@ -23,6 +23,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"strings"
+	"time"
 
 	"github.com/ThiraSoft/golem/tensors"
 	"github.com/ThiraSoft/golem/vk"
@@ -53,10 +55,18 @@ const (
 // width (WanModel's EmbedND: d - 4·(d/6), 2·(d/6), 2·(d/6) entries).
 var ropeAxes = [3]int{ditHeadDim - 4*(ditHeadDim/6), 2 * (ditHeadDim / 6), 2 * (ditHeadDim / 6)}
 
+// cardBlocks, when not negative, caps the blocks on the card: the tests
+// stream the rest at sizes where everything would fit.
+var cardBlocks = -1
+
 // product is one linear layer on the machine.
 type product struct {
-	name       string
-	w          int
+	name string
+	w    int
+	// src, for a block that does not fit on the card, is its weights in
+	// system memory, copied into the slot w before the block runs.
+	src        int
+	streamed   bool
 	fp8        bool
 	scale      float32
 	bias       uint32
@@ -95,6 +105,11 @@ type DiT struct {
 
 	lora     *loraState
 	programs map[progKey]*vk.Program
+	// timeline, in the profile tests, gets a stamp after each step of a
+	// block, named for what it was.
+	timeline *vk.Timeline
+	// partTimes, when not nil, gets each part's wall time of a call.
+	partTimes []time.Duration
 	ropeKey  [3]int
 }
 
@@ -208,25 +223,37 @@ func OpenDiT(d *vk.Device, path string, maxTokens int, reserve uint64) (*DiT, er
 	m.k.ReserveAttention(max(N, TextLen), ditHeads)
 	working := uint64(a.n)*4 + uint64(m.k.KVBytes())
 
-	// The small products and the patch embedding first, on the card.
-	upload := func(p *product, host bool) error {
+	// The small products and the patch embedding first, on the card. A
+	// block that does not fit stays in system memory and is copied into
+	// the slots before it runs.
+	var slots [10]int
+	dr, err := newDirectReader(ck.m)
+	if err != nil {
+		return fail(err)
+	}
+	defer dr.close()
+	upload := func(p *product, host bool, slot int) error {
 		t, err := ck.get(p.name+".weight", "F8_E4M3", p.rows, p.cols)
 		if err != nil {
 			return err
 		}
-		add := m.k.AddWeights
-		if host {
-			add = m.k.AddHostWeights
-			m.hostBytes += len(t.Raw)
-		} else {
-			m.cardBytes += len(t.Raw)
+		raw, err := dr.read(t)
+		if err != nil {
+			return err
 		}
-		p.w, err = add(t.Raw)
 		m.products[p.name] = p
+		if host {
+			m.hostBytes += len(raw)
+			p.src, err = m.k.AddStreamedWeights(raw)
+			p.w, p.streamed = slot, true
+			return err
+		}
+		m.cardBytes += len(raw)
+		p.w, err = m.k.AddWeights(raw)
 		return err
 	}
 	for _, p := range []*product{&m.text0, &m.text2, &m.time0, &m.time2, &m.tproj, &m.head} {
-		if err := upload(p, false); err != nil {
+		if err := upload(p, false, 0); err != nil {
 			return fail(err)
 		}
 	}
@@ -254,6 +281,19 @@ func OpenDiT(d *vk.Device, path string, maxTokens int, reserve uint64) (*DiT, er
 	if free == 0 { // no budget extension: trust the card is ours
 		room = 1 << 62
 	}
+	if cardBlocks >= 0 {
+		room = min(room, cardBlocks*blockBytes+blockBytes)
+	}
+	// Room for the slots, when not every block fits.
+	if room < ditBlocks*blockBytes {
+		room -= blockBytes
+		for j, p := range m.blocks[0].all() {
+			if slots[j], err = m.k.AddSlot(p.rows * p.cols); err != nil {
+				return fail(err)
+			}
+		}
+		m.cardBytes += blockBytes
+	}
 	for i := range m.blocks {
 		host := room < blockBytes
 		if !host {
@@ -262,12 +302,11 @@ func OpenDiT(d *vk.Device, path string, maxTokens int, reserve uint64) (*DiT, er
 		} else {
 			m.inHost++
 		}
-		for _, p := range m.blocks[i].all() {
-			if err := upload(p, host); err != nil {
+		for j, p := range m.blocks[i].all() {
+			if err := upload(p, host, slots[j]); err != nil {
 				return fail(err)
 			}
 		}
-		madviseBlock(ck, i)
 	}
 	return m, nil
 }
@@ -286,6 +325,7 @@ func (m *DiT) mm(r *vk.Recorder, p *product, cols, x, xStride, xHalves, y, yStri
 	mm := vk.K2MM{Outputs: uint32(p.rows), Inputs: uint32(p.cols), Cols: cols, X: x, XStride: xStride,
 		Y: y, YStride: yStride, Bias: p.bias, Scale: p.scale, Mode: mode, GateA: gateA, GateB: gateB, XHalves: xHalves}
 	m.k.MM(r, p.w, p.fp8, m.withLoRA(r, p, mm))
+	m.timeline.Stamp(r, "mm "+p.name[strings.LastIndex(p.name[:max(0, strings.LastIndex(p.name, "."))], ".")+1:])
 }
 
 // recordHead records the timestep's vectors and the patches' embedding into x.
@@ -318,15 +358,25 @@ func (m *DiT) recordBlock(r *vk.Recorder, i int, N uint32) {
 			Weight: vk.K2None, Bias: vk.K2None,
 			ScaleA: m.e0 + scale*W, ScaleB: b.mod + scale*W, ShiftA: m.e0 + shift*W, ShiftB: b.mod + shift*W,
 			Eps: ditEps, Halves: 1})
+		m.timeline.Stamp(r, "norm")
 	}
 	rms := func(at, rows, w uint32) {
 		m.k.WanNorm(r, vk.K2WanNorm{Src: at, SrcStride: W, Dst: at, DstStride: W, N: W, Rows: rows,
 			Weight: w, Bias: vk.K2None, ScaleA: vk.K2None, Eps: ditEps, RMS: 1})
+		m.timeline.Stamp(r, "rms")
 	}
 	attn := func(keys uint32) {
 		m.k.Attn(r, vk.K2Attn{Q: m.q, QStride: W, K: m.kb, KStride: W, V: m.vb, VStride: W, O: m.att, OStride: W,
 			Queries: N, Keys: keys, Group: 1, Scale: float32(1 / math.Sqrt(ditHeadDim)),
 			Heads: ditHeads, Seqs: 1, HeadDim: ditHeadDim})
+		m.timeline.Stamp(r, fmt.Sprintf("attn %d keys", keys))
+	}
+
+	if b.sq.streamed {
+		for _, p := range b.all() {
+			m.k.CopyWeights(r, p.w, p.src)
+		}
+		m.timeline.Stamp(r, "copy weights")
 	}
 
 	// Self attention.
@@ -339,12 +389,14 @@ func (m *DiT) recordBlock(r *vk.Recorder, i int, N uint32) {
 	rms(m.kb, N, b.sNormK)
 	m.k.Rope(r, vk.K2Rope{X: m.q, Stride: W, Heads: ditHeads, Dim: ditHeadDim, Tokens: N, Table: m.table})
 	m.k.Rope(r, vk.K2Rope{X: m.kb, Stride: W, Heads: ditHeads, Dim: ditHeadDim, Tokens: N, Table: m.table})
+	m.timeline.Stamp(r, "rope")
 	attn(N)
 	m.mm(r, &b.so, N, m.att, W, 0, m.x, W, vk.K2GatedAdd, m.e0+2*W, b.mod+2*W)
 
 	// Cross attention, from norm3(x) to the prompt.
 	m.k.WanNorm(r, vk.K2WanNorm{Src: m.x, SrcStride: W, Dst: nhH, DstStride: W, N: W, Rows: N,
 		Weight: b.n3w, Bias: b.n3b, ScaleA: vk.K2None, Eps: ditEps, Halves: 1})
+	m.timeline.Stamp(r, "norm")
 	m.mm(r, &b.cq, N, nhH, W, 1, m.q, W, vk.K2Store, 0, 0)
 	m.loraStack(r, TextLen, m.ctxE, 0, &b.ck, &b.cv)
 	m.mm(r, &b.ck, TextLen, m.ctxE, W, 0, m.kb, W, vk.K2Store, 0, 0)
@@ -361,6 +413,7 @@ func (m *DiT) recordBlock(r *vk.Recorder, i int, N uint32) {
 		m.mm(r, &b.f0, cols, nhH+c0*W, W, 1, m.ffY, ditFFN, vk.K2Store, 0, 0)
 		m.k.Act(r, vk.K2Act{X: m.ffY, XStride: ditFFN, N: ditFFN, Rows: cols, Op: vk.K2Gelu,
 			Dst: 2 * m.ffH, DstStride: ditFFN, Halves: 1})
+		m.timeline.Stamp(r, "gelu")
 		m.mm(r, &b.f2, cols, 2*m.ffH, ditFFN, 1, m.x+c0*W, W, vk.K2GatedAdd, m.e0+5*W, b.mod+5*W)
 	}
 }
@@ -460,8 +513,12 @@ func (m *DiT) run(x []float32, T, H, W int, t float32, last int) error {
 		if err != nil {
 			return err
 		}
+		ts := time.Now()
 		if err := p.Run(); err != nil {
 			return err
+		}
+		if m.partTimes != nil {
+			m.partTimes = append(m.partTimes, time.Since(ts))
 		}
 	}
 	return nil
@@ -560,8 +617,6 @@ func ropeTable(T, ph, pw int) []float32 {
 	}
 	return out
 }
-
-func madviseBlock(ck *checkpoint, i int) {}
 
 // forget closes every recorded program.
 func (m *DiT) forget() {

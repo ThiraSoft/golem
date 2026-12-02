@@ -33,6 +33,7 @@ import (
 	"github.com/ThiraSoft/golem/nomic"
 	"github.com/ThiraSoft/golem/sample"
 	"github.com/ThiraSoft/golem/stt"
+	"github.com/ThiraSoft/golem/wan"
 	"github.com/ThiraSoft/golem/yue2"
 )
 
@@ -55,6 +56,7 @@ func main() {
 	krea2Dir := flag.String("krea2", os.Getenv("GOLEM_KREA2"), "a ComfyUI directory holding Krea 2's three files, to answer /v1/images/generations with (or GOLEM_KREA2)")
 	flux3Dir := flag.String("flux3", os.Getenv("GOLEM_FLUX3"), "a ComfyUI directory holding FLUX 3's three files, to answer /v1/images/generations with (or GOLEM_FLUX3)")
 	layaDir := flag.String("laya", os.Getenv("GOLEM_LAYA"), "a Laya checkpoint directory as Hugging Face ships it, to answer Jev's /v1/systemone with (or GOLEM_LAYA)")
+	wanDir := flag.String("wan", os.Getenv("GOLEM_WAN"), "a ComfyUI directory holding Wan 2.2's image to video files, to answer /v1/videos/generations with (or GOLEM_WAN)")
 	yue2Dir := flag.String("yue2", os.Getenv("GOLEM_YUE2"), "directory holding YuE2's GGUF files, to answer yue-server routes with (or GOLEM_YUE2)")
 	yue2Context := flag.Int("yue2-context", 24576, "positions to keep in YuE2's KV cache; 24576 by default")
 	krea2Keep := flag.Bool("krea2-keep", false, "keep Krea 2's twelve-gigabyte DiT on the card between pictures")
@@ -71,9 +73,13 @@ func main() {
 		return
 	}
 
-	if *model == "" && *sttDir == "" && *embedPath == "" && *krea2Dir == "" && *flux3Dir == "" && *layaDir == "" && *yue2Dir == "" {
-		fail(fmt.Errorf("no model: pass -model, -stt, -embed, -krea2, -flux3, -laya or -yue2, or set GOLEM_MODEL, GOLEM_STT, GOLEM_EMBED, GOLEM_KREA2, GOLEM_FLUX3, GOLEM_LAYA or GOLEM_YUE2"))
+	if *model == "" && *sttDir == "" && *embedPath == "" && *krea2Dir == "" && *flux3Dir == "" && *layaDir == "" && *yue2Dir == "" && *wanDir == "" {
+		fail(fmt.Errorf("no model: pass -model, -stt, -embed, -krea2, -flux3, -laya, -yue2 or -wan, or set GOLEM_MODEL, GOLEM_STT, GOLEM_EMBED, GOLEM_KREA2, GOLEM_FLUX3, GOLEM_LAYA, GOLEM_YUE2 or GOLEM_WAN"))
 	}
+	if *wanDir != "" && (*model != "" || *krea2Dir != "" || *flux3Dir != "" || *yue2Dir != "") {
+		fail(fmt.Errorf("cannot combine -wan with -model, -krea2, -flux3 or -yue2 on the card"))
+	}
+	wanSource = *wanDir
 	if *krea2Dir != "" && *flux3Dir != "" {
 		fail(fmt.Errorf("cannot use -krea2 and -flux3 together"))
 	}
@@ -282,6 +288,9 @@ func sttOnVulkan(m *stt.Model, vulkan bool, streams int) {
 // both, and no conversation. Server.Handler registers the conversation route
 // only when there is a pool, so what this listens on is /v1/models and the
 // routes of what it carries.
+// wanSource is -wan's directory.
+var wanSource string
+
 func serveWithoutConversation(dir, embedPath, krea2Dir string, krea2Keep bool, flux3Dir string, flux3Keep bool, layaDir, yue2Dir string, yue2Context int, addr string, streams int, vulkan bool) {
 	start := time.Now()
 	var name string
@@ -360,6 +369,19 @@ func serveWithoutConversation(dir, embedPath, krea2Dir string, krea2Keep bool, f
 			name = "yue2"
 		}
 		carries = append(carries, "songs")
+	}
+	if wanSource != "" {
+		p, err := wan.Open(wan.ComfyUI(wanSource))
+		if err != nil {
+			fail(fmt.Errorf("wan: %w", err))
+		}
+		defer p.Close()
+		server.SetWan(p)
+		if name == "" {
+			name = "wan"
+		}
+		carries = append(carries, "videos")
+		fmt.Fprintf(os.Stderr, "wan from %s, every network read when a video wants it\n", wanSource)
 	}
 	server.name = name
 

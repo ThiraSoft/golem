@@ -40,6 +40,7 @@ type Server struct {
 	sttGroup *stt.Group
 	embed    Embedder
 	imager   Imager
+	video    *videoMaker
 	decider  Decider
 	yue2     *yue2Queue
 	// tokens is what a grammar reads the vocabulary through. It is built on
@@ -141,6 +142,9 @@ func (s *Server) Handler() http.Handler {
 	}
 	if s.imager != nil {
 		mux.HandleFunc("POST /v1/images/generations", s.generations)
+	}
+	if s.video != nil {
+		mux.HandleFunc("POST /v1/videos/generations", s.videos)
 	}
 	// Laya when there is one; the chat model otherwise.
 	if s.decider != nil || s.pool != nil {

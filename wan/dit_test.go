@@ -9,6 +9,9 @@ import (
 // had, against its float32 forward on the CPU (ref/wan/dump.py dit_*).
 func TestDiTMatchesComfyUI(t *testing.T) {
 	f := loadFixtures(t)
+	// Half the blocks streamed from system memory, as at full size.
+	cardBlocks = 20
+	defer func() { cardBlocks = -1 }()
 	o := Default()
 	for _, which := range []string{"high", "low"} {
 		t.Run(which, func(t *testing.T) {

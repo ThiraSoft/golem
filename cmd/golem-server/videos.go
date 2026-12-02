@@ -1,0 +1,181 @@
+package main
+
+// Videos: POST /v1/videos/generations, Wan 2.2's image to video. A start
+// image (base64, as the pictures' references are sent) and a prompt in; an
+// MP4 out, base64 in the answer. With stream set, server-sent events as the
+// pictures' are: video_generation.progress with the stage and its step, then
+// video_generation.completed with the video, or error. One video at a time.
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"image"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ThiraSoft/golem/wan"
+)
+
+type videoRequest struct {
+	Prompt         string   `json:"prompt"`
+	NegativePrompt string   `json:"negative_prompt"`
+	Image          string   `json:"image"`
+	Size           string   `json:"size"`
+	Frames         int      `json:"frames"`
+	FPS            int      `json:"fps"`
+	Steps          int      `json:"steps"`
+	CFG            *float32 `json:"cfg"`
+	Seed           *int64   `json:"seed"`
+	NoLoRA         bool     `json:"no_lora"`
+	Stream         bool     `json:"stream"`
+}
+
+type videoMaker struct {
+	mu sync.Mutex
+	p  *wan.Pipeline
+}
+
+// SetWan wires Wan 2.2 to answer video requests.
+func (s *Server) SetWan(p *wan.Pipeline) { s.video = &videoMaker{p: p} }
+
+func (req videoRequest) wanRequest() (wan.Request, int, error) {
+	r := wan.Request{Prompt: req.Prompt, Negative: req.NegativePrompt, Frames: req.Frames, Steps: req.Steps, NoLoRA: req.NoLoRA}
+	if strings.TrimSpace(req.Prompt) == "" {
+		return r, 0, fmt.Errorf("a video wants a prompt")
+	}
+	if req.Image == "" {
+		return r, 0, fmt.Errorf("a video wants a start image")
+	}
+	img, err := decodeImageBase64(req.Image)
+	if err != nil {
+		return r, 0, err
+	}
+	r.Image = img
+	if req.Size != "" {
+		w, h, ok := strings.Cut(req.Size, "x")
+		wi, e1 := strconv.Atoi(w)
+		hi, e2 := strconv.Atoi(h)
+		if !ok || e1 != nil || e2 != nil {
+			return r, 0, fmt.Errorf("size %q is not WIDTHxHEIGHT", req.Size)
+		}
+		r.Width, r.Height = wi, hi
+	}
+	if req.CFG != nil {
+		r.CFG = *req.CFG
+	}
+	if req.Seed != nil && *req.Seed >= 0 {
+		r.Seed = uint64(*req.Seed)
+	} else {
+		r.Seed = uint64(time.Now().UnixNano() & (1<<48 - 1))
+	}
+	fps := req.FPS
+	if fps <= 0 {
+		fps = wan.DefaultFPS
+	}
+	return r, fps, nil
+}
+
+// make makes the video into an MP4 and returns its bytes.
+func (v *videoMaker) make(r wan.Request, fps int, progress wan.Progress) ([]byte, wan.Timings, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	f, err := os.CreateTemp("", "golem-wan-*.mp4")
+	if err != nil {
+		return nil, wan.Timings{}, err
+	}
+	path := f.Name()
+	f.Close()
+	defer os.Remove(path)
+	var mp4 *wan.MP4
+	tm, err := v.p.Generate(r, func(i int, fr *image.NRGBA) error {
+		if mp4 == nil {
+			var err error
+			if mp4, err = wan.NewMP4(path, fr.Rect.Dx(), fr.Rect.Dy(), fps); err != nil {
+				return err
+			}
+		}
+		return mp4.Write(fr)
+	}, progress)
+	if mp4 != nil {
+		if cerr := mp4.Close(); err == nil {
+			err = cerr
+		}
+	}
+	if err != nil {
+		return nil, tm, err
+	}
+	data, err := os.ReadFile(path)
+	return data, tm, err
+}
+
+func (s *Server) videos(w http.ResponseWriter, r *http.Request) {
+	var req videoRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		refuse(w, http.StatusBadRequest, "invalid_request_error", "the request body is not the JSON this endpoint reads: "+err.Error())
+		return
+	}
+	wr, fps, err := req.wanRequest()
+	if err == nil {
+		err = s.video.p.Resolve(&wr)
+	}
+	if err != nil {
+		refuse(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	note := func(tm wan.Timings) {
+		if rec, ok := w.(*recorder); ok {
+			rec.reason = fmt.Sprintf("%dx%d, %d frames, %d steps, seed %d, %s", wr.Width, wr.Height, wr.Frames, wr.Steps, wr.Seed, tm.Total.Round(time.Millisecond))
+		}
+	}
+	answer := func(data []byte) map[string]any {
+		return map[string]any{
+			"created_at": time.Now().Unix(),
+			"b64_mp4":    base64.StdEncoding.EncodeToString(data),
+			"seed":       wr.Seed,
+			"size":       fmt.Sprintf("%dx%d", wr.Width, wr.Height),
+			"frames":     wr.Frames,
+			"fps":        fps,
+		}
+	}
+	if !req.Stream {
+		data, tm, err := s.video.make(wr, fps, nil)
+		note(tm)
+		if err != nil {
+			refuse(w, http.StatusInternalServerError, "server_error", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, answer(data))
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		refuse(w, http.StatusInternalServerError, "server_error", "this connection cannot be streamed to")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	var smu sync.Mutex
+	send := func(kind string, body map[string]any) {
+		smu.Lock()
+		defer smu.Unlock()
+		body["type"] = kind
+		data, _ := json.Marshal(body)
+		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, data)
+		flusher.Flush()
+	}
+	data, tm, err := s.video.make(wr, fps, func(stage string, step, steps int) {
+		send("video_generation.progress", map[string]any{"stage": stage, "step": step, "steps": steps})
+	})
+	note(tm)
+	if err != nil {
+		send("error", map[string]any{"error": map[string]any{"type": "server_error", "message": err.Error()}})
+		return
+	}
+	send("video_generation.completed", answer(data))
+}

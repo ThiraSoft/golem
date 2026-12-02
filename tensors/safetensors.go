@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"syscall"
+	"unsafe"
 )
 
 // Tensor describes one tensor of the file and points at its bytes, without
@@ -148,3 +149,14 @@ func (m *Model) Close() error {
 	syscall.Munmap(m.mapped)
 	return m.file.Close()
 }
+
+// Offset is where a tensor's bytes start in the file.
+func (m *Model) Offset(t Tensor) int64 {
+	if len(t.Raw) == 0 {
+		return 0
+	}
+	return int64(uintptr(unsafe.Pointer(&t.Raw[0])) - uintptr(unsafe.Pointer(&m.mapped[0])))
+}
+
+// Path is the file's name.
+func (m *Model) Path() string { return m.file.Name() }
