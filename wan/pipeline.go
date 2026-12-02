@@ -575,17 +575,16 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 	t0 = time.Now()
 	latentOut(x)
 	// Going on from frames, the answer begins with them remade, and the VAE
-	// and the model leave those a little off in colour (a few levels of red
-	// on the clip this was found on): what turns them back into the frames
-	// they were, a gain and an offset a channel, is put on the whole video,
-	// which would otherwise flash where it joins the one before.
+	// and the model leave those a little off in tone: the curves that turn
+	// them back into the frames they were (histogram matching, a channel at
+	// a time) go on the whole clip.
 	//
-	// That is not all of it: right after the known frames the model's colour
-	// jumps, a step of up to ten levels in one frame on the clip it was
-	// found on, and then goes its own way. The step, from the last known
-	// frame to the first new one, is taken off the new frames and let go
-	// over a second (stepFade frames), so that the video drifts into the
-	// colour the model chose instead of jumping there.
+	// Right after the known frames the model changes its look besides: the
+	// shadows go darker, a lamp's glow and a window's blue richer, over five
+	// or ten frames, which a mean and a spread barely see and the eye sees
+	// at once. Each new frame is matched to the last known one by a weight
+	// that lets go over two seconds (stepFade frames), so that the video
+	// drifts into the look the model chose instead of jumping there.
 	var ref levels
 	if r.HoldColour > 0 {
 		if r.Reference != nil {
@@ -595,23 +594,18 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 		}
 	}
 	var held [][]float32
-	var gain, off, step [3]float32
-	gain = [3]float32{1, 1, 1}
+	var overlap, step curves
 	out := func(i int, rgb []float32) error {
-		for j := range rgb {
-			c := j % 3
-			rgb[j] = rgb[j]*gain[c] + off[c]
-		}
+		overlap.apply(rgb, 1)
 		if k := len(known); r.Context != nil && i >= k {
-			if i == k {
-				got, want := meanRGB(rgb), meanRGB(known[k-1])
-				for c := range step {
-					step[c] = want[c] - got[c]
-				}
-			}
-			f := float32(math.Exp(-float64(i-k) / stepFade))
-			for j := range rgb {
-				rgb[j] += step[j%3] * f
+			// Every new frame's own curves to the last known one: the
+			// model does not jump in one frame but slides into its new
+			// look over five or ten, and a curve taken once would let the
+			// rest of the slide through.
+			w := float32(math.Exp(-float64(i-k) / stepFade))
+			if w > 0.02 {
+				step = matchCurves([][]float32{rgb}, known[k-1:])
+				step.apply(rgb, w)
 			}
 		}
 		for j := range rgb {
@@ -636,7 +630,7 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 		}
 		holdColour(rgb, ref, hold)
 		if debugJoin && r.Context != nil && i >= len(known)-1 && i <= len(known)+1 {
-			fmt.Fprintf(os.Stderr, "frame %d: before hold %v, after %v, last known %v, step %v, hold %.3f\n", i, before, meanRGB(rgb), meanRGB(known[len(known)-1]), step, hold)
+			fmt.Fprintf(os.Stderr, "frame %d: before hold %v, after %v, last known %v, hold %.3f\n", i, before, meanRGB(rgb), meanRGB(known[len(known)-1]), hold)
 		}
 		return emit(i, Frame(rgb, r.Width, r.Height))
 	}
@@ -650,7 +644,7 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 			if i < len(known)-1 {
 				return nil
 			}
-			gain, off = matchColour(held, known)
+			overlap = matchCurves(held, known)
 			for j, f := range held {
 				if err := out(j, f); err != nil {
 					return err
@@ -695,40 +689,11 @@ func (p *Pipeline) Close() {
 // too), and a step at 832 × 480 took 29 s where it takes 18.
 const ditReserve = 1 << 30
 
-// matchColour is the gain and offset a channel that take the frames got to
-// the frames want, matching their means and their spreads over all of them.
-func matchColour(got, want [][]float32) (gain, off [3]float32) {
-	var sg, sw, qg, qw [3]float64
-	n := 0
-	for k := range got {
-		for j := range got[k] {
-			c := j % 3
-			g, w := float64(got[k][j]), float64(want[k][j])
-			sg[c] += g
-			sw[c] += w
-			qg[c] += g * g
-			qw[c] += w * w
-		}
-		n += len(got[k]) / 3
-	}
-	for c := 0; c < 3; c++ {
-		mg, mw := sg[c]/float64(n), sw[c]/float64(n)
-		dg := math.Sqrt(max(qg[c]/float64(n)-mg*mg, 1e-12))
-		dw := math.Sqrt(max(qw[c]/float64(n)-mw*mw, 1e-12))
-		g := dw / dg
-		// A spread is a weaker measure than a mean: keep the gain near one.
-		g = min(max(g, 0.8), 1.25)
-		gain[c] = float32(g)
-		off[c] = float32(mw - g*mg)
-	}
-	return gain, off
-}
-
 var debugJoin = os.Getenv("GOLEM_WAN_DEBUG") != ""
 
-// stepFade is how many frames the colour step at a join takes to fade: a
-// second at the model's 16 a second.
-const stepFade = 16
+// stepFade is how many frames the look of a join takes to fade: two
+// seconds at the model's 16 a second.
+const stepFade = 32
 
 func meanRGB(rgb []float32) [3]float32 {
 	var s [3]float64

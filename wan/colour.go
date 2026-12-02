@@ -76,3 +76,84 @@ func holdColour(rgb []float32, ref levels, strength float32) {
 		rgb[3*i+2] = min(max(b, 0), 1)
 	}
 }
+
+// curves are a tone curve a channel, histBins points from 0 to 1: what
+// histogram matching makes of one set of frames to look like another.
+type curves [3][]float32
+
+const histBins = 1024
+
+// matchCurves is the tone curve a channel that gives got's histogram the
+// shape of want's: each level goes where its rank among got's levels sits
+// among want's. Brightness, contrast, the shadows and the highlights, and
+// with three channels the saturation, all come with it.
+func matchCurves(got, want [][]float32) curves {
+	hist := func(fs [][]float32) [3][]float64 {
+		var h [3][]float64
+		for c := range h {
+			h[c] = make([]float64, histBins)
+		}
+		for _, f := range fs {
+			for j, v := range f {
+				b := int(v * (histBins - 1))
+				b = min(max(b, 0), histBins-1)
+				h[j%3][b]++
+			}
+		}
+		for c := range h { // to a cumulative distribution, 0 to 1
+			total := 0.0
+			for _, n := range h[c] {
+				total += n
+			}
+			acc := 0.0
+			for b := range h[c] {
+				acc += h[c][b]
+				h[c][b] = acc / total
+			}
+		}
+		return h
+	}
+	hg, hw := hist(got), hist(want)
+	var cv curves
+	for c := 0; c < 3; c++ {
+		cv[c] = make([]float32, histBins)
+		k := 0
+		for b := 0; b < histBins; b++ {
+			for k < histBins-1 && hw[c][k] < hg[c][b] {
+				k++
+			}
+			cv[c][b] = float32(k) / (histBins - 1)
+		}
+		// A curve from counts steps; three bins either side smooth it.
+		sm := make([]float32, histBins)
+		for b := range sm {
+			var s float32
+			n := 0
+			for d := -3; d <= 3; d++ {
+				if j := b + d; j >= 0 && j < histBins {
+					s += cv[c][j]
+					n++
+				}
+			}
+			sm[b] = s / float32(n)
+		}
+		cv[c] = sm
+	}
+	return cv
+}
+
+// apply puts the curves on a frame in place, by weight from 0 (not at all)
+// to 1, interpolating between the curve's points.
+func (cv curves) apply(rgb []float32, weight float32) {
+	if weight <= 0 || cv[0] == nil {
+		return
+	}
+	for j, v := range rgb {
+		x := min(max(v, 0), 1) * (histBins - 1)
+		i := min(int(x), histBins-2)
+		f := x - float32(i)
+		c := cv[j%3]
+		m := c[i]*(1-f) + c[i+1]*f
+		rgb[j] = v + weight*(m-v)
+	}
+}

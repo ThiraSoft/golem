@@ -36,3 +36,24 @@ func TestHoldColour(t *testing.T) {
 		}
 	}
 }
+
+// Matching curves give a frame another's distribution: here a darker, more
+// contrasted one, a curve that is not a gain and an offset.
+func TestMatchCurves(t *testing.T) {
+	n := 30000
+	got := make([]float32, 3*n)
+	want := make([]float32, 3*n)
+	for i := range got {
+		x := float32((i*7919)%n) / float32(n)
+		got[i] = x
+		want[i] = x * x // the shadows pushed down
+	}
+	cv := matchCurves([][]float32{got}, [][]float32{want})
+	cv.apply(got, 1)
+	a, b := measure(got), measure(want)
+	for c := 0; c < 3; c++ {
+		if math.Abs(a.mean[c]-b.mean[c]) > 0.005 || math.Abs(a.dev[c]-b.dev[c]) > 0.005 {
+			t.Errorf("channel %d: %.3f ± %.3f, want %.3f ± %.3f", c, a.mean[c], a.dev[c], b.mean[c], b.dev[c])
+		}
+	}
+}
