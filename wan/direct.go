@@ -1,3 +1,5 @@
+//go:build linux
+
 package wan
 
 // Reading a checkpoint's large tensors around the page cache. On this
