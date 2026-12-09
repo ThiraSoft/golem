@@ -264,6 +264,7 @@ type qwen4State struct {
 	warmFills           *Buffer // a count, then (expert, slot) pairs
 	advice              chan advice
 	repack              *repackers
+	index               *qwen4Index
 	fetched, picked     int
 	// runTime and admitTime split a pass between the card and the host.
 	runTime, admitTime  time.Duration
@@ -322,6 +323,7 @@ func (q *qwen4State) close() {
 	if q.repack != nil {
 		q.repack.Close()
 	}
+	q.index.close()
 }
 
 func (p *QwenPipeline) newQwen4() (*qwen4State, error) {
@@ -1193,6 +1195,7 @@ func (p *QwenPipeline) recordQwen4Seg(r *Recorder, runs []span, snapAt, want int
 			if p.isSSM[i] {
 				p.recordSSM(r, p.ssmBlocks[i], runs, snapAt)
 			} else {
+				p.recordIndex(r, i, columns)
 				p.recordAttn(r, p.attnBlocks[i], runs)
 			}
 			r.Barrier()

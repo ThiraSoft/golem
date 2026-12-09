@@ -1,0 +1,99 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Qwen4's indexer selection: for each sparse column of a group, the topK best
+// complete pools, as a bit mask the attention reads. Ties go to the lowest
+// index, as qwen4/block.go's stable sort gives them.
+//
+// The scores are non-negative floats, so their bits order as integers, and
+// the topK-th largest is found a byte at a time: a histogram of the byte
+// under the prefix found so far, the bin where the count from the top
+// reaches what is still wanted, four times. What remains wanted after that
+// is how many pools equal to the threshold get in, lowest index first.
+//
+// A pool at or past the column's complete ones (its tail) is not in the mask;
+// the attention always reads it.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Scores { uint scores[]; }; // [group][maxPools], float bits
+layout(std430, binding = 1)          buffer Mask   { uint mask[];   }; // [cols][maskWords]
+layout(std430, binding = 2) readonly buffer Pos    { uint posv[];   };
+
+layout(push_constant) uniform Push {
+    uint maxPools;
+    uint first;
+    uint columns;
+    uint topK;
+    uint maskWords;
+} p;
+
+shared uint hist[256];
+shared uint chosen[2]; // the prefix, and how many are still wanted
+shared uint sums[16];
+
+void main() {
+    uint c   = gl_WorkGroupID.x;
+    uint t   = gl_LocalInvocationID.x;
+    uint col = p.first + c;
+    if (c >= p.columns) return;
+    uint n = (posv[col] + 1u) / 4u;
+    if (n <= p.topK) return;
+    uint row = c * p.maxPools;
+
+    if (t == 0u) { chosen[0] = 0u; chosen[1] = p.topK; }
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[t] = 0u;
+        barrier();
+        uint prefix = chosen[0];
+        uint high = (shift == 24) ? 0u : (0xFFFFFFFFu << uint(shift + 8));
+        for (uint i = t; i < n; i += 256u) {
+            uint u = scores[row + i];
+            if ((u & high) == prefix) atomicAdd(hist[(u >> uint(shift)) & 255u], 1u);
+        }
+        barrier();
+        if (t == 0u) {
+            uint want = chosen[1];
+            uint above = 0u;
+            uint b = 255u;
+            for (;; b--) {
+                if (above + hist[b] >= want || b == 0u) break;
+                above += hist[b];
+            }
+            chosen[0] = prefix | (b << uint(shift));
+            chosen[1] = want - above;
+        }
+        barrier();
+    }
+    uint thr = chosen[0];
+    uint ties = chosen[1];
+
+    uint words = (n + 31u) / 32u;
+    for (uint w = t; w < words; w += 256u) mask[col * p.maskWords + w] = 0u;
+    memoryBarrierBuffer();
+    barrier();
+
+    // In index order, chunk by chunk, so the ties taken are the first ones.
+    uint tiesBefore = 0u;
+    for (uint i0 = 0u; i0 < n; i0 += 256u) {
+        uint i = i0 + t;
+        uint u = (i < n) ? scores[row + i] : 0u;
+        bool gt = i < n && u > thr;
+        bool eq = i < n && u == thr;
+        uint e = eq ? 1u : 0u;
+        uint incl = subgroupInclusiveAdd(e);
+        if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) sums[gl_SubgroupID] = incl;
+        barrier();
+        uint before = tiesBefore;
+        for (uint s = 0u; s < gl_SubgroupID; s++) before += sums[s];
+        before += incl - e;
+        uint total = 0u;
+        for (uint s = 0u; s < gl_NumSubgroups; s++) total += sums[s];
+        barrier();
+        if (gt || (eq && before < ties)) {
+            atomicOr(mask[col * p.maskWords + i / 32u], 1u << (i % 32u));
+        }
+        tiesBefore += total;
+    }
+}

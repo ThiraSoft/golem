@@ -667,6 +667,10 @@ type qwenAttnBlock struct {
 	setPrep, setGQA  *Set
 	setSplit         *Set
 	setO             *Set
+	// sparseGQA and sparseSplit replace setGQA and setSplit on a Qwen4
+	// attention whose indexer is on the card; see vk/qwen4_index.go.
+	sparseGQA, sparseSplit *Set
+	maskWords              uint32
 	// f32 is qwenFFNBlock's.
 	f32 bool
 	// golem is the four projections in their .golem form; see qwenSSMBlock.
@@ -2548,7 +2552,13 @@ func (p *QwenPipeline) recordAttnMix(r *Recorder, b *qwenAttnBlock, runs []span)
 			Columns:    uint32(run.count),
 			First:      uint32(run.first),
 		}
-		r.DispatchColumns(b.setGQA, uint32(s.Heads), uint32((run.count+qAttnTile-1)/qAttnTile), unsafe.Pointer(&gqa))
+		groups := uint32((run.count + qAttnTile - 1) / qAttnTile)
+		if b.sparseGQA != nil {
+			sp := attnSparsePush{gqa, b.maskWords}
+			r.DispatchColumns(b.sparseGQA, uint32(s.Heads), groups, unsafe.Pointer(&sp))
+			continue
+		}
+		r.DispatchColumns(b.setGQA, uint32(s.Heads), groups, unsafe.Pointer(&gqa))
 	}
 	r.Barrier()
 	p.tl.Stamp(r, "attn gqa")
@@ -2580,6 +2590,11 @@ func (p *QwenPipeline) recordAttnSplit(r *Recorder, b *qwenAttnBlock, runs []spa
 			Splits:     qAttnSplits,
 		}
 		tiles := (run.count + qAttnSplitTile - 1) / qAttnSplitTile
+		if b.sparseSplit != nil {
+			sp := attnSparsePush{gqa, b.maskWords}
+			r.DispatchColumns(b.sparseSplit, uint32(s.Heads), uint32(tiles*qAttnSplits), unsafe.Pointer(&sp))
+			continue
+		}
 		r.DispatchColumns(b.setSplit, uint32(s.Heads), uint32(tiles*qAttnSplits), unsafe.Pointer(&gqa))
 	}
 	r.Barrier()

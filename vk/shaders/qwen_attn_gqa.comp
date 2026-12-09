@@ -59,6 +59,19 @@ layout(std430, binding = 5) readonly  buffer Pos    { uint  posv[];   };
 // never straddles two, because a position is a different key in each: a
 // dispatch answers one run, and its slot is its first column's.
 layout(std430, binding = 6) readonly  buffer Slots  { uint  slotv[];  };
+#ifdef SPARSE
+// Built with SPARSE it is Qwen4's attention past its indexer's reach: a column
+// with more than TOPK complete pools of four positions reads only the pools
+// shaders/qwen4_index_select.comp chose, [cols][maskWords] bits, and its
+// incomplete tail. A tile is sixteen positions, four pools, one nibble of a
+// word, and a tile no column of the workgroup wants is not read at all.
+#ifdef SPLIT
+layout(std430, binding = 8) readonly  buffer Mask   { uint  maskv[];  };
+#else
+layout(std430, binding = 7) readonly  buffer Mask   { uint  maskv[];  };
+#endif
+#define TOPK 512u
+#endif
 
 layout(push_constant) uniform Push {
     uint maxContext;
@@ -68,6 +81,9 @@ layout(push_constant) uniform Push {
     uint columns;    // how many columns the run carries, for the tail tile
     uint first;      // the run's first column in the pass
     uint splits;     // SPLIT only: how many slices the positions are cut into
+#ifdef SPARSE
+    uint maskWords;  // mask words a column
+#endif
 } p;
 
 // QTILE columns of the pass to a workgroup. Eight holds ninety-odd registers a
@@ -140,6 +156,32 @@ void main() {
 
     for (uint i0 = lo; i0 < hi; i0 += TILE) {
         uint rows = min(TILE, hi - i0);
+#ifdef SPARSE
+        // Which of the tile's four pools each query reads, as four bits.
+        uint pool0 = i0 / 4u;
+        uint bits[QTILE];
+        uint any = 0u;
+        [[unroll]] for (uint q = 0u; q < QTILE; q++) {
+            uint pools = n[q] / 4u;
+            uint b = 0u;
+            if (n[q] > i0) {
+                if (pools <= TOPK) {
+                    b = 0xFu;
+                } else {
+                    b = (maskv[(col0 + q) * p.maskWords + pool0 / 32u] >> (pool0 % 32u)) & 0xFu;
+                    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                        if (pool0 + k >= pools) b |= 1u << k;
+                    }
+                }
+            }
+            bits[q] = b;
+            any |= b;
+        }
+        if (any == 0u) continue;
+#define SEEN(q, j) (((bits[q] >> ((j) / 4u)) & 1u) != 0u)
+#else
+#define SEEN(q, j) true
+#endif
         uint i    = i0 + slot;
         bool have = i < hi;
 
@@ -179,7 +221,7 @@ void main() {
             uint lim = (n[q] > i0) ? min(rows, n[q] - i0) : 0u;
             float m = -1.0 / 0.0;
             [[unroll]] for (uint j = 0u; j < TILE; j++) {
-                if (j < lim) m = max(m, scores[q * TILE + j]);
+                if (j < lim && SEEN(q, j)) m = max(m, scores[q * TILE + j]);
             }
             newMax[q]  = max(runMax[q], m);
             rescale[q] = (runMax[q] == -1.0 / 0.0) ? 0.0 : exp(runMax[q] - newMax[q]);
@@ -192,7 +234,7 @@ void main() {
         if (t < QTILE * TILE) {
             uint q = t / TILE, j = t % TILE;
             uint lim = (n[q] > i0) ? min(rows, n[q] - i0) : 0u;
-            expw[t] = (j < lim) ? exp(scores[t] - newMax[q]) : 0.0;
+            expw[t] = (j < lim && SEEN(q, j)) ? exp(scores[t] - newMax[q]) : 0.0;
         }
         barrier();
 

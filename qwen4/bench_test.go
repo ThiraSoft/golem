@@ -22,7 +22,12 @@ func TestGenerationProfile(t *testing.T) {
 	if path == "" {
 		t.Skip("set GOLEM_MODEL_QWEN4")
 	}
-	m, err := engine.Open(path, 2048)
+	// GOLEM_QWEN4_CTX past 2051 puts the indexer on the card.
+	ctx := 2048
+	if v, err := strconv.Atoi(os.Getenv("GOLEM_QWEN4_CTX")); err == nil {
+		ctx = v
+	}
+	m, err := engine.Open(path, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

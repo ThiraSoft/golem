@@ -132,3 +132,82 @@ func TestPromptAgainstLlamaCpp(t *testing.T) {
 	}
 	t.Logf("%d cached experts hold what the host says", checked)
 }
+
+// Past 2051 positions the indexer decides what an attention reads. A
+// 3642-token prompt (the start of README.md) against llama.cpp v1.1.1's top
+// five from position 2039 on, recorded by testdata/qwen4/record_llama_top5.py
+// with a start of 2040: the prompt in passes of 512, then the same prompt
+// with its last 1602 tokens read one at a time, which takes the split
+// attention.
+func TestLongPromptAgainstLlamaCpp(t *testing.T) {
+	path := os.Getenv("GOLEM_MODEL_QWEN4")
+	if path == "" || os.Getenv("GOLEM_TEST_QWEN4_VULKAN") == "" {
+		t.Skip("set GOLEM_MODEL_QWEN4 and GOLEM_TEST_QWEN4_VULKAN")
+	}
+	var ref struct {
+		From int            `json:"from"`
+		IDs  []int32        `json:"ids"`
+		Top  [][][2]float64 `json:"top"`
+	}
+	raw, err := os.ReadFile("../testdata/qwen4/llama_top5_long.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &ref); err != nil {
+		t.Fatal(err)
+	}
+	m, err := engine.Open(path, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if err := m.UseVulkan(); err != nil {
+		t.Fatal(err)
+	}
+	ids := ref.IDs
+	first := ref.From - 1 // the position whose prediction top[0] is
+	logits := make([]float32, m.Vocabulary)
+	for _, narrowFrom := range []int{len(ids), first} {
+		m.Forward.Reset()
+		hidden := map[int][]float32{}
+		for from := 0; from < len(ids); {
+			w := min(512, len(ids)-from)
+			if from >= narrowFrom {
+				w = 1
+			} else {
+				w = min(w, narrowFrom-from)
+			}
+			for c, h := range m.Forward.ForwardBatch(ids[from:from+w], from) {
+				if from+c >= first {
+					hidden[from+c] = append([]float32(nil), h...)
+				}
+			}
+			from += w
+		}
+		top, sum, n := 0, 0.0, 0
+		for k, want5 := range ref.Top {
+			m.Forward.Logits(hidden[first+k], logits)
+			want := int(want5[0][0])
+			best, peak := 0, logits[0]
+			for i, v := range logits {
+				if v > peak {
+					best, peak = i, v
+				}
+			}
+			if best == want {
+				top++
+			}
+			var z float64
+			for _, v := range logits {
+				z += math.Exp(float64(v - peak))
+			}
+			sum += math.Abs(float64(logits[want]-peak) - math.Log(z) - want5[0][1])
+			n++
+		}
+		mean := sum / float64(n)
+		t.Logf("narrow from %d: llama.cpp's top token first at %d of %d, log-probability off by %.4f on average", narrowFrom, top, n, mean)
+		if top < n*85/100 || mean > 0.2 {
+			t.Fatalf("narrow from %d: %d of %d, %.4f", narrowFrom, top, n, mean)
+		}
+	}
+}

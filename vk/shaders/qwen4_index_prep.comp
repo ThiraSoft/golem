@@ -1,0 +1,130 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Qwen4's lightning indexer, everything before the scores: the raw keys into
+// their ring, the queries normed and turned in place, and, once a pool of
+// four positions is complete, its pooled key.
+//
+// The reference is qwen4/block.go selectPositions, which is llama.cpp's
+// build_qsa_top_k: a raw key is rounded to half, four of them are summed in
+// order and quartered, normed, turned at the pool's FIRST position (llama's
+// bid_idx = block * 4) and rounded to half again.
+//
+// Mode 0 writes the raw keys and prepares the queries; mode 1 pools. They are
+// two dispatches because a pool reads raw keys other workgroups of the same
+// pass wrote.
+
+layout(local_size_x = 128) in;
+
+// [cols][640]: the raw key in 0..127, four query heads of 128 after it.
+layout(std430, binding = 0)          buffer Proj   { float proj[];   };
+// [slots][ring][128], rounded to half and kept as floats.
+layout(std430, binding = 1)          buffer Raw    { float raw[];    };
+// [slots][maxPools][64], two halves to a uint.
+layout(std430, binding = 2)          buffer Pooled { uint  pooled[]; };
+layout(std430, binding = 3) readonly buffer KNorm  { float kNorm[];  };
+layout(std430, binding = 4) readonly buffer QNorm  { float qNorm[];  };
+layout(std430, binding = 5) readonly buffer Pos    { uint  posv[];   };
+layout(std430, binding = 6) readonly buffer Slots  { uint  slotv[];  };
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint ring;      // raw keys kept a slot, more than a pass is wide plus three
+    uint maxPools;  // pools a slot
+    float eps;
+    float ropeBase;
+} p;
+
+const uint DIM  = 128u;
+const uint ROW  = 640u;
+const uint ROPE = 64u;
+const uint HALF = 32u;
+
+shared float partial[4];
+shared float vals[DIM];
+
+// toHalf rounds to nearest even, as nn.RoundHalf does; packHalf2x16 truncates
+// on this card. The same function as moe_repack.comp's.
+uint toHalf(float f) {
+    uint bits = floatBitsToUint(f);
+    uint sign = (bits >> 16) & 0x8000u;
+    int exponent = int((bits >> 23) & 0xFFu) - 127 + 15;
+    uint mantissa = bits & 0x7FFFFFu;
+    if ((bits & 0x7FFFFFFFu) == 0u) return sign;
+    if (exponent >= 0x1F) {
+        if ((bits & 0x7F800000u) == 0x7F800000u && mantissa != 0u) return sign | 0x7E00u;
+        return sign | 0x7C00u;
+    }
+    if (exponent <= 0) {
+        if (exponent < -10) return sign;
+        mantissa |= 0x800000u;
+        uint shift = uint(14 - exponent);
+        uint half_ = mantissa >> shift;
+        uint rem = mantissa & ((1u << shift) - 1u);
+        uint mid = 1u << (shift - 1u);
+        if (rem > mid || (rem == mid && (half_ & 1u) == 1u)) half_++;
+        return sign | half_;
+    }
+    uint half_ = uint(exponent) << 10 | (mantissa >> 13);
+    uint rem = mantissa & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (half_ & 1u) == 1u)) half_++;
+    return sign | half_;
+}
+
+float roundHalf(float f) { return unpackHalf2x16(toHalf(f)).x; }
+
+// normTurn is nn.RMSNormPlain with a gain, then the neox rotation of the
+// first 64 dimensions at position at. Every thread holds one dimension.
+float normTurn(float v, float gain, uint at) {
+    uint t = gl_LocalInvocationID.x;
+    float folded = subgroupAdd(v * v);
+    if (subgroupElect()) partial[gl_SubgroupID] = folded;
+    barrier();
+    float total = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; s++) total += partial[s];
+    float scale = 1.0 / sqrt(total / float(DIM) + p.eps);
+    float normed = v * scale * gain;
+    vals[t] = normed;
+    barrier();
+    float outv = normed;
+    if (t < ROPE) {
+        uint pair = t % HALF;
+        float angle = float(at) * pow(p.ropeBase, -float(pair * 2u) / float(ROPE));
+        float c = cos(angle), s = sin(angle);
+        if (t < HALF) outv = normed * c - vals[t + HALF] * s;
+        else          outv = vals[t - HALF] * s + normed * c;
+    }
+    barrier();
+    return outv;
+}
+
+void main() {
+    uint col  = gl_WorkGroupID.x;
+    uint t    = gl_LocalInvocationID.x;
+    uint pos  = posv[col];
+    uint slot = slotv[col];
+    uint base = col * ROW;
+
+    if (p.mode == 0u) {
+        raw[(slot * p.ring + pos % p.ring) * DIM + t] = roundHalf(proj[base + t]);
+        for (uint h = 0u; h < 4u; h++) {
+            uint at = base + DIM + h * DIM + t;
+            float v = normTurn(proj[at], qNorm[t], pos);
+            proj[at] = v;
+        }
+        return;
+    }
+
+    if (pos % 4u != 3u) return;
+    float sum = 0.0;
+    for (uint k = 0u; k < 4u; k++) {
+        sum += raw[(slot * p.ring + (pos - 3u + k) % p.ring) * DIM + t];
+    }
+    float v = roundHalf(normTurn(sum * 0.25, kNorm[t], pos - 3u));
+    vals[t] = v;
+    barrier();
+    if ((t & 1u) == 0u) {
+        pooled[(slot * p.maxPools + pos / 4u) * (DIM / 2u) + t / 2u] = packHalf2x16(vec2(v, vals[t + 1u]));
+    }
+}

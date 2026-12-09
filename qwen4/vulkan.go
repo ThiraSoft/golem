@@ -79,11 +79,6 @@ func (m *Model) UseVulkanStack() error {
 			break
 		}
 	}
-	if m.total > denseLimit {
-		// The indexer is not on the card yet, and past this many positions it
-		// is what decides which ones an attention reads.
-		return fmt.Errorf("qwen4: the card path reads at most %d positions until its indexer lands, asked for %d", denseLimit, m.total)
-	}
 	pipe, err := vk.NewQwenPipeline(m.device, shape)
 	if err != nil {
 		return fmt.Errorf("qwen4: cannot create the GPU pipeline: %w", err)
@@ -114,6 +109,13 @@ func (m *Model) UseVulkanStack() error {
 				QNorm: w.QNorm, KNorm: w.KNorm,
 				Formats: vk.BlockFormats{Q: w.Q.Quant, K: w.K.Quant, V: w.V.Quant, O: w.O.Quant},
 			})
+			if err == nil {
+				if !vk.IndexQuantOK(b.indexK.Quant) || !vk.IndexQuantOK(b.indexQ.Quant) {
+					return fail(fmt.Errorf("qwen4: block %d indexer is %v and %v, the card reads BF16", i, b.indexK.Quant, b.indexQ.Quant))
+				}
+				err = pipe.SetQwen4Indexer(i, vk.Qwen4Indexer{K: b.indexK.Data, Q: b.indexQ.Data,
+					KNorm: b.indexKNorm, QNorm: b.indexQNorm})
+			}
 		}
 		if err != nil {
 			return fail(fmt.Errorf("qwen4: block %d mixer: %w", i, err))
@@ -199,11 +201,6 @@ func (m *Model) releaseUploaded() {
 	}
 	debug.FreeOSMemory()
 }
-
-// denseLimit is the longest context the card path serves before the indexer
-// starts choosing positions: 512 pools of four, and the three of a pool not
-// yet complete.
-const denseLimit = 2048 + 3
 
 // stack is one of the three routed stacks of a block as the file holds it,
 // every expert's rows one after another. expertBank cut it into experts; the
