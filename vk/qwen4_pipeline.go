@@ -880,7 +880,7 @@ func (p *QwenPipeline) PlanQwen4Experts(stacks [][3]int) error {
 		if resident == blocks {
 			continue
 		}
-		if q.staging[k], err = p.d.Host(q.maxFetch*largest[k], bufferUsageStorage); err != nil {
+		if q.staging[k], err = p.d.Staging(q.maxFetch*largest[k], bufferUsageStorage); err != nil {
 			return err
 		}
 		p.owned = append(p.owned, q.staging[k])

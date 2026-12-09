@@ -611,6 +611,20 @@ func (d *Device) Readback(size int, usage uint32) (*Buffer, error) {
 	return d.Host(size, usage)
 }
 
+// Staging allocates a host buffer the CPU fills and the card reads, in cached
+// memory when the card has it.
+//
+// An uncached host-visible allocation is write-combined, and the kernel's TTM
+// pool keeps write-combined pages after they are freed, up to half the
+// machine's memory, where MemAvailable does not count them. Qwen4's expert
+// staging is six hundred megabytes a process: run after run the pool grew to
+// sixteen gibibytes of thirty-two, and the page cache that serves the expert
+// cache's misses was squeezed into what was left (measured 2026-12-09).
+// Cached pages are not pooled.
+func (d *Device) Staging(size int, usage uint32) (*Buffer, error) {
+	return d.Readback(size, usage)
+}
+
 // HostResident holds a tensor in system memory the card addresses, rather than
 // copying it into device memory.
 //
