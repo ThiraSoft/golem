@@ -27,6 +27,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -168,13 +169,23 @@ type expertSource struct {
 func (e expertSource) layout(expert int) ([]byte, error) {
 	raw := e.data[expert*e.fileBytes : (expert+1)*e.fileBytes]
 	if e.file.File != nil {
-		raw = make([]byte, e.fileBytes)
+		// The read buffers are pooled: a wide pass reads a few thousand
+		// experts, and a fresh megabyte each was a tenth of its time in the
+		// collector.
+		buf := readBuffers.Get().(*[]byte)
+		defer readBuffers.Put(buf)
+		if cap(*buf) < e.fileBytes {
+			*buf = make([]byte, e.fileBytes)
+		}
+		raw = (*buf)[:e.fileBytes]
 		if _, err := e.file.File.ReadAt(raw, e.file.Offset+int64(expert*e.fileBytes)); err != nil {
 			return nil, err
 		}
 	}
 	return routedLayout(e.q, raw, e.rows, e.cols)
 }
+
+var readBuffers = sync.Pool{New: func() any { b := []byte(nil); return &b }}
 
 type qwen4State struct {
 	hc, ple, combine, bf16, pick *Pipeline

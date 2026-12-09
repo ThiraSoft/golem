@@ -52,7 +52,7 @@ func vkMixer(x mixer) vk.Qwen4Mixer {
 
 // passWidth is the widest pass the pipeline is built for. A prompt is read in
 // passes of this many positions; the scratch is this wide.
-const passWidth = 256
+const passWidth = 512
 
 func (m *Model) UseVulkanStack() error {
 	if m.pipe != nil {

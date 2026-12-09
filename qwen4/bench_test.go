@@ -38,9 +38,12 @@ func TestGenerationProfile(t *testing.T) {
 			"Its history spans more than two centuries of invention, rivalry and slow refinement in many countries. ", 24)
 	}
 	ids := m.Vocab.Encode(text, false, true)
+	pc0, ph0 := inner.Times()
 	t0 := time.Now()
 	h := m.Forward.ForwardBatch(ids, 0)
 	prefill := time.Since(t0)
+	pc1, ph1 := inner.Times()
+	fmt.Printf("prefill: card %v, cache host %v\n", pc1-pc0, ph1-ph0)
 	logits := make([]float32, m.Vocabulary)
 	pos := len(ids)
 	m.Forward.Logits(h[len(h)-1], logits)
