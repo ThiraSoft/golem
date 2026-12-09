@@ -67,6 +67,19 @@ func TestGenerationProfile(t *testing.T) {
 	if v, err := strconv.Atoi(os.Getenv("GOLEM_QWEN4_TOKENS")); err == nil {
 		n = v
 	}
+	// GOLEM_QWEN4_VERIFY=w times passes of w columns of prompt text instead,
+	// what verifying w-1 drafts would cost.
+	if w, err := strconv.Atoi(os.Getenv("GOLEM_QWEN4_VERIFY")); err == nil && w > 0 {
+		t0 = time.Now()
+		for i := 0; i < n; i++ {
+			at := (i * w) % (len(ids) - w)
+			m.Forward.ForwardBatch(ids[at:at+w], pos)
+			pos += w
+		}
+		took := time.Since(t0)
+		fmt.Printf("verify passes of %d: %v a pass\n", w, took/time.Duration(n))
+		return
+	}
 	t0 = time.Now()
 	for i := 0; i < n; i++ {
 		best := 0
