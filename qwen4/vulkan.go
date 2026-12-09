@@ -70,6 +70,8 @@ func (m *Model) UseVulkanStack() error {
 		RoPESections: [4]int(cfg.RoPESections),
 		ConvDim:      8192, Inner: 4096, Rank: 32, StateSize: 128, Groups: 16,
 		Eps: cfg.Eps, SigmoidGate: true, PassWidth: passWidth,
+		// A draft needs the delta nets' state copied aside, to undo it.
+		Snapshots: m.drafts(), Drafts: m.draftDepth(),
 		Qwen4: &vk.Qwen4Shape{Streams: 4, Rank: 256, Experts: 256, Used: 8,
 			ExpertFFN: 512, SharedFFN: 512, PLEBlock: 1},
 	}
@@ -104,18 +106,7 @@ func (m *Model) UseVulkanStack() error {
 				ConvWeight: w.Conv1D, SSMA: w.SSMA, SSMDtBias: w.SSMDtBias, SSMNorm: w.SSMNorm,
 			})
 		} else {
-			err = pipe.AddAttnBlock(i, vk.QwenAttnData{
-				WQ: w.Q.Data, WK: w.K.Data, WV: w.V.Data, WO: w.O.Data,
-				QNorm: w.QNorm, KNorm: w.KNorm,
-				Formats: vk.BlockFormats{Q: w.Q.Quant, K: w.K.Quant, V: w.V.Quant, O: w.O.Quant},
-			})
-			if err == nil {
-				if !vk.IndexQuantOK(b.indexK.Quant) || !vk.IndexQuantOK(b.indexQ.Quant) {
-					return fail(fmt.Errorf("qwen4: block %d indexer is %v and %v, the card reads BF16", i, b.indexK.Quant, b.indexQ.Quant))
-				}
-				err = pipe.SetQwen4Indexer(i, vk.Qwen4Indexer{K: b.indexK.Data, Q: b.indexQ.Data,
-					KNorm: b.indexKNorm, QNorm: b.indexQNorm})
-			}
+			err = addAttention(pipe, i, b)
 		}
 		if err != nil {
 			return fail(fmt.Errorf("qwen4: block %d mixer: %w", i, err))
@@ -123,6 +114,24 @@ func (m *Model) UseVulkanStack() error {
 		if err := pipe.SetQwen4Mixers(i, vkMixer(b.beforeAttn), vkMixer(b.beforeFFN)); err != nil {
 			return fail(fmt.Errorf("qwen4: block %d mixers: %w", i, err))
 		}
+	}
+	// The prediction block sits at the trunk's length; its mixture is
+	// planned and added with the trunk's, below.
+	mixtures := m.blocks
+	if m.drafts() {
+		b := &m.mtp.block
+		i := len(m.blocks)
+		if err := addAttention(pipe, i, b); err != nil {
+			return fail(fmt.Errorf("qwen4: prediction block: %w", err))
+		}
+		if err := pipe.SetQwen4Mixers(i, vkMixer(b.beforeAttn), vkMixer(b.beforeFFN)); err != nil {
+			return fail(fmt.Errorf("qwen4: prediction block mixers: %w", err))
+		}
+		if err := pipe.SetQwen4MTP(vk.Qwen4MTP{EH: m.mtp.eh.Data, EHQ: m.mtp.eh.Quant,
+			ENorm: m.mtp.enorm, HNorm: m.mtp.hnorm, Head: vkMixer(m.mtp.head)}); err != nil {
+			return fail(fmt.Errorf("qwen4: prediction block: %w", err))
+		}
+		mixtures = append(mixtures[:len(mixtures):len(mixtures)], *b)
 	}
 	if err := pipe.SetQwen4Head(vkMixer(m.final)); err != nil {
 		return fail(fmt.Errorf("qwen4: head mixer: %w", err))
@@ -133,9 +142,9 @@ func (m *Model) UseVulkanStack() error {
 	}
 	// The mixtures last: they take whatever the card has left, and what does
 	// not fit is cached there and read from the file.
-	sizes := make([][3]int, len(m.blocks))
-	for i := range m.blocks {
-		e := m.blocks[i].experts[0]
+	sizes := make([][3]int, len(mixtures))
+	for i := range mixtures {
+		e := mixtures[i].experts[0]
 		for k, w := range []nn.Matrix{e.gate, e.up, e.down} {
 			n, err := vk.RoutedExpertBytes(w.Quant, w.Data, w.Rows, w.Cols)
 			if err != nil {
@@ -147,8 +156,8 @@ func (m *Model) UseVulkanStack() error {
 	if err := pipe.PlanQwen4Experts(sizes); err != nil {
 		return fail(err)
 	}
-	for i := range m.blocks {
-		b := &m.blocks[i]
+	for i := range mixtures {
+		b := &mixtures[i]
 		gate, up, down := stack(b.experts, 0), stack(b.experts, 1), stack(b.experts, 2)
 		var files [3]vk.ExpertFile
 		for k, st := range []nn.Matrix{gate, up, down} {
@@ -194,6 +203,14 @@ func (m *Model) releaseUploaded() {
 		}
 	}
 	done = append(done, m.head, m.final.down, m.final.up, m.ple.key, m.ple.value)
+	if m.drafts() {
+		b := &m.mtp.block
+		w := &b.attention
+		done = append(done, w.Q, w.K, w.V, w.O, b.beforeAttn.down, b.beforeAttn.up, b.beforeFFN.down, b.beforeFFN.up,
+			b.router, b.shared.gate, b.shared.up, b.shared.down, b.indexQ, b.indexK,
+			stack(b.experts, 0), stack(b.experts, 1), stack(b.experts, 2),
+			m.mtp.eh, m.mtp.head.down, m.mtp.head.up)
+	}
 	for _, w := range done {
 		if len(w.Data) > 0 {
 			m.file.Release(w.Data)
@@ -201,6 +218,32 @@ func (m *Model) releaseUploaded() {
 	}
 	debug.FreeOSMemory()
 }
+
+// addAttention puts block b's attention and indexer on the card at index i.
+func addAttention(pipe *vk.QwenPipeline, i int, b *block) error {
+	w := &b.attention
+	err := pipe.AddAttnBlock(i, vk.QwenAttnData{
+		WQ: w.Q.Data, WK: w.K.Data, WV: w.V.Data, WO: w.O.Data,
+		QNorm: w.QNorm, KNorm: w.KNorm,
+		Formats: vk.BlockFormats{Q: w.Q.Quant, K: w.K.Quant, V: w.V.Quant, O: w.O.Quant},
+	})
+	if err != nil {
+		return err
+	}
+	if !vk.IndexQuantOK(b.indexK.Quant) || !vk.IndexQuantOK(b.indexQ.Quant) {
+		return fmt.Errorf("indexer is %v and %v, the card reads BF16", b.indexK.Quant, b.indexQ.Quant)
+	}
+	return pipe.SetQwen4Indexer(i, vk.Qwen4Indexer{K: b.indexK.Data, Q: b.indexQ.Data,
+		KNorm: b.indexKNorm, QNorm: b.indexQNorm})
+}
+
+// drafts says whether the card carries the prediction block: the file has
+// one, nobody said not to, and the card holds one conversation.
+func (m *Model) drafts() bool { return m.mtp != nil && !m.noDraft && len(m.slots) == 1 }
+
+// SkipDraftBlock says this model will not draft, so the card leaves the
+// prediction block, its 550 MB of experts and the pass's run of it out.
+func (m *Model) SkipDraftBlock() { m.noDraft = true }
 
 // stack is one of the three routed stacks of a block as the file holds it,
 // every expert's rows one after another. expertBank cut it into experts; the
@@ -219,6 +262,12 @@ func stack(experts []expert, which int) nn.Matrix {
 
 // forwardCard runs ids through the card from pos, in passes of passWidth.
 func (m *Model) forwardCard(ids []int32, slot int, pos int) [][]float32 {
+	return m.forwardPass(ids, slot, pos, false)
+}
+
+// forwardPass is forwardCard, and with speculative set a pass of one
+// committed token and its drafts that RestoreStateAt can undo.
+func (m *Model) forwardPass(ids []int32, slot int, pos int, speculative bool) [][]float32 {
 	s := &m.slots[slot]
 	if err := m.pipe.UseSlot(slot); err != nil {
 		panic(err)
@@ -265,7 +314,13 @@ func (m *Model) forwardCard(ids []int32, slot int, pos int) [][]float32 {
 			}()
 		}
 		wg.Wait()
-		h, err := m.pipe.ForwardQwen4(xs, ples, vk.RunColumns(positions), nil)
+		var h [][]float32
+		var err error
+		if speculative {
+			h, err = m.pipe.ForwardQwen4Speculative(xs, ples, vk.RunColumns(positions))
+		} else {
+			h, err = m.pipe.ForwardQwen4(xs, ples, vk.RunColumns(positions), nil)
+		}
 		if err != nil {
 			panic(err)
 		}
