@@ -34,6 +34,7 @@ type Model struct {
 	// mtp is the prediction block (blk.40), nil when the file has none.
 	// noDraft says the card should not carry it; see SkipDraftBlock.
 	mtp     *mtpWeights
+	mtpFile *tensors.GGUF // the block's own file, when it came apart
 	noDraft bool
 	depth   int
 }
@@ -43,7 +44,6 @@ type Model struct {
 // runs.
 type mtpWeights struct {
 	block        block
-	cfg          qwen35.BlockConfig
 	eh           nn.Matrix
 	enorm, hnorm []float32
 	head         mixer
@@ -56,8 +56,6 @@ func New(g *tensors.GGUF, context int) (*Model, error) {
 	// different router or cache layout before interpreting its weights.
 	for key, want := range map[string]uint32{
 		"embedding_length":             2048,
-		"block_count":                  41,
-		"nextn_predict_layers":         1,
 		"expert_count":                 256,
 		"expert_used_count":            8,
 		"hyper_connection.count":       4,
@@ -81,6 +79,18 @@ func New(g *tensors.GGUF, context int) (*Model, error) {
 			return nil, fmt.Errorf("qwen4: expected %s=%d", key, want)
 		}
 	}
+	// The trunk is forty blocks. Unsloth's dynamic quants carry the
+	// prediction block as a forty-first in the same file; the plain ones
+	// publish it apart (mtp-*.gguf, OpenMTP).
+	blocks, err := g.Uint32("qwen4exp.block_count")
+	if err != nil || (blocks != 40 && blocks != 41) {
+		return nil, fmt.Errorf("qwen4: expected block_count=40 or 41")
+	}
+	if blocks == 41 {
+		if v, e := g.Uint32("qwen4exp.nextn_predict_layers"); e != nil || v != 1 {
+			return nil, fmt.Errorf("qwen4: 41 blocks and no single prediction block")
+		}
+	}
 	maxCtx, err := g.Uint32("qwen4exp.context_length")
 	if err != nil {
 		return nil, err
@@ -98,11 +108,11 @@ func New(g *tensors.GGUF, context int) (*Model, error) {
 		return nil, err
 	}
 	layers, err := g.BoolSlice("qwen4exp.attention.recurrent_layers")
-	if err != nil || len(layers) != 41 {
+	if err != nil || len(layers) != int(blocks) {
 		return nil, fmt.Errorf("qwen4: invalid recurrent layer table")
 	}
 	ratios, err := g.Uint32Slice("qwen4exp.attention.compress_ratios")
-	if err != nil || len(ratios) != 41 {
+	if err != nil || len(ratios) != int(blocks) {
 		return nil, fmt.Errorf("qwen4: invalid compression ratios")
 	}
 	m.ngram, err = LoadNGramEmbedding(g)
@@ -162,27 +172,59 @@ func New(g *tensors.GGUF, context int) (*Model, error) {
 		}
 		m.cfg.Blocks = append(m.cfg.Blocks, bc)
 	}
-	if _, err := g.Get("blk.40.nextn.eh_proj.weight"); err == nil {
-		bc := m.cfg.Blocks[len(m.cfg.Blocks)-1]
-		for _, c := range m.cfg.Blocks {
-			if c.Type == qwen35.BlockFullAttn {
-				bc = c
-			}
+	if blocks == 41 {
+		if m.mtp, err = loadMTP(&l); err != nil {
+			return nil, err
 		}
-		bc.Index = 40
-		w := &mtpWeights{cfg: bc, block: l.block(40, false)}
-		w.eh = l.matrix("blk.40.nextn.eh_proj.weight", 4096, 2048)
-		w.enorm = l.vector("blk.40.nextn.enorm.weight", 2048)
-		w.hnorm = l.vector("blk.40.nextn.hnorm.weight", 8192)
-		w.head = l.mixer("blk.40.nextn.hc_head_", true)
-		if l.err != nil {
-			return nil, l.err
-		}
-		m.mtp = w
 	}
 	m.scratch = qwen35.NewScratch(&m.cfg)
 	return m, m.SetSlots(1)
 }
+
+// loadMTP reads the prediction block, blk.40, from l's file.
+func loadMTP(l *loader) (*mtpWeights, error) {
+	if _, err := l.g.Get("blk.40.nextn.eh_proj.weight"); err != nil {
+		return nil, fmt.Errorf("qwen4: no prediction block (blk.40.nextn) in the file")
+	}
+	w := &mtpWeights{block: l.block(40, false)}
+	w.eh = l.matrix("blk.40.nextn.eh_proj.weight", 4096, 2048)
+	w.enorm = l.vector("blk.40.nextn.enorm.weight", 2048)
+	w.hnorm = l.vector("blk.40.nextn.hnorm.weight", 8192)
+	w.head = l.mixer("blk.40.nextn.hc_head_", true)
+	if l.err != nil {
+		return nil, l.err
+	}
+	return w, nil
+}
+
+// OpenMTP reads the prediction block from a file of its own, the form the
+// plain quants publish it in (mtp-Qwen4-35B-A3B-Q8_0.gguf beside the model).
+// It has to come before the card is set up, and replaces a block the model's
+// own file carried.
+func (m *Model) OpenMTP(path string) error {
+	if m.pipe != nil {
+		return fmt.Errorf("qwen4: the prediction block is opened before the card is set up")
+	}
+	g, err := tensors.OpenGGUFModel(path)
+	if err != nil {
+		return err
+	}
+	if a, err := g.String("general.architecture"); err != nil || a != "qwen4exp" {
+		g.Close()
+		return fmt.Errorf("qwen4: %s is not a qwen4exp file", path)
+	}
+	w, err := loadMTP(&loader{g: g})
+	if err != nil {
+		g.Close()
+		return fmt.Errorf("qwen4: %s: %w", path, err)
+	}
+	if m.mtpFile != nil {
+		m.mtpFile.Close()
+	}
+	m.mtp, m.mtpFile = w, g
+	return nil
+}
+
 func (m *Model) SetSlots(n int) error {
 	if m.pipe != nil {
 		return fmt.Errorf("qwen4: the slots are set before the card is")

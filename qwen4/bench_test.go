@@ -39,6 +39,13 @@ func TestGenerationProfile(t *testing.T) {
 	if !spec {
 		inner.SkipDraftBlock()
 	}
+	// GOLEM_QWEN4_MTP is the prediction block's own file, for the plain
+	// quants that publish it apart.
+	if f := os.Getenv("GOLEM_QWEN4_MTP"); f != "" {
+		if err := inner.OpenMTP(f); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if v, err := strconv.Atoi(os.Getenv("GOLEM_QWEN4_DRAFTS")); err == nil {
 		inner.SetDraftDepth(v)
 	}

@@ -137,6 +137,7 @@ func (m *Model) UseVulkanStack() error {
 		return fail(fmt.Errorf("qwen4: head mixer: %w", err))
 	}
 	if err := pipe.SetQwen4PLE(vk.Qwen4PLE{Key: m.ple.key.Data, Value: m.ple.value.Data,
+		KeyQ: m.ple.key.Quant, ValueQ: m.ple.value.Quant,
 		KeyNorm: m.ple.keyNorm, QueryNorm: m.ple.queryNorm, ConvNorm: m.ple.convNorm, ConvTaps: m.ple.conv}); err != nil {
 		return fail(fmt.Errorf("qwen4: per-layer embedding: %w", err))
 	}
@@ -213,7 +214,12 @@ func (m *Model) releaseUploaded() {
 	}
 	for _, w := range done {
 		if len(w.Data) > 0 {
+			// A no-op for bytes of another file: the prediction block's
+			// own, when it came apart, is released through that one.
 			m.file.Release(w.Data)
+			if m.mtpFile != nil {
+				m.mtpFile.Release(w.Data)
+			}
 		}
 	}
 	debug.FreeOSMemory()
@@ -346,6 +352,9 @@ func (m *Model) Close() error {
 	if m.device != nil {
 		m.device.Close()
 		m.device = nil
+	}
+	if m.mtpFile != nil {
+		m.mtpFile.Close()
 	}
 	return m.file.Close()
 }

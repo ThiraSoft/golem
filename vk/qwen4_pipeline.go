@@ -98,7 +98,8 @@ type ExpertFile struct {
 
 // Qwen4PLE is the per-layer embedding's weights.
 type Qwen4PLE struct {
-	Key, Value                             []byte // BF16, Streams*dim and dim rows of dim
+	Key, Value                             []byte   // Streams*dim and dim rows of dim
+	KeyQ, ValueQ                           nn.Quant // BF16, or one format the products read
 	KeyNorm, QueryNorm, ConvNorm, ConvTaps []float32
 }
 
@@ -123,9 +124,13 @@ type q4CombinePush struct {
 type qwen4Mixer struct {
 	gain, down, up *Buffer
 	rows           int
-	setNorm        *Set
-	setDown        *Set
-	setUp          *Set
+	// downBF16 and upBF16: the projection is BF16, read by the float
+	// mat-vec on the float activation rather than by a quantized product on
+	// its Q8_0 form. The plain Qwen4 quants keep some mixers in BF16.
+	downBF16, upBF16 bool
+	setNorm          *Set
+	setDown          *Set
+	setUp            *Set
 }
 
 type qwen4FFN struct {
@@ -229,13 +234,18 @@ type qwen4State struct {
 	pleIn, pleEmb, pleKey, pleKeyN, pleQueryN *Buffer
 	pleValue, pleGated, pleHist               *Buffer
 	pleKeyW, pleValueW                        *Buffer
-	pleKeyNorm, pleQueryNorm                  *Buffer
-	pleConvNorm, pleConvW                     *Buffer
-	setPLEKey, setPLEValue                    *Set
-	setPLEKeyNorm, setPLEQueryNorm            *Set
-	setPLE                                    *Set
-	ring                                      int
-	hasPLE                                    bool
+	// pleQuant: the two projections are a quantized format (the plain
+	// quants' Q8_0) rather than BF16, and read the embedding's Q8_0 form.
+	pleQuant                       bool
+	pleEmbQ, pleEmbS               *Buffer
+	setPLEQuant                    *Set
+	pleKeyNorm, pleQueryNorm       *Buffer
+	pleConvNorm, pleConvW          *Buffer
+	setPLEKey, setPLEValue         *Set
+	setPLEKeyNorm, setPLEQueryNorm *Set
+	setPLE                         *Set
+	ring                           int
+	hasPLE                         bool
 
 	isSSM []bool
 
@@ -472,18 +482,39 @@ func (p *QwenPipeline) uploadMixer(m Qwen4Mixer) (*qwen4Mixer, error) {
 	if x.setNorm, err = q.hc.NewSet([]*Buffer{q.hcX, q.hcNorm, q.hcLo, q.hcGate, q.hcInj, p.none, x.gain, q.hcSmall}); err != nil {
 		return nil, err
 	}
-	pipe, err := p.uploadInto(&x.down, m.Down, m.DownRows, hcw, m.DownQ)
-	if err != nil {
-		return nil, fmt.Errorf("vk: a mixer's down projection: %w", err)
+	if m.DownQ == nn.BF16 {
+		x.downBF16 = true
+		if x.down, err = p.upload(m.Down); err != nil {
+			return nil, err
+		}
+		if x.setDown, err = q.bf16.NewSet([]*Buffer{x.down, q.hcNorm, q.hcLo}); err != nil {
+			return nil, err
+		}
+	} else {
+		pipe, err := p.uploadInto(&x.down, m.Down, m.DownRows, hcw, m.DownQ)
+		if err != nil {
+			return nil, fmt.Errorf("vk: a mixer's down projection: %w", err)
+		}
+		if x.setDown, err = pipe.NewSet([]*Buffer{x.down, q.hcNormQ, q.hcNormS, q.hcLo}); err != nil {
+			return nil, err
+		}
 	}
-	if x.setDown, err = pipe.NewSet([]*Buffer{x.down, q.hcNormQ, q.hcNormS, q.hcLo}); err != nil {
-		return nil, err
-	}
-	if pipe, err = p.uploadInto(&x.up, m.Up, hcw, s.Qwen4.Rank, m.UpQ); err != nil {
-		return nil, fmt.Errorf("vk: a mixer's up projection: %w", err)
-	}
-	if x.setUp, err = pipe.NewSet([]*Buffer{x.up, q.hcSmallQ, q.hcSmallS, q.hcGate}); err != nil {
-		return nil, err
+	if m.UpQ == nn.BF16 {
+		x.upBF16 = true
+		if x.up, err = p.upload(m.Up); err != nil {
+			return nil, err
+		}
+		if x.setUp, err = q.bf16.NewSet([]*Buffer{x.up, q.hcSmall, q.hcGate}); err != nil {
+			return nil, err
+		}
+	} else {
+		pipe, err := p.uploadInto(&x.up, m.Up, hcw, s.Qwen4.Rank, m.UpQ)
+		if err != nil {
+			return nil, fmt.Errorf("vk: a mixer's up projection: %w", err)
+		}
+		if x.setUp, err = pipe.NewSet([]*Buffer{x.up, q.hcSmallQ, q.hcSmallS, q.hcGate}); err != nil {
+			return nil, err
+		}
 	}
 	return x, nil
 }
@@ -548,7 +579,6 @@ func (p *QwenPipeline) SetQwen4PLE(w Qwen4PLE) error {
 		into **Buffer
 		data []byte
 	}{
-		{&q.pleKeyW, w.Key}, {&q.pleValueW, w.Value},
 		{&q.pleKeyNorm, asBytes(w.KeyNorm)}, {&q.pleQueryNorm, asBytes(w.QueryNorm)},
 		{&q.pleConvNorm, asBytes(w.ConvNorm)}, {&q.pleConvW, asBytes(w.ConvTaps)},
 	} {
@@ -556,11 +586,48 @@ func (p *QwenPipeline) SetQwen4PLE(w Qwen4PLE) error {
 			return err
 		}
 	}
-	if q.setPLEKey, err = q.bf16.NewSet([]*Buffer{q.pleKeyW, q.pleEmb, q.pleKey}); err != nil {
-		return err
+	if (w.KeyQ == nn.BF16) != (w.ValueQ == nn.BF16) {
+		return fmt.Errorf("vk: the per-layer embedding's key is %v and its value %v: both BF16 or neither", w.KeyQ, w.ValueQ)
 	}
-	if q.setPLEValue, err = q.bf16.NewSet([]*Buffer{q.pleValueW, q.pleEmb, q.pleValue}); err != nil {
-		return err
+	if w.KeyQ == nn.BF16 {
+		for _, u := range []struct {
+			into **Buffer
+			data []byte
+		}{{&q.pleKeyW, w.Key}, {&q.pleValueW, w.Value}} {
+			if *u.into, err = p.upload(u.data); err != nil {
+				return err
+			}
+		}
+		if q.setPLEKey, err = q.bf16.NewSet([]*Buffer{q.pleKeyW, q.pleEmb, q.pleKey}); err != nil {
+			return err
+		}
+		if q.setPLEValue, err = q.bf16.NewSet([]*Buffer{q.pleValueW, q.pleEmb, q.pleValue}); err != nil {
+			return err
+		}
+	} else {
+		q.pleQuant = true
+		if q.pleEmbQ, err = p.local(s.Dim * wide); err != nil {
+			return err
+		}
+		if q.pleEmbS, err = p.local(2 * s.Dim / quantBlock * wide * 4); err != nil {
+			return err
+		}
+		if q.setPLEQuant, err = p.pipeQuant.NewSet([]*Buffer{q.pleEmb, q.pleEmbQ, q.pleEmbS}); err != nil {
+			return err
+		}
+		pipe, err := p.uploadInto(&q.pleKeyW, w.Key, hcw, s.Dim, w.KeyQ)
+		if err != nil {
+			return fmt.Errorf("vk: the per-layer embedding's key: %w", err)
+		}
+		if q.setPLEKey, err = pipe.NewSet([]*Buffer{q.pleKeyW, q.pleEmbQ, q.pleEmbS, q.pleKey}); err != nil {
+			return err
+		}
+		if pipe, err = p.uploadInto(&q.pleValueW, w.Value, s.Dim, s.Dim, w.ValueQ); err != nil {
+			return fmt.Errorf("vk: the per-layer embedding's value: %w", err)
+		}
+		if q.setPLEValue, err = pipe.NewSet([]*Buffer{q.pleValueW, q.pleEmbQ, q.pleEmbS, q.pleValue}); err != nil {
+			return err
+		}
 	}
 	if q.setPLEKeyNorm, err = q.hc.NewSet([]*Buffer{q.pleKey, q.pleKeyN, q.hcLo, q.hcGate, q.hcInj, p.none, q.pleKeyNorm, q.hcSmall}); err != nil {
 		return err
@@ -774,7 +841,11 @@ func (p *QwenPipeline) PlanQwen4Experts(stacks [][3]int) error {
 	for i, st := range stacks {
 		for k, n := range st {
 			expert[i] += n
-			largest[k] = max(largest[k], n)
+			// The staging and the arena serve cached blocks, which the
+			// prediction block past the trunk never is.
+			if i < len(p.isSSM) {
+				largest[k] = max(largest[k], n)
+			}
 		}
 	}
 	// What stays free: the driver's own, the passes' programs, and a desktop.
@@ -1024,18 +1095,26 @@ func (p *QwenPipeline) recordMixer(r *Recorder, x *qwen4Mixer, mix, quant *Set, 
 	norm := hcPush{Mode: 0, Columns: cols, LoStride: uint32(x.rows), Eps: s.Eps}
 	r.DispatchColumns(x.setNorm, uint32(g.Streams), cols, unsafe.Pointer(&norm))
 	r.Barrier()
-	qp := swigluPush{N: uint32(hcw), Columns: cols}
-	r.Dispatch(q.setQuantNorm, uint32((hcw/quantBlock*columns+255)/256), unsafe.Pointer(&qp))
-	r.Barrier()
-	p.product(r, x.setDown, x.rows, columns, moePush{dim: uint32(x.rows), ffn: uint32(hcw), used: 1})
+	if x.downBF16 {
+		p.productK(r, x.setDown, x.rows, columns, matvecKPush{Dim: uint32(x.rows), FFN: uint32(hcw)})
+	} else {
+		qp := swigluPush{N: uint32(hcw), Columns: cols}
+		r.Dispatch(q.setQuantNorm, uint32((hcw/quantBlock*columns+255)/256), unsafe.Pointer(&qp))
+		r.Barrier()
+		p.product(r, x.setDown, x.rows, columns, moePush{dim: uint32(x.rows), ffn: uint32(hcw), used: 1})
+	}
 	r.Barrier()
 	gate := hcPush{Mode: 1, Columns: cols, LoStride: uint32(x.rows), Eps: s.Eps}
 	r.Dispatch(q.setGateStep, cols, unsafe.Pointer(&gate))
 	r.Barrier()
-	qs := swigluPush{N: uint32(g.Rank), Columns: cols}
-	r.Dispatch(q.setQuantSmall, uint32((g.Rank/quantBlock*columns+255)/256), unsafe.Pointer(&qs))
-	r.Barrier()
-	p.product(r, x.setUp, hcw, columns, moePush{dim: uint32(hcw), ffn: uint32(g.Rank), used: 1})
+	if x.upBF16 {
+		p.productK(r, x.setUp, hcw, columns, matvecKPush{Dim: uint32(hcw), FFN: uint32(g.Rank)})
+	} else {
+		qs := swigluPush{N: uint32(g.Rank), Columns: cols}
+		r.Dispatch(q.setQuantSmall, uint32((g.Rank/quantBlock*columns+255)/256), unsafe.Pointer(&qs))
+		r.Barrier()
+		p.product(r, x.setUp, hcw, columns, moePush{dim: uint32(hcw), ffn: uint32(g.Rank), used: 1})
+	}
 	r.Barrier()
 	m := hcPush{Mode: 2, Columns: cols, LoStride: uint32(x.rows), Eps: s.Eps}
 	r.Dispatch(mix, uint32((s.Dim*columns+255)/256), unsafe.Pointer(&m))
@@ -1063,8 +1142,16 @@ func (p *QwenPipeline) recordPLE(r *Recorder, columns int) {
 	g := s.Qwen4
 	hcw := s.Dim * g.Streams
 	cols := uint32(columns)
-	p.productK(r, q.setPLEKey, hcw, columns, matvecKPush{Dim: uint32(hcw), FFN: uint32(s.Dim)})
-	p.productK(r, q.setPLEValue, s.Dim, columns, matvecKPush{Dim: uint32(s.Dim), FFN: uint32(s.Dim)})
+	if q.pleQuant {
+		qp := swigluPush{N: uint32(s.Dim), Columns: cols}
+		r.Dispatch(q.setPLEQuant, uint32((s.Dim/quantBlock*columns+255)/256), unsafe.Pointer(&qp))
+		r.Barrier()
+		p.product(r, q.setPLEKey, hcw, columns, moePush{dim: uint32(hcw), ffn: uint32(s.Dim), used: 1})
+		p.product(r, q.setPLEValue, s.Dim, columns, moePush{dim: uint32(s.Dim), ffn: uint32(s.Dim), used: 1})
+	} else {
+		p.productK(r, q.setPLEKey, hcw, columns, matvecKPush{Dim: uint32(hcw), FFN: uint32(s.Dim)})
+		p.productK(r, q.setPLEValue, s.Dim, columns, matvecKPush{Dim: uint32(s.Dim), FFN: uint32(s.Dim)})
+	}
 	qn := hcPush{Mode: 0, Columns: cols, Eps: s.Eps}
 	r.DispatchColumns(q.setPLEQueryNorm, uint32(g.Streams), cols, unsafe.Pointer(&qn))
 	r.Barrier()

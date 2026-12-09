@@ -27,6 +27,8 @@ func TestRoutedProductMatchesReference(t *testing.T) {
 		{nn.Q5_K, cols / nn.SuperBlock * 176},
 		{nn.Q6_K, cols / nn.SuperBlock * 210},
 		{nn.IQ4_XS, cols / nn.SuperBlock * 136},
+		{nn.Q8_0, cols / nn.QuantBlock * 34},
+		{nn.Q4_0, cols / nn.QuantBlock * 18},
 	} {
 		t.Run(f.q.String(), func(t *testing.T) {
 			rng := rand.New(rand.NewSource(int64(f.q) + 7))
@@ -140,6 +142,8 @@ func TestByExpertProductMatchesReference(t *testing.T) {
 		{nn.Q5_K, cols / nn.SuperBlock * 176},
 		{nn.Q6_K, cols / nn.SuperBlock * 210},
 		{nn.IQ4_XS, cols / nn.SuperBlock * 136},
+		{nn.Q8_0, cols / nn.QuantBlock * 34},
+		{nn.Q4_0, cols / nn.QuantBlock * 18},
 	} {
 		t.Run(f.q.String(), func(t *testing.T) {
 			rng := rand.New(rand.NewSource(int64(f.q) + 11))

@@ -28,11 +28,15 @@ import (
 //go:generate glslc -O -DLANES=16 -DOUTS=8 -DROUTED -DQ5K --target-env=vulkan1.1 -fshader-stage=compute shaders/matvec.comp -o shaders/matvec_routed_q5k.spv
 //go:generate glslc -O -DLANES=16 -DOUTS=8 -DROUTED -DQ6K --target-env=vulkan1.1 -fshader-stage=compute shaders/matvec.comp -o shaders/matvec_routed_q6k.spv
 //go:generate glslc -O -DLANES=16 -DOUTS=8 -DROUTED -DIQ4XS --target-env=vulkan1.1 -fshader-stage=compute shaders/matvec.comp -o shaders/matvec_routed_iq4xs.spv
+//go:generate glslc -O -DLANES=16 -DOUTS=8 -DROUTED --target-env=vulkan1.1 -fshader-stage=compute shaders/matvec.comp -o shaders/matvec_routed_q40.spv
+//go:generate glslc -O -DLANES=16 -DOUTS=8 -DROUTED -DQ80 --target-env=vulkan1.1 -fshader-stage=compute shaders/matvec.comp -o shaders/matvec_routed_q80.spv
 
 //go:generate glslc -O -DLANES=16 -DOUTS=8 -DBYEXPERT -DCOLUMNS=16 -DQ4K --target-env=vulkan1.1 -fshader-stage=compute shaders/matvec.comp -o shaders/matvec_byexpert_q4k.spv
 //go:generate glslc -O -DLANES=16 -DOUTS=8 -DBYEXPERT -DCOLUMNS=16 -DQ5K --target-env=vulkan1.1 -fshader-stage=compute shaders/matvec.comp -o shaders/matvec_byexpert_q5k.spv
 //go:generate glslc -O -DLANES=16 -DOUTS=8 -DBYEXPERT -DCOLUMNS=16 -DQ6K --target-env=vulkan1.1 -fshader-stage=compute shaders/matvec.comp -o shaders/matvec_byexpert_q6k.spv
 //go:generate glslc -O -DLANES=16 -DOUTS=8 -DBYEXPERT -DCOLUMNS=16 -DIQ4XS --target-env=vulkan1.1 -fshader-stage=compute shaders/matvec.comp -o shaders/matvec_byexpert_iq4xs.spv
+//go:generate glslc -O -DLANES=16 -DOUTS=8 -DBYEXPERT -DCOLUMNS=16 --target-env=vulkan1.1 -fshader-stage=compute shaders/matvec.comp -o shaders/matvec_byexpert_q40.spv
+//go:generate glslc -O -DLANES=16 -DOUTS=8 -DBYEXPERT -DCOLUMNS=16 -DQ80 --target-env=vulkan1.1 -fshader-stage=compute shaders/matvec.comp -o shaders/matvec_byexpert_q80.spv
 
 //go:embed shaders/matvec_byexpert_q4k.spv
 var matvecByExpertQ4KSPIRV []byte
@@ -45,6 +49,21 @@ var matvecByExpertQ6KSPIRV []byte
 
 //go:embed shaders/matvec_byexpert_iq4xs.spv
 var matvecByExpertIQ4XSSPIRV []byte
+
+// The Q8_0 and Q4_0 binaries are for the plain quants' prediction block
+// (mtp-*-Q8_0.gguf and mtp-*-Q4_0.gguf), whose experts are in those formats.
+//
+//go:embed shaders/matvec_byexpert_q40.spv
+var matvecByExpertQ40SPIRV []byte
+
+//go:embed shaders/matvec_routed_q40.spv
+var matvecRoutedQ40SPIRV []byte
+
+//go:embed shaders/matvec_byexpert_q80.spv
+var matvecByExpertQ80SPIRV []byte
+
+//go:embed shaders/matvec_routed_q80.spv
+var matvecRoutedQ80SPIRV []byte
 
 // byExpertColumns is how many of an expert's picks one workgroup of the
 // by-expert product answers, the COLUMNS it is compiled at.
@@ -93,6 +112,10 @@ func (s *routedProducts) byExpert(q nn.Quant) (*Pipeline, error) {
 		spirv = matvecByExpertQ6KSPIRV
 	case nn.IQ4_XS:
 		spirv = matvecByExpertIQ4XSSPIRV
+	case nn.Q8_0:
+		spirv = matvecByExpertQ80SPIRV
+	case nn.Q4_0:
+		spirv = matvecByExpertQ40SPIRV
 	default:
 		return nil, fmt.Errorf("vk: no by-expert product reads %s", q)
 	}
@@ -118,8 +141,12 @@ func (s *routedProducts) get(q nn.Quant) (*Pipeline, error) {
 		spirv = matvecRoutedQ6KSPIRV
 	case nn.IQ4_XS:
 		spirv = matvecRoutedIQ4XSSPIRV
+	case nn.Q8_0:
+		spirv = matvecRoutedQ80SPIRV
+	case nn.Q4_0:
+		spirv = matvecRoutedQ40SPIRV
 	default:
-		return nil, fmt.Errorf("vk: no routed product reads %s; Q4_K, Q5_K, Q6_K and IQ4_XS do", q)
+		return nil, fmt.Errorf("vk: no routed product reads %s; Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0 and Q4_0 do", q)
 	}
 	p, err := s.d.NewPipeline(spirv, 5, uint32(unsafe.Sizeof(moePush{})))
 	if err != nil {
