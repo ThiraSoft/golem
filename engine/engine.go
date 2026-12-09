@@ -14,6 +14,7 @@ import (
 	"github.com/ThiraSoft/golem/gemma"
 	"github.com/ThiraSoft/golem/qwen"
 	"github.com/ThiraSoft/golem/qwen35"
+	"github.com/ThiraSoft/golem/qwen4"
 	"github.com/ThiraSoft/golem/sample"
 	"github.com/ThiraSoft/golem/tensors"
 	"github.com/ThiraSoft/golem/token/bpe"
@@ -226,7 +227,7 @@ func (m *Model) Vulkan() (head, blocks bool) {
 // conversations, the way llama.cpp's -parallel does: the memory is what the
 // caller allowed, and each conversation gets its share of the positions.
 func Open(path string, maxContext int, slots ...int) (*Model, error) {
-	g, err := tensors.OpenGGUF(path)
+	g, err := tensors.OpenGGUFModel(path)
 	if err != nil {
 		return nil, err
 	}
@@ -241,6 +242,8 @@ func Open(path string, maxContext int, slots ...int) (*Model, error) {
 		m, err = openGemma(g, maxContext)
 	case "qwen3":
 		m, err = openQwen(g, maxContext)
+	case "qwen4exp":
+		m, err = openQwen4(g, maxContext)
 	case "qwen35", "qwen3.8":
 		m, err = openQwen35(g, maxContext)
 	default:
@@ -395,6 +398,19 @@ func openQwen35(g *tensors.GGUF, maxContext int) (*Model, error) {
 	}, nil
 }
 
+func openQwen4(g *tensors.GGUF, maxContext int) (*Model, error) {
+	inner, err := qwen4.New(g, maxContext)
+	if err != nil {
+		return nil, err
+	}
+	vocab, err := bytebpe.Load(g)
+	if err != nil {
+		return nil, err
+	}
+	tpl, from := fileTemplate(g, qwen35.NewTemplate(), nil, qwen.DeveloperAsSystem)
+	return &Model{Forward: inner, Vocab: vocab, Template: tpl, TemplateFrom: from, Recurrent: true, Vocabulary: vocab.Size(), Blocks: 40, Sampling: sample.Defaults(), closer: inner}, nil
+}
+
 func unknownArchitecture(arch string) error {
-	return fmt.Errorf("engine: architecture %q is not implemented; gemma4, qwen3, and qwen35 are", arch)
+	return fmt.Errorf("engine: architecture %q is not implemented; supported architectures include gemma4, qwen3, qwen35 and qwen4exp", arch)
 }

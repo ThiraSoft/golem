@@ -55,7 +55,7 @@ On one RX 9070 XT, every figure a benchmark in this repository:
 
 | | |
 | --- | --- |
-| **Text** | Gemma 4 (E2B, 12B, 26B A4B), Qwen3, Qwen3.8 27B, and Prism's ternary Bonsai 2 27B |
+| **Text** | Gemma 4 (E2B, 12B, 26B A4B), Qwen3, Qwen3.8 27B, Qwen4 35B A3B, and Prism's ternary Bonsai 2 27B |
 | **Vision** | Gemma 4 and Qwen3.8, from a projector file |
 | **Audio in** | Gemma 4 hears WAV, MP3 and FLAC. Kyutai STT transcribes English and French, live from the microphone |
 | **Audio out** | Kyutai Pocket TTS, 12 shipped models across 6 languages, and voice cloning from 20 seconds of audio |
@@ -73,6 +73,15 @@ Every command is `go install github.com/ThiraSoft/golem/cmd/<name>@latest`, or `
 
 ```bash
 golem-cli -model Qwen3-4B-Q4_0.gguf -p "Explain a mutex in one sentence." -stats
+```
+
+For Qwen4-35B-A3B, keep both UD-Q4_K_M shards together and pass the first one.
+The text engine runs the routed experts and output projection on the GPU with
+`-vulkan`. Selected experts are copied into a bounded VRAM cache and reused
+across tokens. Attention, the shared expert and the hyperconnections run on CPU.
+
+```bash
+golem-cli -model Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -vulkan -context 4096 -stats
 ```
 
 <details>

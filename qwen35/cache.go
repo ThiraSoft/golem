@@ -23,6 +23,8 @@ type BlockCache struct {
 	// Full Attention KV cache
 	Keys   []float32
 	Values []float32
+	// Qwen4 stores its selected attention rows in FP16.
+	HalfKeys, HalfValues []uint16
 
 	// Gated Delta Net recurrent states.
 	//

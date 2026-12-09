@@ -24,6 +24,12 @@ func ForwardFullAttnToken(
 	cache *BlockCache, rope *nn.RoPETable, at Place,
 	x []float32, out []float32, scratch *Scratch,
 ) {
+	ForwardSelectedAttnToken(cfg, bc, bw, cache, rope, at, out, scratch, nil)
+}
+
+// ForwardSelectedAttnToken restricts the attention read to the supplied
+// chronological cache positions. A nil selection reads the entire prefix.
+func ForwardSelectedAttnToken(cfg *Config, bc BlockConfig, bw *BlockWeights, cache *BlockCache, rope *nn.RoPETable, at Place, out []float32, scratch *Scratch, positions []int) {
 	// The cache index. The rotation reads the other three axes, and only it
 	// does — place.go says why the two are not one number.
 	pos := at.Pos
@@ -60,24 +66,47 @@ func ForwardFullAttnToken(
 	}
 
 	kvStride := kvDim
-	copy(cache.Keys[pos*kvStride:(pos+1)*kvStride], k)
-	copy(cache.Values[pos*kvStride:(pos+1)*kvStride], v)
+	if cache.HalfKeys != nil {
+		base := pos * kvStride
+		for i := range k {
+			cache.HalfKeys[base+i] = nn.Narrow(k[i])
+			cache.HalfValues[base+i] = nn.Narrow(v[i])
+		}
+	} else {
+		copy(cache.Keys[pos*kvStride:(pos+1)*kvStride], k)
+		copy(cache.Values[pos*kvStride:(pos+1)*kvStride], v)
+
+	}
 
 	scale := float32(1.0 / math.Sqrt(float64(headDim)))
 	headsPerKV := heads / kvHeads
 	attnOut := scratch.o[:qDim]
 
-	nn.InParallel(heads, heads*(pos+1)*headDim, func(first, last int) {
-		scores := make([]float32, pos+1)
+	count := pos + 1
+	if positions != nil {
+		count = len(positions)
+	}
+	nn.InParallel(heads, heads*count*headDim, func(first, last int) {
+		scores := make([]float32, count)
 		for h := first; h < last; h++ {
 			qHead := qFull[h*pair : h*pair+headDim]
 			kvHeadIdx := h / headsPerKV
 			oHead := attnOut[h*headDim : (h+1)*headDim]
 
 			maxScore := float32(math.Inf(-1))
-			for p := 0; p <= pos; p++ {
-				base := p*kvStride + kvHeadIdx*headDim
-				dot := nn.DotF32(qHead, cache.Keys[base:base+headDim]) * scale
+			for p := 0; p < count; p++ {
+				cell := p
+				if positions != nil {
+					cell = positions[p]
+				}
+				base := cell*kvStride + kvHeadIdx*headDim
+				var dot float32
+				if cache.HalfKeys != nil {
+					dot = nn.DotF32Half(qHead, cache.HalfKeys[base:base+headDim])
+				} else {
+					dot = nn.DotF32(qHead, cache.Keys[base:base+headDim])
+				}
+				dot *= scale
 				scores[p] = dot
 				if dot > maxScore {
 					maxScore = dot
@@ -85,7 +114,7 @@ func ForwardFullAttnToken(
 			}
 
 			var sumExp float32
-			for p := 0; p <= pos; p++ {
+			for p := 0; p < count; p++ {
 				e := float32(math.Exp(float64(scores[p] - maxScore)))
 				scores[p] = e
 				sumExp += e
@@ -93,10 +122,18 @@ func ForwardFullAttnToken(
 			invSum := 1.0 / sumExp
 
 			clear(oHead)
-			for p := 0; p <= pos; p++ {
+			for p := 0; p < count; p++ {
 				weight := scores[p] * invSum
-				base := p*kvStride + kvHeadIdx*headDim
-				nn.AxpyFull(oHead, cache.Values[base:base+headDim], weight)
+				cell := p
+				if positions != nil {
+					cell = positions[p]
+				}
+				base := cell*kvStride + kvHeadIdx*headDim
+				if cache.HalfValues != nil {
+					nn.AxpyHalf(oHead, cache.HalfValues[base:base+headDim], weight)
+				} else {
+					nn.AxpyFull(oHead, cache.Values[base:base+headDim], weight)
+				}
 			}
 
 			// The gate sits right after this head's queries.

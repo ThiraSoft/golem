@@ -50,7 +50,8 @@ type Vocab struct {
 
 	// split is the pre-tokenizer. Nil is qwen2's, which every GGUF this
 	// package reads declares; a tokenizer.json can name GPT-2's instead.
-	split func(string) []string
+	split     func(string) []string
+	wholeWord bool
 }
 
 // Option configures how Load reads a tokenizer from a GGUF.
@@ -125,6 +126,10 @@ func Load(g *tensors.GGUF, opts ...Option) (*Vocab, error) {
 		ranks: make(map[merge.Pair]int, len(merges)),
 		eog:   make(map[int32]bool, 4),
 	}
+	if pre == "qwen4" {
+		v.split = splitQwen4
+		v.wholeWord = true
+	}
 	for i, k := range rawKinds {
 		v.kinds[i] = Kind(k)
 	}
@@ -190,7 +195,7 @@ func Load(g *tensors.GGUF, opts ...Option) (*Vocab, error) {
 // tokens per sentence and never raise an error.
 func knownPre(pre string) bool {
 	switch pre {
-	case "qwen2", "qwen35", "qwen3.8", "deepseek-r1-qwen":
+	case "qwen4", "qwen2", "qwen35", "qwen3.8", "deepseek-r1-qwen":
 		return true
 	}
 	return false

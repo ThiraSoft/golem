@@ -37,6 +37,12 @@ import "unicode"
 // splitQwen2 cuts text into pre-merge words. The pieces concatenate back to
 // the input exactly: nothing is dropped, nothing is added.
 func splitQwen2(text string) []string {
+	return splitQwen(text, false)
+}
+
+func splitQwen4(text string) []string { return splitQwen(text, true) }
+
+func splitQwen(text string, includeMarks bool) []string {
 	cpts := []rune(text)
 	if len(cpts) == 0 {
 		return nil
@@ -52,7 +58,9 @@ func splitQwen2(text string) []string {
 		}
 		return cpts[i]
 	}
-	isLetter := func(i int) bool { return inRange(i) && unicode.IsLetter(cpts[i]) }
+	isLetter := func(i int) bool {
+		return inRange(i) && (unicode.IsLetter(cpts[i]) || includeMarks && unicode.IsMark(cpts[i]))
+	}
 	isNumber := func(i int) bool { return inRange(i) && unicode.IsNumber(cpts[i]) }
 	isSpace := func(i int) bool { return inRange(i) && unicode.IsSpace(cpts[i]) }
 

@@ -4,9 +4,7 @@
 //	golem-cli -model gemma-4-E2B-it-QAT-Q4_0.gguf
 //	golem-cli -model Qwen3-4B-Q4_0.gguf -p "Explain a mutex in one sentence." -stats
 //
-// Which engine reads the file is read from the file: it declares its own
-// architecture, and gemma4, qwen3 and qwen35 — which is Qwen3.8 — are the three
-// that are implemented.
+// The GGUF architecture selects the inference engine.
 //
 // With -p it answers once and exits; without, it reads turns from the terminal
 // until end of file.
@@ -52,7 +50,7 @@ func readAll(paths []string) ([][]byte, error) {
 }
 
 func main() {
-	model := flag.String("model", os.Getenv("GOLEM_MODEL"), "GGUF file, gemma4, qwen3 or qwen35 (or GOLEM_MODEL)")
+	model := flag.String("model", os.Getenv("GOLEM_MODEL"), "GGUF file, gemma4, qwen3, qwen35 or qwen4exp (or GOLEM_MODEL)")
 	context := flag.Int("context", 4096, "positions to keep; the files declare far more than any machine here would survive")
 	system := flag.String("system", "", "system message opening the conversation")
 	think := flag.Bool("think", false, "open the system turn with the thinking marker")
@@ -191,7 +189,7 @@ func main() {
 	}
 
 	if *stats {
-		where := vulkanLine(m.Vulkan())
+		where := vulkanLine(m)
 		fmt.Fprintf(os.Stderr, "%s: %s, %d blocks, %d positions, vocabulary %d, %s, loaded in %s on %d cores\n",
 			filepath.Base(*model), m.Name, m.Blocks, *context, m.Vocabulary, where,
 			loading.Round(time.Millisecond), runtime.NumCPU())
@@ -339,7 +337,11 @@ func fail(err error) {
 }
 
 // vulkanLine names what ended up on the card, for the startup line.
-func vulkanLine(head, blocks bool) string {
+func vulkanLine(m *engine.Model) string {
+	head, blocks := m.Vulkan()
+	if blocks && m.Name == "qwen4exp" {
+		return "routed experts and head on vulkan"
+	}
 	switch {
 	case head && blocks:
 		return "blocks and head on vulkan"

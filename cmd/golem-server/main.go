@@ -5,9 +5,8 @@
 //	golem-server -model gemma-4-E2B-it-QAT-Q4_0.gguf -addr :8080
 //	golem-server -model Qwen3-4B-Q4_0.gguf -addr :8080
 //
-// Which engine reads the file is read from the file: it declares its own
-// architecture, and gemma4, qwen3 and qwen35 - which is Qwen3.8 - are the three
-// that are implemented. It serves /v1/chat/completions, streamed or not, tool
+// The GGUF architecture selects the inference engine.
+// It serves /v1/chat/completions, streamed or not, tool
 // declarations included, and /v1/models. It reports the calls the model makes;
 // running them is the client's part, as the protocol has it.
 package main
@@ -38,7 +37,7 @@ import (
 )
 
 func main() {
-	model := flag.String("model", os.Getenv("GOLEM_MODEL"), "GGUF file, gemma4, qwen3 or qwen35 (or GOLEM_MODEL)")
+	model := flag.String("model", os.Getenv("GOLEM_MODEL"), "GGUF file, gemma4, qwen3, qwen35 or qwen4exp (or GOLEM_MODEL)")
 	sttDir := flag.String("stt", os.Getenv("GOLEM_STT"), "directory holding a Kyutai STT checkpoint (or GOLEM_STT)")
 	embedPath := flag.String("embed", os.Getenv("GOLEM_EMBED"), "nomic-bert-moe GGUF to answer /v1/embeddings and ollama's /api/embed with (or GOLEM_EMBED)")
 	mmproj := flag.String("mmproj", os.Getenv("GOLEM_MMPROJ"), "projector GGUF, which is what lets a model see (or GOLEM_MMPROJ)")
@@ -220,7 +219,7 @@ func main() {
 		server.SetDecider(d)
 	}
 
-	head := vulkanLine(m.Vulkan())
+	head := vulkanLine(m)
 	draft := ""
 	if drafting {
 		draft = ", drafting"
@@ -492,7 +491,11 @@ func fail(err error) {
 }
 
 // vulkanLine names what ended up on the card, for the startup line.
-func vulkanLine(head, blocks bool) string {
+func vulkanLine(m *engine.Model) string {
+	head, blocks := m.Vulkan()
+	if blocks && m.Name == "qwen4exp" {
+		return "routed experts and head on vulkan"
+	}
 	switch {
 	case head && blocks:
 		return "blocks and head on vulkan"
