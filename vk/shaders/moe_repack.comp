@@ -1,0 +1,187 @@
+#version 450
+
+// One missed expert out of the staging, in the file's own bytes, and into the
+// slot the admission gave it, in the card's layout: routedLayout's work, done
+// here instead of on the host.
+//
+// The host used to lay every miss out before sending it, and on a wide pass
+// that is most of a block: on Qwen4 it was half of the prefill's host time.
+// Here the host only reads the file into the staging, and the card, which
+// reads the staging over the bus anyway, unpacks as it reads.
+//
+// A workgroup takes sixty-four superblocks of one expert. They are contiguous
+// in the file whatever rows they belong to, so the workgroup reads them into
+// shared memory with consecutive lanes on consecutive words, which is what
+// the bus wants, and each lane then unpacks one superblock from there.
+//
+// The output is byte for byte what the host's split functions write, so the
+// mat-vec kernels cannot tell which side laid an expert out. Q6_K needs an
+// even count of superblocks to a row, which the caller checks.
+
+layout(local_size_x = 64) in;
+
+#if defined(Q4K)
+#define SB 144
+#elif defined(Q5K)
+#define SB 176
+#elif defined(Q6K)
+#define SB 210
+#elif defined(IQ4XS)
+#define SB 136
+#endif
+
+layout(std430, binding = 0) readonly buffer SRC { uint src[];   };  // staging, raw
+layout(std430, binding = 1) buffer          DST { uint dst[];   };  // cache or arena
+layout(std430, binding = 2) readonly buffer FL  { int  fills[]; };  // a count, then pairs
+
+layout(push_constant) uniform Push {
+    uint srcWords;  // one expert in the staging
+    uint dstWords;  // one expert laid out
+    uint nsb;       // superblocks to a row
+    uint rows;      // rows of one expert
+    uint groups;    // workgroups to an expert
+} p;
+
+shared uint sh[64 * SB / 4];
+
+uint byteAt(uint off) { return (sh[off >> 2] >> ((off & 3u) * 8u)) & 0xFFu; }
+uint wordAt(uint off) {
+    return byteAt(off) | byteAt(off + 1u) << 8 | byteAt(off + 2u) << 16 | byteAt(off + 3u) << 24;
+}
+
+// nn.floatToHalf: round to nearest even, subnormals kept, NaN quieted.
+uint toHalf(float f) {
+    uint bits = floatBitsToUint(f);
+    uint sign = (bits >> 16) & 0x8000u;
+    int exponent = int((bits >> 23) & 0xFFu) - 127 + 15;
+    uint mantissa = bits & 0x7FFFFFu;
+    if ((bits & 0x7FFFFFFFu) == 0u) return sign;
+    if (exponent >= 0x1F) {
+        if ((bits & 0x7F800000u) == 0x7F800000u && mantissa != 0u) return sign | 0x7E00u;
+        return sign | 0x7C00u;
+    }
+    if (exponent <= 0) {
+        if (exponent < -10) return sign;
+        mantissa |= 0x800000u;
+        uint shift = uint(14 - exponent);
+        uint half_ = mantissa >> shift;
+        uint rem = mantissa & ((1u << shift) - 1u);
+        uint mid = 1u << (shift - 1u);
+        if (rem > mid || (rem == mid && (half_ & 1u) == 1u)) half_++;
+        return sign | half_;
+    }
+    uint half_ = uint(exponent) << 10 | (mantissa >> 13);
+    uint rem = mantissa & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (half_ & 1u) == 1u)) half_++;
+    return sign | half_;
+}
+
+#if defined(Q6K)
+// Weight t of a superblock at byte s, nought to sixty-three, in the order
+// nn/dequant_q6_k.go walks it.
+uint q6(uint s, uint t) {
+    uint half_ = t >> 7, u = t & 127u, g = u >> 5, i = u & 31u;
+    uint l = s + half_ * 64u, h = s + 128u + half_ * 32u;
+    uint hb = byteAt(h + i);
+    uint lo = (g & 1u) == 0u ? byteAt(l + i) : byteAt(l + i + 32u);
+    lo = g < 2u ? lo & 15u : lo >> 4;
+    return lo | ((hb >> (2u * g)) & 3u) << 4;
+}
+#endif
+
+void main() {
+    uint fetch = gl_WorkGroupID.x / p.groups;
+    if (fetch >= uint(fills[0])) return;
+    uint from = uint(fills[1 + 2 * fetch]) * p.srcWords;
+    uint into = uint(fills[2 + 2 * fetch]) * p.dstWords;
+
+    uint total = p.rows * p.nsb;
+    uint first = (gl_WorkGroupID.x % p.groups) * 64u;
+    uint count = min(64u, total - first);
+    uint words = (count * SB + 3u) / 4u;
+    uint base = from + first * SB / 4u;
+    for (uint w = gl_LocalInvocationID.x; w < words; w += 64u) {
+        sh[w] = src[base + w];
+    }
+    barrier();
+    uint lid = gl_LocalInvocationID.x;
+    if (lid >= count) return;
+
+    uint g = first + lid;
+    uint r = g / p.nsb, sb = g % p.nsb;
+    uint s = lid * SB;  // the superblock's first byte in shared memory
+    uint nb = 8u * p.nsb;
+
+#if defined(Q4K)
+    uint row = into + r * p.nsb * 36u;
+    for (uint j = 0u; j < 4u; j++) dst[row + 4u * sb + j] = sh[(s >> 2) + j];
+    for (uint i = 0u; i < 8u; i++) {
+        uint shift = 4u * (i & 1u);
+        uint q = (s + 16u + (i >> 1) * 32u) >> 2;
+        uint out_ = row + 4u * p.nsb + 4u * (sb * 8u + i);
+        for (uint j = 0u; j < 4u; j++) {
+            uint a = sh[q + j], b = sh[q + j + 4u];
+            dst[out_ + j] = ((a >> shift) & 0x0F0F0F0Fu) | (((b >> shift) & 0x0F0F0F0Fu) << 4);
+        }
+    }
+#elif defined(Q5K)
+    uint row = into + r * nb * 6u;
+    vec2 dm = unpackHalf2x16(sh[s >> 2]);
+    uint qh = s + 16u;
+    for (uint i = 0u; i < 8u; i++) {
+        uint sc, m;
+        if (i < 4u) {
+            sc = byteAt(s + 4u + i) & 63u;
+            m = byteAt(s + 8u + i) & 63u;
+        } else {
+            sc = (byteAt(s + 12u + i - 4u) & 15u) | (byteAt(s + 4u + i - 4u) >> 6) << 4;
+            m = (byteAt(s + 12u + i - 4u) >> 4) | (byteAt(s + 8u + i - 4u) >> 6) << 4;
+        }
+        uint b = sb * 8u + i;
+        dst[row + b] = toHalf(dm.x * float(sc)) | toHalf(dm.y * float(m)) << 16;
+        uint hi = 0u;
+        for (uint k = 0u; k < 32u; k++) hi |= ((byteAt(qh + k) >> i) & 1u) << k;
+        dst[row + nb + b] = hi;
+        uint shift = 4u * (i & 1u);
+        uint q = (s + 48u + (i >> 1) * 32u) >> 2;
+        for (uint j = 0u; j < 4u; j++) {
+            uint a = sh[q + j], c = sh[q + j + 4u];
+            dst[row + 2u * nb + 4u * b + j] = ((a >> shift) & 0x0F0F0F0Fu) | (((c >> shift) & 0x0F0F0F0Fu) << 4);
+        }
+    }
+#elif defined(Q6K)
+    uint row = into + r * (p.nsb * 210u / 4u);
+    for (uint j = 0u; j < 4u; j++) dst[row + 4u * sb + j] = wordAt(s + 192u + 4u * j);
+    if ((sb & 1u) == 0u) {
+        uint mag = byteAt(s + 208u) | byteAt(s + 209u) << 8;
+        uint next = byteAt(s + SB + 208u) | byteAt(s + SB + 209u) << 8;
+        dst[row + (16u * p.nsb + 2u * sb) / 4u] = mag | next << 16;
+    }
+    uint blocks = row + 18u * p.nsb / 4u;
+    for (uint i = 0u; i < 8u; i++) {
+        uint o = blocks + 6u * (sb * 8u + i);
+        uint h0 = 0u, h1 = 0u;
+        uint nib[4] = uint[4](0u, 0u, 0u, 0u);
+        for (uint j = 0u; j < 16u; j++) {
+            uint lo = q6(s, i * 32u + j), up = q6(s, i * 32u + j + 16u);
+            nib[j >> 2] |= ((lo & 15u) | (up & 15u) << 4) << (8u * (j & 3u));
+            h0 |= (lo >> 4) << (2u * j);
+            h1 |= (up >> 4) << (2u * j);
+        }
+        dst[o] = h0;
+        dst[o + 1u] = h1;
+        for (uint j = 0u; j < 4u; j++) dst[o + 2u + j] = nib[j];
+    }
+#elif defined(IQ4XS)
+    uint row = into + r * nb * 5u;
+    uint w0 = sh[s >> 2], w1 = sh[(s >> 2) + 1u];
+    float d = unpackHalf2x16(w0).x;
+    uint high = w0 >> 16;
+    for (uint i = 0u; i < 8u; i++) {
+        uint sub = ((w1 >> (4u * i)) & 15u) | ((high >> (2u * i)) & 3u) << 4;
+        uint b = sb * 8u + i;
+        dst[row + b] = floatBitsToUint(d * float(int(sub) - 32));
+        for (uint j = 0u; j < 4u; j++) dst[row + nb + 4u * b + j] = sh[(s >> 2) + 2u + 4u * i + j];
+    }
+#endif
+}

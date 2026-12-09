@@ -149,10 +149,14 @@ type qwen4FFN struct {
 	// the cache does not hold is laid out and sent at the token.
 	src     [3]expertSource
 	setFill [3]*Set
-	where   []int   // expert to slot, or -1
-	holds   []int   // slot to expert, or -1
-	wanted  []int64 // when each slot was last wanted
-	clock   int64
+	// The stacks the card lays out itself read the file's bytes from the
+	// staging; the others are laid out on the host first.
+	repack              [3]*Pipeline
+	setArenaFromStaging [3]*Set
+	where               []int   // expert to slot, or -1
+	holds               []int   // slot to expert, or -1
+	wanted              []int64 // when each slot was last wanted
+	clock               int64
 }
 
 // expertSource is one routed stack as the file holds it.
@@ -238,7 +242,7 @@ type qwen4State struct {
 	residentBlocks int
 	slots          int
 	fill           *Pipeline
-	staging        [3]*Buffer // the misses of one block, laid out
+	staging        [3]*Buffer // the misses of one block, in the file's bytes or laid out
 	fills          *Buffer    // a count, then (staging index, slot) pairs
 	slotIDs        *Buffer    // the picks as slots, host side
 	idsBack        *Buffer    // the picks as experts, read back
@@ -254,11 +258,11 @@ type qwen4State struct {
 	setScatter          *Set
 	arena               [3]*Buffer
 	arenaFills          *Buffer // a count, then (slot, expert) pairs
-	setArenaFromStaging [3]*Set
+	repack              *repackers
 	fetched, picked     int
 	// runTime and admitTime split a pass between the card and the host.
-	runTime, admitTime time.Duration
-	layoutNs, copyNs   atomic.Int64
+	runTime, admitTime  time.Duration
+	layoutNs, readBytes atomic.Int64
 }
 
 func (q *qwen4State) close() {
@@ -269,6 +273,9 @@ func (q *qwen4State) close() {
 	}
 	if q.routed != nil {
 		q.routed.Close()
+	}
+	if q.repack != nil {
+		q.repack.Close()
 	}
 }
 
@@ -281,7 +288,7 @@ func (p *QwenPipeline) newQwen4() (*qwen4State, error) {
 	if g.Experts > 256 || g.Used > 32 {
 		return nil, fmt.Errorf("vk: the router picks up to 32 of up to 256 experts, given %d of %d", g.Used, g.Experts)
 	}
-	q := &qwen4State{routed: newRoutedProducts(p.d), experts: g.Experts, used: g.Used, width: s.width()}
+	q := &qwen4State{routed: newRoutedProducts(p.d), repack: newRepackers(p.d), experts: g.Experts, used: g.Used, width: s.width()}
 	fail := func(err error) (*qwen4State, error) {
 		q.close()
 		return nil, err
@@ -599,10 +606,23 @@ func (p *QwenPipeline) AddQwen4FFN(i int, f Qwen4FFN) error {
 			continue
 		}
 		b.src[k] = src
+		stage := q.staging[k]
 		if b.pools[k], err = p.local(src.cardBytes * q.slots); err != nil {
 			return fmt.Errorf("vk: block %d's cache %d: %w", i, k, err)
 		}
-		if b.setFill[k], err = q.fill.NewSet([]*Buffer{q.staging[k], b.pools[k], q.fills}); err != nil {
+		fill := q.fill
+		if src.fileBytes%4 == 0 && src.fileBytes*q.maxFetch <= stage.Size() {
+			if b.repack[k], err = q.repack.get(src.q, src.rows, src.cols); err != nil {
+				return err
+			}
+			if b.repack[k] != nil {
+				fill = b.repack[k]
+			}
+		}
+		if b.setFill[k], err = fill.NewSet([]*Buffer{stage, b.pools[k], q.fills}); err != nil {
+			return err
+		}
+		if b.setArenaFromStaging[k], err = fill.NewSet([]*Buffer{stage, q.arena[k], q.fills}); err != nil {
 			return err
 		}
 		if b.setArenaFromCache[k], err = q.fill.NewSet([]*Buffer{b.pools[k], q.arena[k], q.arenaFills}); err != nil {
@@ -779,17 +799,17 @@ func (p *QwenPipeline) PlanQwen4Experts(stacks [][3]int) error {
 	if q.setScatter, err = q.scatter.NewSet([]*Buffer{q.ids, q.counts, q.pairs, q.plan}); err != nil {
 		return err
 	}
-	for k := range q.staging {
-		if resident < blocks {
-			if q.staging[k], err = p.d.Host(q.maxFetch*largest[k], bufferUsageStorage); err != nil {
-				return err
-			}
-			p.owned = append(p.owned, q.staging[k])
-			if q.arena[k], err = p.local(g.Experts * largest[k]); err != nil {
-				return err
-			}
-		} else {
-			q.staging[k], q.arena[k] = p.none, p.none
+	for k := range q.arena {
+		q.arena[k], q.staging[k] = p.none, p.none
+		if resident == blocks {
+			continue
+		}
+		if q.staging[k], err = p.d.Host(q.maxFetch*largest[k], bufferUsageStorage); err != nil {
+			return err
+		}
+		p.owned = append(p.owned, q.staging[k])
+		if q.arena[k], err = p.local(g.Experts * largest[k]); err != nil {
+			return err
 		}
 	}
 	for _, into := range []**Buffer{&q.fills, &q.arenaFills} {
@@ -797,11 +817,6 @@ func (p *QwenPipeline) PlanQwen4Experts(stacks [][3]int) error {
 			return err
 		}
 		p.owned = append(p.owned, *into)
-	}
-	for k := range q.staging {
-		if q.setArenaFromStaging[k], err = q.fill.NewSet([]*Buffer{q.staging[k], q.arena[k], q.fills}); err != nil {
-			return err
-		}
 	}
 	if q.slotIDs, err = p.d.Host(g.Used*w*4, bufferUsageStorage|bufferUsageTransferSrc); err != nil {
 		return err
@@ -1041,17 +1056,29 @@ func (p *QwenPipeline) recordFetch(r *Recorder, i, columns int) {
 		for k := range b.setFill {
 			fp := fillPush{Words: uint32(b.src[k].cardBytes / 4), Groups: fillGroups}
 			r.Dispatch(b.setArenaFromCache[k], uint32(fetches*fillGroups), unsafe.Pointer(&fp))
-			r.Dispatch(q.setArenaFromStaging[k], uint32(fetches*fillGroups), unsafe.Pointer(&fp))
+			b.recordStagingFill(r, k, b.setArenaFromStaging[k], fetches)
 		}
 		r.Barrier()
 		return
 	}
 	for k := range b.setFill {
-		fp := fillPush{Words: uint32(b.src[k].cardBytes / 4), Groups: fillGroups}
-		r.Dispatch(b.setFill[k], uint32(fetches*fillGroups), unsafe.Pointer(&fp))
+		b.recordStagingFill(r, k, b.setFill[k], fetches)
 	}
 	r.Copy(q.ids, 0, q.slotIDs, picks*4)
 	r.Barrier()
+}
+
+// recordStagingFill sends stack k's misses from the staging through set:
+// laid out by the card when the stack has a repacker, copied when the host
+// laid them out.
+func (b *qwen4FFN) recordStagingFill(r *Recorder, k int, set *Set, fetches int) {
+	if b.repack[k] != nil {
+		rp, groups := b.src[k].push()
+		r.Dispatch(set, uint32(fetches)*groups, unsafe.Pointer(&rp))
+		return
+	}
+	fp := fillPush{Words: uint32(b.src[k].cardBytes / 4), Groups: fillGroups}
+	r.Dispatch(set, uint32(fetches*fillGroups), unsafe.Pointer(&fp))
 }
 
 // recordQwen4 is record for Qwen4: one pass, every block, one submission.
@@ -1207,6 +1234,7 @@ func (p *QwenPipeline) admitQwen4(b *qwen4FFN, columns int) error {
 	fills := unsafe.Slice((*int32)(unsafe.Pointer(&q.fills.Bytes()[0])), 1+2*q.maxFetch)
 	start := b.clock + 1
 	var misses []int
+	var dests []int32
 	if columns > narrowWidth {
 		// A wide pass lays the block out whole in the arena: every expert it
 		// picked, once, from the cache where the cache has it.
@@ -1227,11 +1255,10 @@ func (p *QwenPipeline) admitQwen4(b *qwen4FFN, columns int) error {
 				hits++
 				continue
 			}
-			fills[1+2*len(misses)], fills[2+2*len(misses)] = int32(len(misses)), int32(e)
-			misses = append(misses, e)
+			misses, dests = append(misses, e), append(dests, int32(e))
 		}
-		arena[0], fills[0] = int32(hits), int32(len(misses))
-		return p.layMisses(b, misses)
+		arena[0] = int32(hits)
+		return p.layMisses(b, misses, dests, fills)
 	}
 	for i := 0; i < picks; i++ {
 		e := int(ids[i])
@@ -1256,51 +1283,74 @@ func (p *QwenPipeline) admitQwen4(b *qwen4FFN, columns int) error {
 				b.where[had] = -1
 			}
 			b.holds[victim], b.where[e] = e, victim
-			fills[1+2*len(misses)] = int32(len(misses))
-			fills[2+2*len(misses)] = int32(victim)
-			misses = append(misses, e)
+			misses, dests = append(misses, e), append(dests, int32(victim))
 			sl = victim
 		}
 		b.clock++
 		b.wanted[sl] = b.clock
 		slots[i] = int32(sl)
 	}
-	fills[0] = int32(len(misses))
 	q.fetched += len(misses)
 	q.picked += picks
-	return p.layMisses(b, misses)
+	return p.layMisses(b, misses, dests, fills)
 }
 
-// layMisses lays the missed experts out into the staging, in order.
-func (p *QwenPipeline) layMisses(b *qwen4FFN, misses []int) error {
-	q := p.q4
+// layMisses puts the missed experts into the staging in expert order and
+// writes the fills list to match: the file's bytes for a stack the card lays
+// out, the host's layout for the others.
+func (p *QwenPipeline) layMisses(b *qwen4FFN, misses []int, dests []int32, fills []int32) error {
+	fills[0] = int32(len(misses))
 	if len(misses) == 0 {
 		return nil
 	}
+	sortMisses(misses, dests)
+	for n, d := range dests {
+		fills[1+2*n], fills[2+2*n] = int32(n), d
+	}
+	return p.stageExperts(b, misses)
+}
+
+// stageExperts puts the experts, sorted, into b's staging, expert n of the
+// list n deep.
+func (p *QwenPipeline) stageExperts(b *qwen4FFN, misses []int) error {
+	q := p.q4
+	t0 := time.Now()
+	var raw []expertSource
+	var rawStaging [][]byte
+	var hosted []int
+	for k := range b.src {
+		if b.repack[k] != nil {
+			raw = append(raw, b.src[k])
+			rawStaging = append(rawStaging, q.staging[k].Bytes())
+		} else {
+			hosted = append(hosted, k)
+		}
+	}
+	errs := make(chan error, 1+len(hosted)*len(misses))
+	for _, src := range raw {
+		q.readBytes.Add(int64(len(misses) * src.fileBytes))
+	}
+	go func() { errs <- readRaw(raw, rawStaging, misses) }()
 	// The layouts are row by row and independent, so the misses are laid out
 	// side by side, a stack and an expert to a goroutine.
-	errs := make(chan error, 3*len(misses))
-	for k := range b.src {
+	for _, k := range hosted {
 		for n, e := range misses {
 			go func(k, n, e int) {
-				t0 := time.Now()
 				one, err := b.src[k].layout(e)
-				t1 := time.Now()
 				if err == nil {
 					copy(q.staging[k].Bytes()[n*b.src[k].cardBytes:], one)
 				}
-				q.layoutNs.Add(int64(t1.Sub(t0)))
-				q.copyNs.Add(int64(time.Since(t1)))
 				errs <- err
 			}(k, n, e)
 		}
 	}
 	var first error
-	for range 3 * len(misses) {
+	for range 1 + len(hosted)*len(misses) {
 		if err := <-errs; err != nil && first == nil {
 			first = err
 		}
 	}
+	q.layoutNs.Add(int64(time.Since(t0)))
 	return first
 }
 
@@ -1314,8 +1364,7 @@ func (p *QwenPipeline) ExpertHits() (hits, picks int) {
 // side of the expert cache.
 func (p *QwenPipeline) Qwen4Times() (card, host time.Duration) {
 	if os.Getenv("GOLEM_QWEN4_VERBOSE") != "" {
-		fmt.Fprintf(os.Stderr, "vk: qwen4 fetch: read+layout %v, copy %v, summed over goroutines\n",
-			time.Duration(p.q4.layoutNs.Load()), time.Duration(p.q4.copyNs.Load()))
+		fmt.Fprintf(os.Stderr, "vk: qwen4 fetch: read+layout %v, %d MiB read\n", time.Duration(p.q4.layoutNs.Load()), p.q4.readBytes.Load()>>20)
 	}
 	return p.q4.runTime, p.q4.admitTime
 }
