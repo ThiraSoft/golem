@@ -70,6 +70,11 @@ func (m *Model) ResetMTP() {}
 // token and the output-normed state of the last position run.
 func (s *Speculator) Step(token int32, _ []float32, pos int, pick func([]float32) int32) ([]int32, []float32, error) {
 	m := s.m
+	// The card's slot follows the model's at the next pass; the draft runs
+	// before it, and must read and write this conversation's rows.
+	if err := m.pipe.UseSlot(m.active); err != nil {
+		return nil, nil, err
+	}
 	ids := make([]int32, 1, s.depth+1)
 	ids[0] = token
 	for k := 0; k < s.depth; k++ {

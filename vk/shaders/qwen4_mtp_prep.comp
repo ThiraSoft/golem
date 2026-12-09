@@ -7,9 +7,12 @@
 //   eh[c][s] = [ enorm(embed(token_c)) ; hnorm(h_{c-1})[s] ]
 //
 // hnorm is one RMS over the four streams together (8192 values), not one a
-// stream: llama.cpp's qwen4exp.cpp graph_mtp says so beside the tensor. The
-// column before the first is the last of the previous pass, kept in prev.
-// One workgroup a column.
+// stream: llama.cpp's qwen4exp.cpp graph_mtp says so beside the tensor.
+//
+// The column before is the one before in the pass when it belongs to the same
+// conversation; otherwise the last one the conversation's previous pass left
+// in prev, one row a slot. Mode 1 writes those rows: each conversation's last
+// column of the pass. One workgroup a column.
 
 layout(local_size_x = 256) in;
 
@@ -19,10 +22,13 @@ layout(std430, binding = 2) readonly buffer P { float prev[]; };    // 4*dim
 layout(std430, binding = 3) readonly buffer GE { float egain[]; };  // dim
 layout(std430, binding = 4) readonly buffer GH { float hgain[]; };  // 4*dim
 layout(std430, binding = 5) writeonly buffer O { float eh[]; };     // 2*dim a stream, 4 a column
+layout(std430, binding = 6) readonly buffer S { uint slots[]; };    // a column's conversation
 
 layout(push_constant) uniform Push {
     uint columns;
     float eps;
+    uint mode;
+    uint prevStride; // 4*dim, or 0 for a draft chained on the block's own state
 } p;
 
 const uint DIM = 2048u;
@@ -44,10 +50,19 @@ float reduce(float v) {
     return total;
 }
 
+layout(std430, binding = 2) buffer PW { float prevOut[]; };
+
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint c = gl_WorkGroupID.x;
     if (c >= p.columns) return;
+    if (p.mode == 1u) {
+        if (c + 1u < p.columns && slots[c + 1u] == slots[c]) return;
+        for (uint j = t; j < WIDE; j += 256u) prevOut[slots[c] * WIDE + j] = trunk[c * WIDE + j];
+        return;
+    }
+    bool fromPrev = c == 0u || slots[c - 1u] != slots[c];
+    uint prevBase = slots[c] * p.prevStride;
 
     float se = 0.0;
     for (uint j = t; j < DIM; j += 256u) { float v = embed[c * DIM + j]; se += v * v; }
@@ -55,7 +70,7 @@ void main() {
 
     float sh = 0.0;
     for (uint j = t; j < WIDE; j += 256u) {
-        float v = c == 0u ? prev[j] : trunk[(c - 1u) * WIDE + j];
+        float v = fromPrev ? prev[prevBase + j] : trunk[(c - 1u) * WIDE + j];
         sh += v * v;
     }
     float ih = inversesqrt(reduce(sh) / float(WIDE) + p.eps);
@@ -65,7 +80,7 @@ void main() {
         for (uint j = t; j < DIM; j += 256u) {
             eh[base + j] = embed[c * DIM + j] * ie * egain[j];
             uint k = s * DIM + j;
-            float v = c == 0u ? prev[k] : trunk[(c - 1u) * WIDE + k];
+            float v = fromPrev ? prev[prevBase + k] : trunk[(c - 1u) * WIDE + k];
             eh[base + DIM + j] = v * ih * hgain[k];
         }
     }

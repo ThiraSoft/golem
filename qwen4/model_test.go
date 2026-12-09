@@ -225,3 +225,117 @@ func reference(path, base string) string {
 	}
 	return base + "_plain.json"
 }
+
+// Two conversations in two slots, drafting one after the other and then by
+// turns: each must come out as the tokens it draws a token at a time, and
+// keep the same drafts either way. The prediction block keeps a residual and
+// a cache a slot, and a draft run in the other conversation's slot still
+// comes out right (the trunk decides) but guesses worse: 14 of 27 kept where
+// 18 of 22 were, until Step put the card in the conversation's slot first.
+func TestDraftingAcrossSlots(t *testing.T) {
+	path := os.Getenv("GOLEM_MODEL_QWEN4")
+	if path == "" || os.Getenv("GOLEM_TEST_QWEN4_VULKAN") == "" {
+		t.Skip("set GOLEM_MODEL_QWEN4 and GOLEM_TEST_QWEN4_VULKAN")
+	}
+	m, err := engine.Open(path, 1024, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	inner := m.Forward.(*qwen4.Model)
+	if f := os.Getenv("GOLEM_QWEN4_MTP"); f != "" {
+		if err := inner.OpenMTP(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.UseVulkan(); err != nil {
+		t.Fatal(err)
+	}
+	if !inner.Speculate() {
+		t.Skip("no prediction block on the card")
+	}
+	prompts := []string{
+		"Explain in a few sentences how a hash map handles collisions.",
+		"Écris un court poème sur la mer en hiver.",
+	}
+	const n = 40
+	logits := make([]float32, m.Vocabulary)
+	greedy := func(l []float32) int32 {
+		best := 0
+		for i, v := range l {
+			if v > l[best] {
+				best = i
+			}
+		}
+		return int32(best)
+	}
+	prefill := func(s int) (int32, int) {
+		inner.UseSlot(s)
+		inner.Reset()
+		ids := m.Vocab.Encode(prompts[s], false, true)
+		h := m.Forward.ForwardBatch(ids, 0)
+		m.Forward.Logits(h[len(h)-1], logits)
+		return greedy(logits), len(ids)
+	}
+	var want [2][]int32
+	for s := range want {
+		tok, pos := prefill(s)
+		for range n {
+			want[s] = append(want[s], tok)
+			inner.UseSlot(s)
+			h := m.Forward.ForwardBatch([]int32{tok}, pos)
+			pos++
+			m.Forward.Logits(h[0], logits)
+			tok = greedy(logits)
+		}
+	}
+	// turns is how many steps each slot takes before the other's turn.
+	run := func(turns [2]int) (kept, steps [2]int) {
+		sp, err := inner.NewSpeculator()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got [2][]int32
+		var tok [2]int32
+		var pos [2]int
+		for s := range tok {
+			tok[s], pos[s] = prefill(s)
+		}
+		for len(got[0]) < n || len(got[1]) < n {
+			for s, k := range turns {
+				for range k {
+					if len(got[s]) >= n {
+						break
+					}
+					inner.UseSlot(s)
+					ids, _, err := sp.Step(tok[s], nil, pos[s], greedy)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got[s] = append(got[s], tok[s])
+					got[s] = append(got[s], ids[:len(ids)-1]...)
+					pos[s] += len(ids)
+					tok[s] = ids[len(ids)-1]
+					steps[s]++
+					if len(ids) == 2 {
+						kept[s]++
+					}
+				}
+			}
+		}
+		for s := range got {
+			for i := range want[s] {
+				if got[s][i] != want[s][i] {
+					t.Fatalf("turns %v: slot %d parts from its greedy tokens at %d: %d against %d", turns, s, i, got[s][i], want[s][i])
+				}
+			}
+		}
+		return kept, steps
+	}
+	keptAlone, stepsAlone := run([2]int{n, n})
+	keptTurns, stepsTurns := run([2]int{3, 2})
+	t.Logf("drafts kept per slot: %v of %v one after the other, %v of %v by turns", keptAlone, stepsAlone, keptTurns, stepsTurns)
+	if keptAlone != keptTurns || stepsAlone != stepsTurns {
+		t.Fatalf("a slot drafts differently by turns: %v of %v against %v of %v", keptTurns, stepsTurns, keptAlone, stepsAlone)
+	}
+}

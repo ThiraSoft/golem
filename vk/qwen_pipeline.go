@@ -2681,7 +2681,8 @@ func (p *QwenPipeline) ResetState() error {
 			r.FillRange(b.convState, p.slot*s.convStateBytes(), s.convStateBytes(), 0)
 		}
 		if p.q4 != nil && p.q4.mtp != nil {
-			r.FillRange(p.q4.mtp.prev, 0, p.q4.mtp.prev.Size(), 0)
+			row := p.q4.mtp.prev.Size() / s.slots()
+			r.FillRange(p.q4.mtp.prev, p.slot*row, row, 0)
 		}
 	})
 }

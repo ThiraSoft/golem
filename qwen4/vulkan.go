@@ -245,8 +245,8 @@ func addAttention(pipe *vk.QwenPipeline, i int, b *block) error {
 }
 
 // drafts says whether the card carries the prediction block: the file has
-// one, nobody said not to, and the card holds one conversation.
-func (m *Model) drafts() bool { return m.mtp != nil && !m.noDraft && len(m.slots) == 1 }
+// one and nobody said not to.
+func (m *Model) drafts() bool { return m.mtp != nil && !m.noDraft }
 
 // SkipDraftBlock says this model will not draft, so the card leaves the
 // prediction block, its 550 MB of experts and the pass's run of it out.

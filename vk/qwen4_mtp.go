@@ -12,8 +12,9 @@ package vk
 // Its key-value cache has to hold every position the conversation has, not
 // only the drafted ones, so the block runs at the end of every pass, over all
 // of the pass's columns: column c reads the token at c and the trunk's
-// residual of c-1, the first column the residual the previous pass left in
-// prev. That is llama.cpp's way too. The draft itself is a pass of its own of
+// residual of c-1, or for a conversation's first column in the pass the
+// residual its previous pass left in prev, a row a slot. That is llama.cpp's
+// way too. The draft itself is a pass of its own of
 // one column, once the token it starts from has been picked.
 
 import (
@@ -30,8 +31,10 @@ import (
 var qwen4MTPPrepSPIRV []byte
 
 type mtpPrepPush struct {
-	Columns uint32
-	Eps     float32
+	Columns    uint32
+	Eps        float32
+	Mode       uint32
+	PrevStride uint32
 }
 
 // Qwen4MTP is the prediction block's own weights: what is not an ordinary
@@ -72,9 +75,6 @@ func (p *QwenPipeline) SetQwen4MTP(d Qwen4MTP) error {
 	if q == nil {
 		return fmt.Errorf("vk: this pipeline is not Qwen4's")
 	}
-	if s.slots() != 1 {
-		return fmt.Errorf("vk: the prediction block drafts for one conversation, the pipeline holds %d", s.slots())
-	}
 	dim := s.Dim
 	hcw := dim * s.Qwen4.Streams
 	if len(d.ENorm) != dim || len(d.HNorm) != hcw {
@@ -82,7 +82,7 @@ func (p *QwenPipeline) SetQwen4MTP(d Qwen4MTP) error {
 	}
 	m := &qwen4MTP{block: len(p.isSSM)}
 	var err error
-	if m.prep, err = p.d.NewPipeline(qwen4MTPPrepSPIRV, 6, uint32(unsafe.Sizeof(mtpPrepPush{}))); err != nil {
+	if m.prep, err = p.d.NewPipeline(qwen4MTPPrepSPIRV, 7, uint32(unsafe.Sizeof(mtpPrepPush{}))); err != nil {
 		return err
 	}
 	q.mtp = m
@@ -102,7 +102,7 @@ func (p *QwenPipeline) SetQwen4MTP(d Qwen4MTP) error {
 		into  **Buffer
 		bytes int
 	}{
-		{&m.embed, dim * wide * 4}, {&m.trunk, hcw * wide * 4}, {&m.prev, hcw * 4},
+		{&m.embed, dim * wide * 4}, {&m.trunk, hcw * wide * 4}, {&m.prev, hcw * s.slots() * 4},
 		{&m.ehIn, 2 * dim * streams * wide * 4}, {&m.ehQ, 2 * dim * streams * wide},
 		{&m.ehS, 2 * (2 * dim / quantBlock) * streams * wide * 4},
 	} {
@@ -117,10 +117,10 @@ func (p *QwenPipeline) SetQwen4MTP(d Qwen4MTP) error {
 	if m.chain, err = p.local(hcw * 4); err != nil {
 		return err
 	}
-	if m.setPrep, err = m.prep.NewSet([]*Buffer{m.embed, m.trunk, m.prev, m.eGain, m.hGain, m.ehIn}); err != nil {
+	if m.setPrep, err = m.prep.NewSet([]*Buffer{m.embed, m.trunk, m.prev, m.eGain, m.hGain, m.ehIn, p.slotBuf}); err != nil {
 		return err
 	}
-	if m.setChainPrep, err = m.prep.NewSet([]*Buffer{m.embed, m.trunk, m.chain, m.eGain, m.hGain, m.ehIn}); err != nil {
+	if m.setChainPrep, err = m.prep.NewSet([]*Buffer{m.embed, m.trunk, m.chain, m.eGain, m.hGain, m.ehIn, p.slotBuf}); err != nil {
 		return err
 	}
 	if m.setQuant, err = p.pipeQuant.NewSet([]*Buffer{m.ehIn, m.ehQ, m.ehS}); err != nil {
@@ -157,17 +157,19 @@ func (p *QwenPipeline) recordQwen4MTP(r *Recorder, runs []span, columns int, fil
 		r.Copy(m.trunk, 0, q.hcX, hcw*columns*4)
 	}
 	r.Barrier()
-	pp := mtpPrepPush{Columns: cols, Eps: s.Eps}
+	pp := mtpPrepPush{Columns: cols, Eps: s.Eps, PrevStride: uint32(hcw)}
 	prep := m.setPrep
 	if chained {
+		pp.PrevStride = 0
 		prep = m.setChainPrep
 	}
 	r.Dispatch(prep, cols, unsafe.Pointer(&pp))
 	r.Barrier()
 	if fill {
-		// What the next pass's first column, and the draft after this pass,
-		// read as the residual before them.
-		r.CopyFrom(m.prev, 0, m.trunk, (columns-1)*hcw*4, hcw*4)
+		// What each conversation's next pass, and the draft after this
+		// pass, read as the residual before them.
+		up := mtpPrepPush{Columns: cols, Mode: 1}
+		r.Dispatch(m.setPrep, cols, unsafe.Pointer(&up))
 	}
 	qp := swigluPush{N: uint32(2 * dim), Columns: uint32(streams * columns)}
 	r.Dispatch(m.setQuant, uint32((2*dim/quantBlock*streams*columns+255)/256), unsafe.Pointer(&qp))
@@ -241,18 +243,20 @@ func (p *QwenPipeline) KeepQwen4Column(k int) error {
 	if m.fixPrev == nil {
 		m.fixPrev = map[int]*Program{}
 	}
-	prog, ok := m.fixPrev[k]
+	key := p.slot*1024 + k
+	prog, ok := m.fixPrev[key]
 	if !ok {
 		hcw := p.shape.Dim * p.shape.Qwen4.Streams
+		slot := p.slot
 		var err error
 		prog, err = p.d.Compile(func(r *Recorder) {
-			r.CopyFrom(m.prev, 0, m.trunk, k*hcw*4, hcw*4)
+			r.CopyFrom(m.prev, slot*hcw*4, m.trunk, k*hcw*4, hcw*4)
 			r.Barrier()
 		})
 		if err != nil {
 			return err
 		}
-		m.fixPrev[k] = prog
+		m.fixPrev[key] = prog
 	}
 	return prog.Run()
 }
