@@ -52,7 +52,7 @@ func vkMixer(x mixer) vk.Qwen4Mixer {
 
 // passWidth is the widest pass the pipeline is built for. A prompt is read in
 // passes of this many positions; the scratch is this wide.
-const passWidth = 64
+const passWidth = 256
 
 func (m *Model) UseVulkanStack() error {
 	if m.pipe != nil {
@@ -129,15 +129,15 @@ func (m *Model) UseVulkanStack() error {
 	}
 	// The mixtures last: they take whatever the card has left, and what does
 	// not fit is cached there and read from the file.
-	sizes := make([]int, len(m.blocks))
+	sizes := make([][3]int, len(m.blocks))
 	for i := range m.blocks {
 		e := m.blocks[i].experts[0]
-		for _, w := range []nn.Matrix{e.gate, e.up, e.down} {
+		for k, w := range []nn.Matrix{e.gate, e.up, e.down} {
 			n, err := vk.RoutedExpertBytes(w.Quant, w.Data, w.Rows, w.Cols)
 			if err != nil {
 				return fail(fmt.Errorf("qwen4: block %d: %w", i, err))
 			}
-			sizes[i] += n
+			sizes[i][k] = n
 		}
 	}
 	if err := pipe.PlanQwen4Experts(sizes); err != nil {

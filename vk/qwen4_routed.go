@@ -29,6 +29,27 @@ import (
 //go:generate glslc -O -DLANES=16 -DOUTS=8 -DROUTED -DQ6K --target-env=vulkan1.1 -fshader-stage=compute shaders/matvec.comp -o shaders/matvec_routed_q6k.spv
 //go:generate glslc -O -DLANES=16 -DOUTS=8 -DROUTED -DIQ4XS --target-env=vulkan1.1 -fshader-stage=compute shaders/matvec.comp -o shaders/matvec_routed_iq4xs.spv
 
+//go:generate glslc -O -DLANES=16 -DOUTS=8 -DBYEXPERT -DCOLUMNS=16 -DQ4K --target-env=vulkan1.1 -fshader-stage=compute shaders/matvec.comp -o shaders/matvec_byexpert_q4k.spv
+//go:generate glslc -O -DLANES=16 -DOUTS=8 -DBYEXPERT -DCOLUMNS=16 -DQ5K --target-env=vulkan1.1 -fshader-stage=compute shaders/matvec.comp -o shaders/matvec_byexpert_q5k.spv
+//go:generate glslc -O -DLANES=16 -DOUTS=8 -DBYEXPERT -DCOLUMNS=16 -DQ6K --target-env=vulkan1.1 -fshader-stage=compute shaders/matvec.comp -o shaders/matvec_byexpert_q6k.spv
+//go:generate glslc -O -DLANES=16 -DOUTS=8 -DBYEXPERT -DCOLUMNS=16 -DIQ4XS --target-env=vulkan1.1 -fshader-stage=compute shaders/matvec.comp -o shaders/matvec_byexpert_iq4xs.spv
+
+//go:embed shaders/matvec_byexpert_q4k.spv
+var matvecByExpertQ4KSPIRV []byte
+
+//go:embed shaders/matvec_byexpert_q5k.spv
+var matvecByExpertQ5KSPIRV []byte
+
+//go:embed shaders/matvec_byexpert_q6k.spv
+var matvecByExpertQ6KSPIRV []byte
+
+//go:embed shaders/matvec_byexpert_iq4xs.spv
+var matvecByExpertIQ4XSSPIRV []byte
+
+// byExpertColumns is how many of an expert's picks one workgroup of the
+// by-expert product answers, the COLUMNS it is compiled at.
+const byExpertColumns = 16
+
 //go:embed shaders/matvec_routed_q4k.spv
 var matvecRoutedQ4KSPIRV []byte
 
@@ -49,10 +70,38 @@ const routedOuts = 8
 type routedProducts struct {
 	d     *Device
 	pipes map[nn.Quant]*Pipeline
+	by    map[nn.Quant]*Pipeline
 }
 
 func newRoutedProducts(d *Device) *routedProducts {
-	return &routedProducts{d: d, pipes: map[nn.Quant]*Pipeline{}}
+	return &routedProducts{d: d, pipes: map[nn.Quant]*Pipeline{}, by: map[nn.Quant]*Pipeline{}}
+}
+
+// byExpert is the same product read by expert rather than by column: the
+// prompt's form, against shaders/moe_scatter.comp's lists.
+func (s *routedProducts) byExpert(q nn.Quant) (*Pipeline, error) {
+	if p := s.by[q]; p != nil {
+		return p, nil
+	}
+	var spirv []byte
+	switch q {
+	case nn.Q4_K:
+		spirv = matvecByExpertQ4KSPIRV
+	case nn.Q5_K:
+		spirv = matvecByExpertQ5KSPIRV
+	case nn.Q6_K:
+		spirv = matvecByExpertQ6KSPIRV
+	case nn.IQ4_XS:
+		spirv = matvecByExpertIQ4XSSPIRV
+	default:
+		return nil, fmt.Errorf("vk: no by-expert product reads %s", q)
+	}
+	p, err := s.d.NewPipeline(spirv, 7, uint32(unsafe.Sizeof(moePush{})))
+	if err != nil {
+		return nil, err
+	}
+	s.by[q] = p
+	return p, nil
 }
 
 func (s *routedProducts) get(q nn.Quant) (*Pipeline, error) {
@@ -84,7 +133,10 @@ func (s *routedProducts) Close() {
 	for _, p := range s.pipes {
 		p.Close()
 	}
-	s.pipes = nil
+	for _, p := range s.by {
+		p.Close()
+	}
+	s.pipes, s.by = nil, nil
 }
 
 // routedLayout is quantLayout with IQ4_XS added.

@@ -57,7 +57,26 @@ layout(push_constant) uniform Push {
     uint used;  // one, and only here so that every kernel takes the same block
     uint act;   // the activation, which is spent before this kernel runs
     uint col;   // the first column of the pass this dispatch answers
+#ifdef BYEXPERT
+    uint split; // unread here
+    uint cap;   // room in one expert's list of picks
+#endif
 } p;
+
+#ifdef BYEXPERT
+// The routing inside out, as shaders/moe_scatter.comp writes it: for each
+// expert the picks that chose it, and a plan of workgroups, each an expert
+// and up to COLUMNS of its picks. A workgroup reads its expert once for all
+// of them, which is the whole point: a prompt's columns share experts.
+layout(std430, binding = 4) readonly buffer CN { uint counts[]; };
+layout(std430, binding = 5) readonly buffer PR { uint pairs[]; };
+layout(std430, binding = 6) readonly buffer PL { uint plan[]; };
+shared uint inCols[COLUMNS];
+shared uint outCols[COLUMNS];
+#define COLIN(c) (inCols[c])
+#else
+#define COLIN(c) (gIn + (c))
+#endif
 
 #ifdef ROUTED
 // The experts a column chose, or the cache slots the admission gave them: one
@@ -243,12 +262,12 @@ void lanePart(uint rowBase, uint lane, out float answer[COLUMNS]) {
         uint at = (nib + 32u * b) >> 2;
         uint ab = b * 8u;
         for (uint c = 0u; c < COLUMNS; c++) {
-            uint ac = (gIn + c) * aw + ab;
+            uint ac = COLIN(c) * aw + ab;
             int acc = 0;
             for (uint u = 0u; u < 8u; u++) {
                 acc = dotPacked4x8AccSatEXT(int(w[at + u]), int(aq[ac + u]), acc);
             }
-            sum[c] += ws * float(acc) * as_[(gIn + c) * 2u * nb + b];
+            sum[c] += ws * float(acc) * as_[COLIN(c) * 2u * nb + b];
         }
 #elif defined(Q6K)
         uint at = (nib + 24u * b) >> 2;
@@ -392,8 +411,8 @@ void lanePart(uint rowBase, uint lane, out float answer[COLUMNS]) {
 #endif
 #ifndef Q80
         for (uint c = 0u; c < COLUMNS; c++) {
-            uint ac = (gIn + c) * aw + ab;
-            uint sc = (gIn + c) * 2u * nb;
+            uint ac = COLIN(c) * aw + ab;
+            uint sc = COLIN(c) * 2u * nb;
 #if defined(Q2K)
             // A weight is its magnitude times a scale less a minimum, and both
             // are a group's — so the block's stored activation sum is no use
@@ -514,7 +533,24 @@ void main() {
     }
     barrier();
 #endif
-#ifdef ROUTED
+#ifdef BYEXPERT
+    // The plan entry this workgroup row answers, and the picks it covers. A
+    // pick is column * used + slot; a gate or an up reads the column, a down
+    // the pick's own row of the activation, and every output is the pick's.
+    uint entry = gl_WorkGroupID.y;
+    if (entry >= plan[0]) return;
+    uint expert = plan[1u + 2u * entry];
+    uint start = plan[2u + 2u * entry];
+    uint n = min(uint(COLUMNS), counts[expert] - start);
+    if (t < uint(COLUMNS)) {
+        uint pick = pairs[expert * p.cap + start + min(t, n - 1u)];
+        inCols[t] = p.act != 0u ? pick : pick / p.used;
+        outCols[t] = pick;
+    }
+    barrier();
+    gIn = 0u;
+    uint first = expert * p.dim;
+#elif defined(ROUTED)
     // k is which of the column's chosen experts this workgroup row reads.
     // p.act says whether its input is the pass's column (a gate or an up) or
     // that expert's own row of the activation (a down).
@@ -528,6 +564,9 @@ void main() {
     uint first = 0u;
     uint outCol = p.col;
 #endif
+#ifdef BYEXPERT
+    uint outCol = 0u;
+#endif
     float part[COLUMNS];
     if (i < p.dim) {
         lanePart((first + i) * rowBytes, lane, part);
@@ -537,7 +576,11 @@ void main() {
     for (uint c = 0u; c < COLUMNS; c++) {
         float sum = subgroupClusteredAdd(part[c], LANES);
         if (lane == 0u && i < p.dim) {
+#ifdef BYEXPERT
+            if (c < n) y[outCols[c] * p.dim + i] = sum;
+#else
             y[(outCol + c) * p.dim + i] = sum;
+#endif
         }
     }
 }

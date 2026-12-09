@@ -31,7 +31,13 @@ func TestGenerationProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	inner := m.Forward.(*qwen4.Model)
-	ids := m.Vocab.Encode("Write a short essay about the history of the bicycle, its inventors and its place in cities today.", false, true)
+	text := "Write a short essay about the history of the bicycle, its inventors and its place in cities today."
+	if os.Getenv("GOLEM_QWEN4_LONG") != "" {
+		// llama_bench.py's prompt: 924 tokens.
+		text = "Summarize the following notes in one paragraph.\n\n" + strings.Repeat("The bicycle is a human powered vehicle with two wheels attached to a frame, one behind the other. "+
+			"Its history spans more than two centuries of invention, rivalry and slow refinement in many countries. ", 24)
+	}
+	ids := m.Vocab.Encode(text, false, true)
 	t0 := time.Now()
 	h := m.Forward.ForwardBatch(ids, 0)
 	prefill := time.Since(t0)

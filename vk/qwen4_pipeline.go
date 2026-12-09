@@ -135,7 +135,13 @@ type qwen4FFN struct {
 	pools                [3]*Buffer // gate, up, down: the whole stacks, or a cache of slots
 	setGate, setUp       *Set
 	setDown              *Set
+	// The same three read by expert, for a pass wide enough that its
+	// columns share experts: against the whole stacks, or for a cached block
+	// against the arena every cached block borrows in turn.
+	byGate, byUp, byDown *Set
 	resident             bool
+	// A cached block's slots copied into the arena, at a wide pass.
+	setArenaFromCache [3]*Set
 
 	// A block whose stacks are not on the card keeps a cache of slots there
 	// instead, and the file's own bytes on the host: what a token wants and
@@ -216,24 +222,36 @@ type qwen4State struct {
 
 	// The expert cache. Blocks are resident in order until the plan's count,
 	// and every later block gets slots of its own.
-	planned         bool
-	resident        []bool
-	residentBlocks  int
-	slots           int
-	fill            *Pipeline
-	staging         [3]*Buffer // the misses of one block, laid out
-	fills           *Buffer    // a count, then (staging index, slot) pairs
-	slotIDs         *Buffer    // the picks as slots, host side
-	idsBack         *Buffer    // the picks as experts, read back
-	maxFetch        int
-	fetched, picked int
+	planned        bool
+	resident       []bool
+	residentBlocks int
+	slots          int
+	fill           *Pipeline
+	staging        [3]*Buffer // the misses of one block, laid out
+	fills          *Buffer    // a count, then (staging index, slot) pairs
+	slotIDs        *Buffer    // the picks as slots, host side
+	idsBack        *Buffer    // the picks as experts, read back
+	maxFetch       int
+	experts, used  int
+	width          int
+
+	// A wide pass reads experts by expert. shaders/moe_scatter.comp turns the
+	// picks into a list an expert, and the arena holds the whole of one
+	// cached block's stacks while the pass reads them.
+	scatter             *Pipeline
+	counts, pairs, plan *Buffer
+	setScatter          *Set
+	arena               [3]*Buffer
+	arenaFills          *Buffer // a count, then (slot, expert) pairs
+	setArenaFromStaging [3]*Set
+	fetched, picked     int
 	// runTime and admitTime split a pass between the card and the host.
 	runTime, admitTime time.Duration
 	layoutNs, copyNs   atomic.Int64
 }
 
 func (q *qwen4State) close() {
-	for _, pipe := range []*Pipeline{q.hc, q.ple, q.combine, q.bf16, q.pick, q.fill} {
+	for _, pipe := range []*Pipeline{q.hc, q.ple, q.combine, q.bf16, q.pick, q.fill, q.scatter} {
 		if pipe != nil {
 			pipe.Close()
 		}
@@ -252,7 +270,7 @@ func (p *QwenPipeline) newQwen4() (*qwen4State, error) {
 	if g.Experts > 256 || g.Used > 32 {
 		return nil, fmt.Errorf("vk: the router picks up to 32 of up to 256 experts, given %d of %d", g.Used, g.Experts)
 	}
-	q := &qwen4State{routed: newRoutedProducts(p.d)}
+	q := &qwen4State{routed: newRoutedProducts(p.d), experts: g.Experts, used: g.Used, width: s.width()}
 	fail := func(err error) (*qwen4State, error) {
 		q.close()
 		return nil, err
@@ -576,6 +594,9 @@ func (p *QwenPipeline) AddQwen4FFN(i int, f Qwen4FFN) error {
 		if b.setFill[k], err = q.fill.NewSet([]*Buffer{q.staging[k], b.pools[k], q.fills}); err != nil {
 			return err
 		}
+		if b.setArenaFromCache[k], err = q.fill.NewSet([]*Buffer{b.pools[k], q.arena[k], q.arenaFills}); err != nil {
+			return err
+		}
 	}
 	if !b.resident {
 		b.where = make([]int, g.Experts)
@@ -607,6 +628,29 @@ func (p *QwenPipeline) AddQwen4FFN(i int, f Qwen4FFN) error {
 			return err
 		}
 	}
+	for k, u := range []struct {
+		into  **Set
+		xq    *Buffer
+		xs    *Buffer
+		y     *Buffer
+		quant nn.Quant
+	}{
+		{&b.byGate, p.ffnNormQ, p.ffnNormS, q.gOut, f.GateExpsQ},
+		{&b.byUp, p.ffnNormQ, p.ffnNormS, q.uOut, f.UpExpsQ},
+		{&b.byDown, q.actQ, q.actS, q.down, f.DownExpsQ},
+	} {
+		pipe, perr := q.routed.byExpert(u.quant)
+		if perr != nil {
+			return fmt.Errorf("vk: block %d: %w", i, perr)
+		}
+		pool := b.pools[k]
+		if !b.resident {
+			pool = q.arena[k]
+		}
+		if *u.into, err = pipe.NewSet([]*Buffer{pool, u.xq, u.xs, u.y, q.counts, q.pairs, q.plan}); err != nil {
+			return err
+		}
+	}
 	q.ffn[i] = b
 	return nil
 }
@@ -627,17 +671,27 @@ func RoutedExpertBytes(q nn.Quant, one []byte, rows, cols int) (int, error) {
 // cache lacks. So the plan keeps as many blocks resident as leave the others
 // a cache of `want` slots each, and spends whatever is left on more slots.
 // GOLEM_QWEN4_SLOTS and GOLEM_QWEN4_RESIDENT override either side.
-func (p *QwenPipeline) PlanQwen4Experts(expert []int) error {
+func (p *QwenPipeline) PlanQwen4Experts(stacks [][3]int) error {
 	s := p.shape
 	q := p.q4
 	g := s.Qwen4
-	blocks := len(expert)
+	blocks := len(stacks)
+	expert := make([]int, blocks)
+	var largest [3]int
+	for i, st := range stacks {
+		for k, n := range st {
+			expert[i] += n
+			largest[k] = max(largest[k], n)
+		}
+	}
 	// What stays free: the driver's own, the passes' programs, and a desktop.
 	margin := 768 << 20
 	if v := envInt("GOLEM_QWEN4_MARGIN_MIB"); v > 0 {
 		margin = v << 20
 	}
 	free := int(p.d.DeviceLocalFree()) - margin
+	// The arena a wide pass lays one cached block out in, whole.
+	arena := g.Experts * (largest[0] + largest[1] + largest[2])
 	want := 128
 	if v := envInt("GOLEM_QWEN4_SLOTS"); v > 0 {
 		want = min(v, g.Experts)
@@ -649,16 +703,12 @@ func (p *QwenPipeline) PlanQwen4Experts(expert []int) error {
 		order[i] = i
 	}
 	sort.SliceStable(order, func(a, b int) bool { return expert[order[a]] > expert[order[b]] })
-	all := 0
+	used := arena
 	for _, e := range expert {
-		all += e * want
+		used += e * want
 	}
 	resident := 0
-	used := all
 	for _, i := range order {
-		if v, ok := envSet("GOLEM_QWEN4_RESIDENT"); ok && resident >= v {
-			break
-		}
 		grow := expert[i] * (g.Experts - want)
 		if used+grow > free {
 			break
@@ -668,6 +718,9 @@ func (p *QwenPipeline) PlanQwen4Experts(expert []int) error {
 	}
 	if v, ok := envSet("GOLEM_QWEN4_RESIDENT"); ok {
 		resident = min(max(v, 0), blocks)
+	}
+	if resident == blocks {
+		arena = 0
 	}
 	q.resident = make([]bool, blocks)
 	cachedBytes, residentBytes := 0, 0
@@ -681,62 +734,97 @@ func (p *QwenPipeline) PlanQwen4Experts(expert []int) error {
 	}
 	slots := g.Experts
 	if cachedBytes > 0 {
-		slots = min(g.Experts, (free-residentBytes)/cachedBytes)
+		slots = min(g.Experts, (free-residentBytes-arena)/cachedBytes)
 		if v := envInt("GOLEM_QWEN4_SLOTS"); v > 0 {
 			slots = min(slots, v)
 		}
 	}
-	if resident < blocks && slots < g.Used {
-		return fmt.Errorf("vk: the card has room for %d expert slots a block, and a token wants %d", slots, g.Used)
+	if resident < blocks && slots < g.Used*narrowWidth {
+		return fmt.Errorf("vk: the card has room for %d expert slots a block, and a narrow pass wants %d", slots, g.Used*narrowWidth)
 	}
 	q.planned, q.residentBlocks, q.slots = true, resident, slots
-	// The staging holds every miss of one block for the widest pass the
-	// cache can serve: a pass may not want more experts than it has slots.
-	q.maxFetch = min(slots, g.Used*s.width())
+	// The staging holds every miss of one block: a narrow pass's picks, or
+	// a wide pass's whole block.
+	q.maxFetch = g.Experts
 	var err error
 	if q.fill, err = p.d.NewPipeline(moeFillSPIRV, 3, uint32(unsafe.Sizeof(fillPush{}))); err != nil {
 		return err
 	}
-	largest := 0
-	for _, e := range expert {
-		largest = max(largest, e)
+	if q.scatter, err = p.d.NewPipeline(moeScatterSPIRV, 4, uint32(unsafe.Sizeof(scatterPush{}))); err != nil {
+		return err
+	}
+	w := s.width()
+	for _, l := range []struct {
+		into  **Buffer
+		bytes int
+	}{
+		{&q.counts, g.Experts * 4}, {&q.pairs, g.Experts * w * 4},
+		{&q.plan, (1 + 2*q.planEntries()) * 4},
+	} {
+		if *l.into, err = p.local(l.bytes); err != nil {
+			return err
+		}
+	}
+	if q.setScatter, err = q.scatter.NewSet([]*Buffer{q.ids, q.counts, q.pairs, q.plan}); err != nil {
+		return err
 	}
 	for k := range q.staging {
 		if resident < blocks {
-			if q.staging[k], err = p.d.Host(q.maxFetch*largest, bufferUsageStorage); err != nil {
+			if q.staging[k], err = p.d.Host(q.maxFetch*largest[k], bufferUsageStorage); err != nil {
 				return err
 			}
 			p.owned = append(p.owned, q.staging[k])
+			if q.arena[k], err = p.local(g.Experts * largest[k]); err != nil {
+				return err
+			}
 		} else {
-			q.staging[k] = p.none
+			q.staging[k], q.arena[k] = p.none, p.none
 		}
 	}
-	if q.fills, err = p.d.Host((1+2*q.maxFetch)*4, bufferUsageStorage); err != nil {
+	for _, into := range []**Buffer{&q.fills, &q.arenaFills} {
+		if *into, err = p.d.Host((1+2*q.maxFetch)*4, bufferUsageStorage); err != nil {
+			return err
+		}
+		p.owned = append(p.owned, *into)
+	}
+	for k := range q.staging {
+		if q.setArenaFromStaging[k], err = q.fill.NewSet([]*Buffer{q.staging[k], q.arena[k], q.fills}); err != nil {
+			return err
+		}
+	}
+	if q.slotIDs, err = p.d.Host(g.Used*w*4, bufferUsageStorage|bufferUsageTransferSrc); err != nil {
 		return err
 	}
-	if q.slotIDs, err = p.d.Host(g.Used*s.width()*4, bufferUsageStorage|bufferUsageTransferSrc); err != nil {
+	if q.idsBack, err = p.d.Readback(g.Used*w*4, bufferUsageStorage); err != nil {
 		return err
 	}
-	if q.idsBack, err = p.d.Readback(g.Used*s.width()*4, bufferUsageStorage); err != nil {
-		return err
-	}
-	p.owned = append(p.owned, q.fills, q.slotIDs, q.idsBack)
+	p.owned = append(p.owned, q.slotIDs, q.idsBack)
 	if os.Getenv("GOLEM_QWEN4_VERBOSE") != "" {
-		fmt.Fprintf(os.Stderr, "vk: qwen4 plan: %d MiB free, %d resident blocks, %d slots for each of the other %d\n",
-			free>>20, resident, slots, blocks-resident)
+		fmt.Fprintf(os.Stderr, "vk: qwen4 plan: %d MiB free, %d resident blocks, %d slots for each of the other %d, arena %d MiB\n",
+			free>>20, resident, slots, blocks-resident, arena>>20)
 	}
 	return nil
 }
 
-// CacheWidth is the widest pass the expert cache can serve: a pass's picks
-// must all fit in a block's slots at once.
-func (p *QwenPipeline) CacheWidth() int {
-	q := p.q4
-	if q == nil || q.residentBlocks >= len(p.isSSM) {
-		return p.shape.width()
+// narrowWidth is the widest pass read by column. A wider one reads its
+// experts by expert, through the scatter, and a cached block's whole stacks
+// through the arena.
+var narrowWidth = func() int {
+	if v := envInt("GOLEM_QWEN4_NARROW"); v > 0 {
+		return v
 	}
-	return max(1, min(p.shape.width(), q.slots/p.shape.Qwen4.Used))
+	return 4
+}()
+
+// planEntries is the most entries the scatter's plan can hold at the
+// pipeline's width: one an expert, and one more per byExpertColumns picks.
+func (q *qwen4State) planEntries() int {
+	return q.experts + q.used*q.width/byExpertColumns
 }
+
+// CacheWidth is the widest pass the pipeline serves. A narrow pass's picks
+// must fit in a block's slots; a wide one lays cached blocks out whole.
+func (p *QwenPipeline) CacheWidth() int { return p.shape.width() }
 
 func envInt(name string) int {
 	v, _ := envSet(name)
@@ -891,19 +979,36 @@ func (p *QwenPipeline) recordMoEBack(r *Recorder, i, columns int) {
 	g := s.Qwen4
 	b := q.ffn[i]
 	cols := uint32(columns)
-	for c := 0; c < columns; c++ {
-		up := moePush{dim: uint32(g.ExpertFFN), ffn: uint32(s.Dim), used: uint32(g.Used), col: uint32(c)}
-		r.DispatchColumns(b.setGate, uint32(g.ExpertFFN/routedOuts), uint32(g.Used), unsafe.Pointer(&up))
-		r.DispatchColumns(b.setUp, uint32(g.ExpertFFN/routedOuts), uint32(g.Used), unsafe.Pointer(&up))
+	wide := columns > narrowWidth
+	entries := uint32(q.experts + q.used*columns/byExpertColumns)
+	if wide {
+		scat := scatterPush{columns: cols, used: uint32(g.Used), experts: uint32(g.Experts),
+			cap: uint32(q.width), bn: byExpertColumns}
+		r.Dispatch(q.setScatter, 1, unsafe.Pointer(&scat))
+		r.Barrier()
+		up := moePush{dim: uint32(g.ExpertFFN), ffn: uint32(s.Dim), used: uint32(g.Used), cap: uint32(q.width)}
+		r.DispatchColumns(b.byGate, uint32(g.ExpertFFN/routedOuts), entries, unsafe.Pointer(&up))
+		r.DispatchColumns(b.byUp, uint32(g.ExpertFFN/routedOuts), entries, unsafe.Pointer(&up))
+	} else {
+		for c := 0; c < columns; c++ {
+			up := moePush{dim: uint32(g.ExpertFFN), ffn: uint32(s.Dim), used: uint32(g.Used), col: uint32(c)}
+			r.DispatchColumns(b.setGate, uint32(g.ExpertFFN/routedOuts), uint32(g.Used), unsafe.Pointer(&up))
+			r.DispatchColumns(b.setUp, uint32(g.ExpertFFN/routedOuts), uint32(g.Used), unsafe.Pointer(&up))
+		}
 	}
 	p.product(r, b.setShDown, s.Dim, columns, moePush{dim: uint32(s.Dim), ffn: uint32(g.SharedFFN), used: 1})
 	r.Barrier()
 	ra := swigluPush{N: uint32(g.ExpertFFN), Columns: uint32(g.Used * columns)}
 	r.Dispatch(q.setAct, uint32((g.ExpertFFN/quantBlock*g.Used*columns+255)/256), unsafe.Pointer(&ra))
 	r.Barrier()
-	for c := 0; c < columns; c++ {
-		dn := moePush{dim: uint32(s.Dim), ffn: uint32(g.ExpertFFN), used: uint32(g.Used), act: 1, col: uint32(c)}
-		r.DispatchColumns(b.setDown, uint32(s.Dim/routedOuts), uint32(g.Used), unsafe.Pointer(&dn))
+	if wide {
+		dn := moePush{dim: uint32(s.Dim), ffn: uint32(g.ExpertFFN), used: uint32(g.Used), act: 1, cap: uint32(q.width)}
+		r.DispatchColumns(b.byDown, uint32(s.Dim/routedOuts), entries, unsafe.Pointer(&dn))
+	} else {
+		for c := 0; c < columns; c++ {
+			dn := moePush{dim: uint32(s.Dim), ffn: uint32(g.ExpertFFN), used: uint32(g.Used), act: 1, col: uint32(c)}
+			r.DispatchColumns(b.setDown, uint32(s.Dim/routedOuts), uint32(g.Used), unsafe.Pointer(&dn))
+		}
 	}
 	r.Barrier()
 	cp := q4CombinePush{Dim: uint32(s.Dim), Used: uint32(g.Used), Columns: cols}
@@ -918,6 +1023,18 @@ func (p *QwenPipeline) recordFetch(r *Recorder, i, columns int) {
 	b := q.ffn[i]
 	picks := p.shape.Qwen4.Used * columns
 	fetches := min(q.maxFetch, picks)
+	if columns > narrowWidth {
+		// The whole of what the pass picked into the arena: the slots the
+		// cache has on the card's side, the rest from the staging. The ids
+		// stay experts, which is what the arena is indexed by.
+		for k := range b.setFill {
+			fp := fillPush{Words: uint32(b.src[k].cardBytes / 4), Groups: fillGroups}
+			r.Dispatch(b.setArenaFromCache[k], uint32(fetches*fillGroups), unsafe.Pointer(&fp))
+			r.Dispatch(q.setArenaFromStaging[k], uint32(fetches*fillGroups), unsafe.Pointer(&fp))
+		}
+		r.Barrier()
+		return
+	}
 	for k := range b.setFill {
 		fp := fillPush{Words: uint32(b.src[k].cardBytes / 4), Groups: fillGroups}
 		r.Dispatch(b.setFill[k], uint32(fetches*fillGroups), unsafe.Pointer(&fp))
@@ -1079,6 +1196,32 @@ func (p *QwenPipeline) admitQwen4(b *qwen4FFN, columns int) error {
 	fills := unsafe.Slice((*int32)(unsafe.Pointer(&q.fills.Bytes()[0])), 1+2*q.maxFetch)
 	start := b.clock + 1
 	var misses []int
+	if columns > narrowWidth {
+		// A wide pass lays the block out whole in the arena: every expert it
+		// picked, once, from the cache where the cache has it.
+		arena := unsafe.Slice((*int32)(unsafe.Pointer(&q.arenaFills.Bytes()[0])), 1+2*q.maxFetch)
+		seen := make([]bool, g.Experts)
+		hits := 0
+		for i := 0; i < picks; i++ {
+			e := int(ids[i])
+			if e < 0 || e >= g.Experts {
+				return fmt.Errorf("vk: the router picked expert %d of %d", e, g.Experts)
+			}
+			if seen[e] {
+				continue
+			}
+			seen[e] = true
+			if sl := b.where[e]; sl >= 0 {
+				arena[1+2*hits], arena[2+2*hits] = int32(sl), int32(e)
+				hits++
+				continue
+			}
+			fills[1+2*len(misses)], fills[2+2*len(misses)] = int32(len(misses)), int32(e)
+			misses = append(misses, e)
+		}
+		arena[0], fills[0] = int32(hits), int32(len(misses))
+		return p.layMisses(b, misses)
+	}
 	for i := 0; i < picks; i++ {
 		e := int(ids[i])
 		if e < 0 || e >= g.Experts {
@@ -1114,6 +1257,12 @@ func (p *QwenPipeline) admitQwen4(b *qwen4FFN, columns int) error {
 	fills[0] = int32(len(misses))
 	q.fetched += len(misses)
 	q.picked += picks
+	return p.layMisses(b, misses)
+}
+
+// layMisses lays the missed experts out into the staging, in order.
+func (p *QwenPipeline) layMisses(b *qwen4FFN, misses []int) error {
+	q := p.q4
 	if len(misses) == 0 {
 		return nil
 	}
