@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -263,9 +264,13 @@ type qwen4State struct {
 	arenaFills          *Buffer // a count, then (slot, expert) pairs
 	warmFills           *Buffer // a count, then (expert, slot) pairs
 	advice              chan advice
-	repack              *repackers
-	index               *qwen4Index
-	fetched, picked     int
+	// keepPages: the host's memory holds every cached block's stacks, so
+	// the page cache keeps them all and no hint drops any (see planPages).
+	keepPages       bool
+	mtp             *qwen4MTP
+	repack          *repackers
+	index           *qwen4Index
+	fetched, picked int
 	// runTime and admitTime split a pass between the card and the host.
 	runTime, admitTime  time.Duration
 	layoutNs, readBytes atomic.Int64
@@ -285,7 +290,7 @@ type advice struct {
 // not the disk, as long as the host has room for what the card does not hold.
 // The hints go to one goroutine, in order, off the token's path.
 func (q *qwen4State) advise(b *qwen4FFN, experts []int, willNeed bool) {
-	if len(experts) == 0 || b.src[0].file.File == nil {
+	if q.keepPages || len(experts) == 0 || b.src[0].file.File == nil {
 		return
 	}
 	if q.advice == nil {
@@ -309,6 +314,7 @@ func (q *qwen4State) advise(b *qwen4FFN, experts []int, willNeed bool) {
 }
 
 func (q *qwen4State) close() {
+	q.mtp.close()
 	if q.advice != nil {
 		close(q.advice)
 	}
@@ -487,9 +493,11 @@ func (p *QwenPipeline) uploadMixer(m Qwen4Mixer) (*qwen4Mixer, error) {
 func (p *QwenPipeline) SetQwen4Layout(isSSM []bool) {
 	p.isSSM = isSSM
 	q := p.q4
-	q.attnMix = make([]*qwen4Mixer, len(isSSM))
-	q.ffnMix = make([]*qwen4Mixer, len(isSSM))
-	q.ffn = make([]*qwen4FFN, len(isSSM))
+	// One more than the trunk: the prediction block's, at the trunk's
+	// length, when the model has one (vk/qwen4_mtp.go).
+	q.attnMix = make([]*qwen4Mixer, len(isSSM)+1)
+	q.ffnMix = make([]*qwen4Mixer, len(isSSM)+1)
+	q.ffn = make([]*qwen4FFN, len(isSSM)+1)
 	// recordQwen4 walks the feed forwards by this, as record does.
 	p.ffnBlocks = make([]*qwenFFNBlock, len(isSSM))
 }
@@ -788,9 +796,18 @@ func (p *QwenPipeline) PlanQwen4Experts(stacks [][3]int) error {
 		order[i] = i
 	}
 	sort.SliceStable(order, func(a, b int) bool { return expert[order[a]] > expert[order[b]] })
-	used := arena
-	for _, e := range expert {
-		used += e * want
+	// A block past the trunk is the prediction block's: it is resident
+	// whatever the rest gets, because a draft is a pass of its own and a cut
+	// in it would be a second round trip to the host for one token.
+	trunk := min(len(p.isSSM), blocks)
+	forced := 0
+	for i := trunk; i < blocks; i++ {
+		forced += expert[i] * g.Experts
+	}
+	order = slices.DeleteFunc(order, func(i int) bool { return i >= trunk })
+	used := arena + forced
+	for _, i := range order {
+		used += expert[i] * want
 	}
 	resident := 0
 	for _, i := range order {
@@ -802,13 +819,16 @@ func (p *QwenPipeline) PlanQwen4Experts(stacks [][3]int) error {
 		resident++
 	}
 	if v, ok := envSet("GOLEM_QWEN4_RESIDENT"); ok {
-		resident = min(max(v, 0), blocks)
+		resident = min(max(v, 0), trunk)
 	}
-	if resident == blocks {
+	if resident == trunk {
 		arena = 0
 	}
 	q.resident = make([]bool, blocks)
-	cachedBytes, residentBytes := 0, 0
+	cachedBytes, residentBytes := 0, forced
+	for i := trunk; i < blocks; i++ {
+		q.resident[i] = true
+	}
 	for k, i := range order {
 		if k < resident {
 			q.resident[i] = true
@@ -824,10 +844,12 @@ func (p *QwenPipeline) PlanQwen4Experts(stacks [][3]int) error {
 			slots = min(slots, v)
 		}
 	}
-	if resident < blocks && slots < g.Used*narrowWidth {
+	if resident < trunk && slots < g.Used*narrowWidth {
 		return fmt.Errorf("vk: the card has room for %d expert slots a block, and a narrow pass wants %d", slots, g.Used*narrowWidth)
 	}
 	q.planned, q.residentBlocks, q.slots = true, resident, slots
+	blocks = trunk
+	q.keepPages = planPages(cachedBytes * g.Experts)
 	// The staging holds every miss of one block: a narrow pass's picks, or
 	// a wide pass's whole block.
 	q.maxFetch = g.Experts
@@ -880,11 +902,28 @@ func (p *QwenPipeline) PlanQwen4Experts(stacks [][3]int) error {
 	}
 	p.owned = append(p.owned, q.slotIDs, q.idsBack)
 	if os.Getenv("GOLEM_QWEN4_VERBOSE") != "" {
-		fmt.Fprintf(os.Stderr, "vk: qwen4 plan: %d MiB free, %d resident blocks, %d slots for each of the other %d, arena %d MiB\n",
-			free>>20, resident, slots, blocks-resident, arena>>20)
+		fmt.Fprintf(os.Stderr, "vk: qwen4 plan: %d MiB free, %d resident blocks, %d slots for each of the other %d, arena %d MiB, keep pages %v\n",
+			free>>20, resident, slots, blocks-resident, arena>>20, q.keepPages)
 	}
 	return nil
 }
+
+// planPages says whether the page cache can keep the whole of the stacks
+// the card only caches, `host` bytes of them. When it can, the hints that keep
+// it the complement of the card's cache only throw away pages a later miss
+// reads from the disk again. The test is the memory available now, less a
+// headroom for everything else the machine runs. GOLEM_QWEN4_KEEP_PAGES=0 or 1
+// overrides it.
+func planPages(host int) bool {
+	if v, ok := envSet("GOLEM_QWEN4_KEEP_PAGES"); ok {
+		return v != 0
+	}
+	avail := memAvailable()
+	return avail > 0 && int64(host)+headroomBytes <= avail
+}
+
+// headroomBytes is what planPages leaves to the rest of the machine.
+const headroomBytes = 4 << 30
 
 // narrowWidth is the widest pass read by column. A wider one reads its
 // experts by expert, through the scatter, and a cached block's whole stacks
@@ -943,6 +982,17 @@ func (p *QwenPipeline) ResidentExperts() int {
 // ForwardQwen4 is ForwardSlots with the per-layer embedding's rows beside the
 // token embeddings: ples[c] is column c's gathered n-gram vector.
 func (p *QwenPipeline) ForwardQwen4(xs, ples [][]float32, at []QwenPlace, slots []int) ([][]float32, error) {
+	return p.forwardQwen4(xs, ples, at, slots, false)
+}
+
+// ForwardQwen4Speculative is ForwardQwen4 for one conversation's committed
+// column and the drafts after it: the delta nets' state is copied aside at
+// the start of every drafted column, for RestoreStateAt.
+func (p *QwenPipeline) ForwardQwen4Speculative(xs, ples [][]float32, at []QwenPlace) ([][]float32, error) {
+	return p.forwardQwen4(xs, ples, at, nil, true)
+}
+
+func (p *QwenPipeline) forwardQwen4(xs, ples [][]float32, at []QwenPlace, slots []int, speculative bool) ([][]float32, error) {
 	q := p.q4
 	if q == nil {
 		return nil, fmt.Errorf("vk: this pipeline is not Qwen4's")
@@ -960,7 +1010,7 @@ func (p *QwenPipeline) ForwardQwen4(xs, ples [][]float32, at []QwenPlace, slots 
 	if err != nil {
 		return nil, err
 	}
-	return p.runQwen4(runs, len(xs))
+	return p.runQwen4(runs, len(xs), speculative)
 }
 
 // recordMixer is one hyper-connection mixer: the streams in, the sublayer's
@@ -1235,6 +1285,9 @@ func (p *QwenPipeline) recordQwen4Seg(r *Recorder, runs []span, snapAt, want int
 	if on() {
 		p.recordMixer(r, q.head, q.setMixHead, nil, columns)
 		tl.Stamp(r, "head mix")
+		if q.mtp != nil {
+			p.recordQwen4MTP(r, runs, columns, true, false)
+		}
 	}
 }
 
@@ -1251,10 +1304,10 @@ func (p *QwenPipeline) cuts() []int {
 
 // runQwen4 runs a staged pass piece by piece, filling each cached block's
 // cache between the pieces.
-func (p *QwenPipeline) runQwen4(runs []span, columns int) ([][]float32, error) {
+func (p *QwenPipeline) runQwen4(runs []span, columns int, speculative bool) ([][]float32, error) {
 	cuts := p.cuts()
 	if len(cuts) == 0 {
-		return p.runPass(runs, columns, false)
+		return p.runPass(runs, columns, speculative)
 	}
 	if columns > p.CacheWidth() {
 		return nil, fmt.Errorf("vk: a pass of %d columns, and the expert cache serves %d", columns, p.CacheWidth())
@@ -1263,6 +1316,15 @@ func (p *QwenPipeline) runQwen4(runs []span, columns int) ([][]float32, error) {
 		p.pass = map[string]*Program{}
 	}
 	base := shapeKey(runs)
+	snapAt := int(noSnapshot)
+	if speculative {
+		if columns < 2 || len(runs) > 1 || columns-1 > p.shape.depth() {
+			return nil, fmt.Errorf("vk: a speculative pass is one conversation's committed column and one to %d drafted ones, given %d columns", p.shape.depth(), columns)
+		}
+		snapAt = 1
+		base += "?"
+	}
+	p.snaps = columns - 1
 	for seg := 0; seg <= len(cuts); seg++ {
 		key := fmt.Sprintf("%s#%d", base, seg)
 		prog, ok := p.pass[key]
@@ -1272,7 +1334,7 @@ func (p *QwenPipeline) runQwen4(runs []span, columns int) ([][]float32, error) {
 				p.pass = map[string]*Program{}
 			}
 			var err error
-			if prog, err = p.d.Compile(func(r *Recorder) { p.recordQwen4Seg(r, runs, int(noSnapshot), seg) }); err != nil {
+			if prog, err = p.d.Compile(func(r *Recorder) { p.recordQwen4Seg(r, runs, snapAt, seg) }); err != nil {
 				return nil, err
 			}
 			p.pass[key] = prog

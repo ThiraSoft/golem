@@ -1,0 +1,72 @@
+#version 450
+
+// The front of Qwen4's prediction block (blk.40, nextn): for the token at a
+// column and the trunk's residual of the column before it, the input of the
+// block's projection, once a stream:
+//
+//   eh[c][s] = [ enorm(embed(token_c)) ; hnorm(h_{c-1})[s] ]
+//
+// hnorm is one RMS over the four streams together (8192 values), not one a
+// stream: llama.cpp's qwen4exp.cpp graph_mtp says so beside the tensor. The
+// column before the first is the last of the previous pass, kept in prev.
+// One workgroup a column.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer E { float embed[]; };   // dim a column
+layout(std430, binding = 1) readonly buffer H { float trunk[]; };   // 4*dim a column
+layout(std430, binding = 2) readonly buffer P { float prev[]; };    // 4*dim
+layout(std430, binding = 3) readonly buffer GE { float egain[]; };  // dim
+layout(std430, binding = 4) readonly buffer GH { float hgain[]; };  // 4*dim
+layout(std430, binding = 5) writeonly buffer O { float eh[]; };     // 2*dim a stream, 4 a column
+
+layout(push_constant) uniform Push {
+    uint columns;
+    float eps;
+} p;
+
+const uint DIM = 2048u;
+const uint STREAMS = 4u;
+const uint WIDE = DIM * STREAMS;
+
+shared float partial[256];
+
+float reduce(float v) {
+    uint t = gl_LocalInvocationID.x;
+    partial[t] = v;
+    barrier();
+    for (uint w = 128u; w > 0u; w >>= 1) {
+        if (t < w) partial[t] += partial[t + w];
+        barrier();
+    }
+    float total = partial[0];
+    barrier();
+    return total;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint c = gl_WorkGroupID.x;
+    if (c >= p.columns) return;
+
+    float se = 0.0;
+    for (uint j = t; j < DIM; j += 256u) { float v = embed[c * DIM + j]; se += v * v; }
+    float ie = inversesqrt(reduce(se) / float(DIM) + p.eps);
+
+    float sh = 0.0;
+    for (uint j = t; j < WIDE; j += 256u) {
+        float v = c == 0u ? prev[j] : trunk[(c - 1u) * WIDE + j];
+        sh += v * v;
+    }
+    float ih = inversesqrt(reduce(sh) / float(WIDE) + p.eps);
+
+    for (uint s = 0u; s < STREAMS; s++) {
+        uint base = (c * STREAMS + s) * 2u * DIM;
+        for (uint j = t; j < DIM; j += 256u) {
+            eh[base + j] = embed[c * DIM + j] * ie * egain[j];
+            uint k = s * DIM + j;
+            float v = c == 0u ? prev[k] : trunk[(c - 1u) * WIDE + k];
+            eh[base + DIM + j] = v * ih * hgain[k];
+        }
+    }
+}

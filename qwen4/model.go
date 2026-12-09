@@ -30,6 +30,23 @@ type Model struct {
 	rope            nn.RoPETable
 	slots           []sequence
 	active, total   int
+
+	// mtp is the prediction block (blk.40), nil when the file has none.
+	// noDraft says the card should not carry it; see SkipDraftBlock.
+	mtp     *mtpWeights
+	noDraft bool
+	depth   int
+}
+
+// mtpWeights is the prediction block: an ordinary attention block behind a
+// front of its own, and a head mixer of its own. vk/qwen4_mtp.go says how it
+// runs.
+type mtpWeights struct {
+	block        block
+	cfg          qwen35.BlockConfig
+	eh           nn.Matrix
+	enorm, hnorm []float32
+	head         mixer
 }
 
 func New(g *tensors.GGUF, context int) (*Model, error) {
@@ -145,6 +162,24 @@ func New(g *tensors.GGUF, context int) (*Model, error) {
 		}
 		m.cfg.Blocks = append(m.cfg.Blocks, bc)
 	}
+	if _, err := g.Get("blk.40.nextn.eh_proj.weight"); err == nil {
+		bc := m.cfg.Blocks[len(m.cfg.Blocks)-1]
+		for _, c := range m.cfg.Blocks {
+			if c.Type == qwen35.BlockFullAttn {
+				bc = c
+			}
+		}
+		bc.Index = 40
+		w := &mtpWeights{cfg: bc, block: l.block(40, false)}
+		w.eh = l.matrix("blk.40.nextn.eh_proj.weight", 4096, 2048)
+		w.enorm = l.vector("blk.40.nextn.enorm.weight", 2048)
+		w.hnorm = l.vector("blk.40.nextn.hnorm.weight", 8192)
+		w.head = l.mixer("blk.40.nextn.hc_head_", true)
+		if l.err != nil {
+			return nil, l.err
+		}
+		m.mtp = w
+	}
 	m.scratch = qwen35.NewScratch(&m.cfg)
 	return m, m.SetSlots(1)
 }
@@ -245,9 +280,23 @@ func (m *Model) Logits(x, out []float32) {
 		panic(err)
 	}
 }
+
+// LogitsBatch reads the head once for every column on the card.
 func (m *Model) LogitsBatch(xs, outs [][]float32) {
+	if m.gpuHead == nil || len(xs) == 1 {
+		for i, x := range xs {
+			m.Logits(x, outs[i])
+		}
+		return
+	}
+	bs := make([]*nn.Batch, len(xs))
 	for i, x := range xs {
-		m.Logits(x, outs[i])
+		bs[i] = nn.NewBatch(len(x), 1)
+		bs[i].F[0] = x
+		m.gpuHead.Prepare(bs[i])
+	}
+	if err := m.gpuHead.MatVecs(bs, outs); err != nil {
+		panic(err)
 	}
 }
 

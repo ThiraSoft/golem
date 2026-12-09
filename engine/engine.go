@@ -284,6 +284,9 @@ func (m *Model) SetDraftDepth(n int) {
 	if q, ok := m.Forward.(*qwen35.Model); ok {
 		q.SetDraftDepth(n)
 	}
+	if q, ok := m.Forward.(*qwen4.Model); ok {
+		q.SetDraftDepth(n)
+	}
 }
 
 // NewSpeculator is the model's way of drafting, or nil when it has none, which
@@ -295,6 +298,15 @@ func (m *Model) SetDraftDepth(n int) {
 func NewSpeculator(f any) (s Speculator, reset func(), err error) {
 	switch e := f.(type) {
 	case *qwen35.Model:
+		if !e.Speculate() {
+			return nil, nil, nil
+		}
+		sp, err := e.NewSpeculator()
+		if err != nil {
+			return nil, nil, err
+		}
+		return sp, e.ResetMTP, nil
+	case *qwen4.Model:
 		if !e.Speculate() {
 			return nil, nil, nil
 		}
