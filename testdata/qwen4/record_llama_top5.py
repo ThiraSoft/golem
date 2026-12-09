@@ -1,6 +1,8 @@
 import json, subprocess, time, urllib.request, os, sys
 LIB = os.path.expanduser("~/.local/lib/llama-qwen4-v1.1.1")
-MODEL = "/mnt/data/llm_models/Qwen4-35B-A3B/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+# QWEN4_MODEL picks the shards: the UD ones by default, the plain Q4_K_M for
+# the *_plain.json references.
+MODEL = os.environ.get("QWEN4_MODEL", "/mnt/data/llm_models/Qwen4-35B-A3B/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf")
 PORT = 18112
 # argv: the prompt (token ids as JSON, or a .txt the server tokenizes), the
 # output, and optionally the first prompt length to record and the context.

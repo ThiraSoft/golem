@@ -6,6 +6,8 @@ import (
 	"github.com/ThiraSoft/golem/qwen4"
 	"math"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -63,6 +65,8 @@ func TestCheckpointGreedy(t *testing.T) {
 // put llama.cpp's top token first nearly everywhere and give it nearly the
 // same log-probability. Measured 2026-12-09: 53 of 58 on the card, the
 // processor and llama.cpp's own disagreements all near ties, 0.075 mean.
+// The plain Q4_K_M against its own recording (llama_top5_plain.json): 53 and
+// 54 of 58, 0.083 and 0.088.
 func TestPromptAgainstLlamaCpp(t *testing.T) {
 	path := os.Getenv("GOLEM_MODEL_QWEN4")
 	if path == "" || os.Getenv("GOLEM_TEST_QWEN4_VULKAN") == "" {
@@ -70,7 +74,7 @@ func TestPromptAgainstLlamaCpp(t *testing.T) {
 	}
 	var ids []int32
 	var llama [][][2]float64
-	for name, into := range map[string]any{"prompt_ids.json": &ids, "llama_top5.json": &llama} {
+	for name, into := range map[string]any{"prompt_ids.json": &ids, reference(path, "llama_top5"): &llama} {
 		raw, err := os.ReadFile("../testdata/qwen4/" + name)
 		if err != nil {
 			t.Fatal(err)
@@ -138,7 +142,8 @@ func TestPromptAgainstLlamaCpp(t *testing.T) {
 // five from position 2039 on, recorded by testdata/qwen4/record_llama_top5.py
 // with a start of 2040: the prompt in passes of 512, then the same prompt
 // with its last 1602 tokens read one at a time, which takes the split
-// attention.
+// attention. The plain Q4_K_M against llama_top5_long_plain.json: 1523 and
+// 1535 of 1603, 0.060 and 0.061.
 func TestLongPromptAgainstLlamaCpp(t *testing.T) {
 	path := os.Getenv("GOLEM_MODEL_QWEN4")
 	if path == "" || os.Getenv("GOLEM_TEST_QWEN4_VULKAN") == "" {
@@ -149,7 +154,7 @@ func TestLongPromptAgainstLlamaCpp(t *testing.T) {
 		IDs  []int32        `json:"ids"`
 		Top  [][][2]float64 `json:"top"`
 	}
-	raw, err := os.ReadFile("../testdata/qwen4/llama_top5_long.json")
+	raw, err := os.ReadFile("../testdata/qwen4/" + reference(path, "llama_top5_long"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,4 +215,13 @@ func TestLongPromptAgainstLlamaCpp(t *testing.T) {
 			t.Fatalf("narrow from %d: %d of %d, %.4f", narrowFrom, top, n, mean)
 		}
 	}
+}
+
+// reference is the llama.cpp recording for the shards at path: Unsloth's
+// dynamic quant (UD-*) has its own, the plain Q4_K_M the *_plain one.
+func reference(path, base string) string {
+	if strings.Contains(filepath.Base(path), "UD-") {
+		return base + ".json"
+	}
+	return base + "_plain.json"
 }
