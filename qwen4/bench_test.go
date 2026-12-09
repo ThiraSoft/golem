@@ -96,6 +96,8 @@ func TestGenerationProfile(t *testing.T) {
 	var ru1 syscall.Rusage
 	syscall.Getrusage(syscall.RUSAGE_SELF, &ru1)
 	fmt.Printf("major faults %d, minor %d, maxrss %d MiB\n", ru1.Majflt-ru0.Majflt, ru1.Minflt-ru0.Minflt, ru1.Maxrss>>10)
+	cpu := time.Duration(ru1.Utime.Nano()-ru0.Utime.Nano()) + time.Duration(ru1.Stime.Nano()-ru0.Stime.Nano())
+	fmt.Printf("generation cpu %v over %v wall: %.2f cores\n", cpu, gen, cpu.Seconds()/gen.Seconds())
 	card, host := inner.Times()
 	hits, picks := inner.Hits()
 	if st, err := os.ReadFile("/proc/self/status"); err == nil {
