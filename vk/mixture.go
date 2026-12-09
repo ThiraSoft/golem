@@ -1533,12 +1533,25 @@ func splitQ8_0(src []byte, rows, cols int) []byte {
 // nn.InParallel decides whether the work justifies a split, so a small matrix
 // still runs on the caller's goroutine and pays nothing for the question.
 func splitRows(src, dst []byte, rows, inStride, outStride int, row func(in, out []byte)) {
+	// A matrix of a few megabytes is laid out on the calling goroutine. The
+	// workers are one pool behind one lock, and Qwen4's expert cache lays out
+	// a dozen experts a token from as many goroutines at once: through the
+	// pool they took turns, and each turn left eight cores spinning after it.
+	if rows*outStride < splitSerialBytes {
+		for r := 0; r < rows; r++ {
+			row(src[r*inStride:(r+1)*inStride], dst[r*outStride:(r+1)*outStride])
+		}
+		return
+	}
 	nn.InParallel(rows, rows*outStride, func(start, end int) {
 		for r := start; r < end; r++ {
 			row(src[r*inStride:(r+1)*inStride], dst[r*outStride:(r+1)*outStride])
 		}
 	})
 }
+
+// splitSerialBytes is the size under which splitRows does not ask the pool.
+const splitSerialBytes = 4 << 20
 
 // rowBytesQ4_K is what one row of that many inputs occupies once splitQ4_K has
 // had it: eighteen bytes to a block of thirty-two, which is the format's own.

@@ -1,0 +1,113 @@
+package qwen4_test
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/ThiraSoft/golem/engine"
+	"github.com/ThiraSoft/golem/internal/heavy"
+	"github.com/ThiraSoft/golem/qwen4"
+)
+
+// TestGenerationProfile is a measurement, not a check: greedy tokens after a
+// short prompt, and where their time went.
+func TestGenerationProfile(t *testing.T) {
+	heavy.Skip(t, "it is a measurement")
+	path := os.Getenv("GOLEM_MODEL_QWEN4")
+	if path == "" {
+		t.Skip("set GOLEM_MODEL_QWEN4")
+	}
+	m, err := engine.Open(path, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if err := m.UseVulkan(); err != nil {
+		t.Fatal(err)
+	}
+	inner := m.Forward.(*qwen4.Model)
+	ids := m.Vocab.Encode("Write a short essay about the history of the bicycle, its inventors and its place in cities today.", false, true)
+	t0 := time.Now()
+	h := m.Forward.ForwardBatch(ids, 0)
+	prefill := time.Since(t0)
+	logits := make([]float32, m.Vocabulary)
+	pos := len(ids)
+	m.Forward.Logits(h[len(h)-1], logits)
+	var ru0 syscall.Rusage
+	syscall.Getrusage(syscall.RUSAGE_SELF, &ru0)
+	card0, host0 := inner.Times()
+	hits0, picks0 := inner.Hits()
+	n := 128
+	if v, err := strconv.Atoi(os.Getenv("GOLEM_QWEN4_TOKENS")); err == nil {
+		n = v
+	}
+	t0 = time.Now()
+	for i := 0; i < n; i++ {
+		best := 0
+		for j, v := range logits {
+			if v > logits[best] {
+				best = j
+			}
+		}
+		h = m.Forward.ForwardBatch([]int32{int32(best)}, pos)
+		pos++
+		m.Forward.Logits(h[0], logits)
+	}
+	gen := time.Since(t0)
+	var ru1 syscall.Rusage
+	syscall.Getrusage(syscall.RUSAGE_SELF, &ru1)
+	fmt.Printf("major faults %d, minor %d, maxrss %d MiB\n", ru1.Majflt-ru0.Majflt, ru1.Minflt-ru0.Minflt, ru1.Maxrss>>10)
+	card, host := inner.Times()
+	hits, picks := inner.Hits()
+	if st, err := os.ReadFile("/proc/self/status"); err == nil {
+		for _, l := range strings.Split(string(st), "\n") {
+			if strings.HasPrefix(l, "Rss") || strings.HasPrefix(l, "VmRSS") {
+				fmt.Println(l)
+			}
+		}
+	}
+	if mi, err := os.ReadFile("/proc/meminfo"); err == nil {
+		for _, l := range strings.Split(string(mi), "\n")[:8] {
+			fmt.Println(l)
+		}
+	}
+	fmt.Printf("prefill %d tokens in %v (%.1f t/s)\n", len(ids), prefill, float64(len(ids))/prefill.Seconds())
+	fmt.Printf("generation %d tokens in %v (%.2f t/s)\n", n, gen, float64(n)/gen.Seconds())
+	fmt.Printf("per token: card %v, cache host %v, other %v\n", (card-card0)/time.Duration(n), (host-host0)/time.Duration(n), (gen-(card-card0)-(host-host0))/time.Duration(n))
+	fmt.Printf("cache hits %.1f%% over generation (%d picks)\n", 100*float64(hits-hits0)/float64(picks-picks0), picks-picks0)
+}
+
+// TestTokenProfile is the card's timeline of one generated token.
+func TestTokenProfile(t *testing.T) {
+	heavy.Skip(t, "it is a measurement")
+	path := os.Getenv("GOLEM_MODEL_QWEN4")
+	if path == "" {
+		t.Skip("set GOLEM_MODEL_QWEN4")
+	}
+	m, err := engine.Open(path, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if err := m.UseVulkan(); err != nil {
+		t.Fatal(err)
+	}
+	inner := m.Forward.(*qwen4.Model)
+	ids := m.Vocab.Encode("The history of the bicycle begins", false, true)
+	m.Forward.ForwardBatch(ids, 0)
+	pos := len(ids)
+	for i := 0; i < 32; i++ {
+		m.Forward.ForwardBatch([]int32{ids[i%len(ids)]}, pos)
+		pos++
+	}
+	report, err := inner.ProfileToken(ids[0], pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Println(report)
+}

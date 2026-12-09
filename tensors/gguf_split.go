@@ -2,7 +2,10 @@ package tensors
 
 import (
 	"fmt"
+	"os"
 	"strings"
+	"syscall"
+	"unsafe"
 )
 
 // OpenGGUFModel opens a standalone model or a numbered set starting with
@@ -65,4 +68,49 @@ func (g *GGUF) loadParts(path string) error {
 		return fmt.Errorf("%s: found %d tensors, expected %d", path, len(g.Tensors), total)
 	}
 	return nil
+}
+
+// FileOf names the file a tensor's bytes come from and where in it they
+// start, for a reader that wants them with one large read rather than page
+// by page through the mapping: a mapped page that is not resident is a fault
+// and a four-kilobyte read, and a model larger than memory takes thousands of
+// them a token.
+func (g *GGUF) FileOf(raw []byte) (*os.File, int64, bool) {
+	if len(raw) == 0 {
+		return nil, 0, false
+	}
+	at := uintptr(unsafe.Pointer(&raw[0]))
+	for _, m := range append([]*mapping{g.m}, g.parts...) {
+		if m == nil || len(m.data) == 0 {
+			continue
+		}
+		base := uintptr(unsafe.Pointer(&m.data[0]))
+		if at >= base && at+uintptr(len(raw)) <= base+uintptr(len(m.data)) {
+			return m.file, int64(at - base), true
+		}
+	}
+	return nil, 0, false
+}
+
+// Release tells the kernel a tensor's bytes will not be read through this
+// mapping again: a weight now on the card has no reason to hold memory a
+// page cache could spend on what is still read from the file. The mapping
+// stays valid, and a later read faults the pages back in.
+func (g *GGUF) Release(raw []byte) {
+	f, off, ok := g.FileOf(raw)
+	if !ok {
+		return
+	}
+	page := int64(syscall.Getpagesize())
+	start := (off + page - 1) / page * page
+	end := (off + int64(len(raw))) / page * page
+	if end <= start {
+		return
+	}
+	for _, m := range append([]*mapping{g.m}, g.parts...) {
+		if m != nil && m.file == f {
+			dontNeed(m.data[start:end])
+		}
+	}
+	fadviseDontNeed(f, start, end-start)
 }

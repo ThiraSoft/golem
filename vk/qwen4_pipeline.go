@@ -23,8 +23,12 @@ package vk
 import (
 	_ "embed"
 	"fmt"
+	"io"
 	"os"
+	"sort"
 	"strconv"
+	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/ThiraSoft/golem/nn"
@@ -77,6 +81,17 @@ type Qwen4FFN struct {
 	// The routed stacks, every expert's rows one after another.
 	GateExps, UpExps, DownExps    []byte
 	GateExpsQ, UpExpsQ, DownExpsQ nn.Quant
+	// Files are where the three stacks are read from when an expert is
+	// fetched, with one large read, rather than through the mapped bytes
+	// above: on a machine whose memory does not hold the model, a mapped
+	// expert is a few hundred page faults. Nil reads the bytes above.
+	Files [3]ExpertFile
+}
+
+// ExpertFile is a stack's file and where in it the stack starts.
+type ExpertFile struct {
+	File   io.ReaderAt
+	Offset int64
 }
 
 // Qwen4PLE is the per-layer embedding's weights.
@@ -136,6 +151,7 @@ type qwen4FFN struct {
 // expertSource is one routed stack as the file holds it.
 type expertSource struct {
 	data       []byte
+	file       ExpertFile
 	q          nn.Quant
 	rows, cols int // one expert's
 	fileBytes  int // one expert's, in the file
@@ -144,7 +160,14 @@ type expertSource struct {
 
 // layout is expert e's bytes in the card's form.
 func (e expertSource) layout(expert int) ([]byte, error) {
-	return routedLayout(e.q, e.data[expert*e.fileBytes:(expert+1)*e.fileBytes], e.rows, e.cols)
+	raw := e.data[expert*e.fileBytes : (expert+1)*e.fileBytes]
+	if e.file.File != nil {
+		raw = make([]byte, e.fileBytes)
+		if _, err := e.file.File.ReadAt(raw, e.file.Offset+int64(expert*e.fileBytes)); err != nil {
+			return nil, err
+		}
+	}
+	return routedLayout(e.q, raw, e.rows, e.cols)
 }
 
 type qwen4State struct {
@@ -194,6 +217,7 @@ type qwen4State struct {
 	// The expert cache. Blocks are resident in order until the plan's count,
 	// and every later block gets slots of its own.
 	planned         bool
+	resident        []bool
 	residentBlocks  int
 	slots           int
 	fill            *Pipeline
@@ -203,6 +227,9 @@ type qwen4State struct {
 	idsBack         *Buffer    // the picks as experts, read back
 	maxFetch        int
 	fetched, picked int
+	// runTime and admitTime split a pass between the card and the host.
+	runTime, admitTime time.Duration
+	layoutNs, copyNs   atomic.Int64
 }
 
 func (q *qwen4State) close() {
@@ -506,6 +533,9 @@ func (p *QwenPipeline) AddQwen4FFN(i int, f Qwen4FFN) error {
 		{data: f.UpExps, q: f.UpExpsQ, rows: g.ExpertFFN, cols: s.Dim},
 		{data: f.DownExps, q: f.DownExpsQ, rows: s.Dim, cols: g.ExpertFFN},
 	}
+	for k := range srcs {
+		srcs[k].file = f.Files[k]
+	}
 	total := 0
 	for k := range srcs {
 		if len(srcs[k].data)%g.Experts != 0 {
@@ -520,17 +550,9 @@ func (p *QwenPipeline) AddQwen4FFN(i int, f Qwen4FFN) error {
 		total += srcs[k].cardBytes * g.Experts
 	}
 	if !q.planned {
-		if err := p.planQwen4Experts(total); err != nil {
-			return err
-		}
+		return fmt.Errorf("vk: PlanQwen4Experts comes before the mixtures")
 	}
-	resident := 0
-	for _, o := range q.ffn {
-		if o != nil && o.resident {
-			resident++
-		}
-	}
-	b.resident = resident < q.residentBlocks
+	b.resident = q.resident[i]
 	if os.Getenv("GOLEM_QWEN4_VERBOSE") != "" {
 		fmt.Fprintf(os.Stderr, "vk: qwen4 block %d stacks %d MiB, card free %d MiB, resident %v\n",
 			i, total>>20, p.d.DeviceLocalFree()>>20, b.resident)
@@ -589,43 +611,82 @@ func (p *QwenPipeline) AddQwen4FFN(i int, f Qwen4FFN) error {
 	return nil
 }
 
-// planQwen4Experts decides how many blocks keep their whole stacks on the
-// card and how many slots every other block's cache gets, from one block's
-// stacks in bytes and what the card has free.
+// RoutedExpertBytes is what one expert of a routed stack occupies on the
+// card, given that expert's bytes as the file holds them.
+func RoutedExpertBytes(q nn.Quant, one []byte, rows, cols int) (int, error) {
+	l, err := routedLayout(q, one, rows, cols)
+	return len(l), err
+}
+
+// PlanQwen4Experts decides which blocks keep their whole stacks on the card
+// and how many slots every other block's cache gets, from one expert's bytes
+// on the card in each block (its three matrices together).
 //
 // A resident block costs nothing a token; a cached one costs a round trip to
 // the host, for the host to see what the router picked and send what the
-// cache lacks. So the plan is as many resident blocks as leave the rest a
-// cache of `want` slots each, and GOLEM_QWEN4_SLOTS and GOLEM_QWEN4_RESIDENT
-// override either side.
-func (p *QwenPipeline) planQwen4Experts(block int) error {
+// cache lacks. So the plan keeps as many blocks resident as leave the others
+// a cache of `want` slots each, and spends whatever is left on more slots.
+// GOLEM_QWEN4_SLOTS and GOLEM_QWEN4_RESIDENT override either side.
+func (p *QwenPipeline) PlanQwen4Experts(expert []int) error {
 	s := p.shape
 	q := p.q4
 	g := s.Qwen4
-	blocks := len(p.isSSM)
-	// The largest block's, as a margin for the others: the stacks vary
-	// between formats by a fifth.
-	block = block * 5 / 4
-	expert := block / g.Experts
-	const margin = 1 << 30
+	blocks := len(expert)
+	// What stays free: the driver's own, the passes' programs, and a desktop.
+	margin := 768 << 20
+	if v := envInt("GOLEM_QWEN4_MARGIN_MIB"); v > 0 {
+		margin = v << 20
+	}
 	free := int(p.d.DeviceLocalFree()) - margin
-	want := 96
+	want := 128
 	if v := envInt("GOLEM_QWEN4_SLOTS"); v > 0 {
 		want = min(v, g.Experts)
 	}
-	slotBytes := want * expert
+	// The blocks with the largest experts are the ones kept whole: what a
+	// cache saves is a share of a block, and a larger block's share is more.
+	order := make([]int, blocks)
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(a, b int) bool { return expert[order[a]] > expert[order[b]] })
+	all := 0
+	for _, e := range expert {
+		all += e * want
+	}
 	resident := 0
-	if free > blocks*slotBytes {
-		resident = min(blocks, (free-blocks*slotBytes)/(block-slotBytes))
+	used := all
+	for _, i := range order {
+		if v, ok := envSet("GOLEM_QWEN4_RESIDENT"); ok && resident >= v {
+			break
+		}
+		grow := expert[i] * (g.Experts - want)
+		if used+grow > free {
+			break
+		}
+		used += grow
+		resident++
 	}
 	if v, ok := envSet("GOLEM_QWEN4_RESIDENT"); ok {
 		resident = min(max(v, 0), blocks)
 	}
-	slots := want
-	if rest := blocks - resident; rest > 0 && free > resident*block {
-		slots = min(g.Experts, (free-resident*block)/rest/expert)
+	q.resident = make([]bool, blocks)
+	cachedBytes, residentBytes := 0, 0
+	for k, i := range order {
+		if k < resident {
+			q.resident[i] = true
+			residentBytes += expert[i] * g.Experts
+		} else {
+			cachedBytes += expert[i]
+		}
 	}
-	if blocks > resident && slots < g.Used {
+	slots := g.Experts
+	if cachedBytes > 0 {
+		slots = min(g.Experts, (free-residentBytes)/cachedBytes)
+		if v := envInt("GOLEM_QWEN4_SLOTS"); v > 0 {
+			slots = min(slots, v)
+		}
+	}
+	if resident < blocks && slots < g.Used {
 		return fmt.Errorf("vk: the card has room for %d expert slots a block, and a token wants %d", slots, g.Used)
 	}
 	q.planned, q.residentBlocks, q.slots = true, resident, slots
@@ -636,17 +697,17 @@ func (p *QwenPipeline) planQwen4Experts(block int) error {
 	if q.fill, err = p.d.NewPipeline(moeFillSPIRV, 3, uint32(unsafe.Sizeof(fillPush{}))); err != nil {
 		return err
 	}
-	if blocks > resident {
-		// One expert's largest form of each of the three, in the file's
-		// formats: Q6_K's down is the widest of what this model stores.
-		for k := range q.staging {
-			if q.staging[k], err = p.d.Host(q.maxFetch*expert, bufferUsageStorage); err != nil {
+	largest := 0
+	for _, e := range expert {
+		largest = max(largest, e)
+	}
+	for k := range q.staging {
+		if resident < blocks {
+			if q.staging[k], err = p.d.Host(q.maxFetch*largest, bufferUsageStorage); err != nil {
 				return err
 			}
 			p.owned = append(p.owned, q.staging[k])
-		}
-	} else {
-		for k := range q.staging {
+		} else {
 			q.staging[k] = p.none
 		}
 	}
@@ -661,7 +722,8 @@ func (p *QwenPipeline) planQwen4Experts(block int) error {
 	}
 	p.owned = append(p.owned, q.fills, q.slotIDs, q.idsBack)
 	if os.Getenv("GOLEM_QWEN4_VERBOSE") != "" {
-		fmt.Fprintf(os.Stderr, "vk: qwen4 plan: %d resident blocks, %d slots for each of the other %d\n", resident, slots, blocks-resident)
+		fmt.Fprintf(os.Stderr, "vk: qwen4 plan: %d MiB free, %d resident blocks, %d slots for each of the other %d\n",
+			free>>20, resident, slots, blocks-resident)
 	}
 	return nil
 }
@@ -691,6 +753,12 @@ func envSet(name string) (int, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// BlockResident says whether block i keeps its whole stacks on the card.
+func (p *QwenPipeline) BlockResident(i int) bool {
+	f := p.q4.ffn[i]
+	return f != nil && f.resident
 }
 
 // ResidentExperts is how many blocks keep their routed stacks on the card.
@@ -908,14 +976,23 @@ func (p *QwenPipeline) recordQwen4Seg(r *Recorder, runs []span, snapAt, want int
 			p.recordMixer(r, q.ffnMix[i], q.setMixFFN, q.setQuantFFN, columns)
 			tl.Stamp(r, "hc ffn")
 			p.recordMoEFront(r, i, columns)
+			if q.ffn[i].resident || want < 0 {
+				tl.Stamp(r, "moe front")
+			}
 		}
 		if !q.ffn[i].resident && want >= 0 {
 			if on() {
 				r.Copy(q.idsBack, 0, q.ids, s.Qwen4.Used*columns*4)
 			}
+			if on() {
+				tl.Stamp(r, "moe front")
+			}
 			seg++
 			if on() {
+				// The host's turn between the two pieces lands here.
+				tl.Stamp(r, "host gap")
 				p.recordFetch(r, i, columns)
+				tl.Stamp(r, "fetch")
 			}
 		}
 		if on() {
@@ -969,13 +1046,17 @@ func (p *QwenPipeline) runQwen4(runs []span, columns int) ([][]float32, error) {
 			}
 			p.pass[key] = prog
 		}
+		t0 := time.Now()
 		if err := prog.Run(); err != nil {
 			return nil, err
 		}
+		t1 := time.Now()
+		p.q4.runTime += t1.Sub(t0)
 		if seg < len(cuts) {
 			if err := p.admitQwen4(p.q4.ffn[cuts[seg]], columns); err != nil {
 				return nil, err
 			}
+			p.q4.admitTime += time.Since(t1)
 		}
 	}
 	out := make([][]float32, columns)
@@ -1042,10 +1123,14 @@ func (p *QwenPipeline) admitQwen4(b *qwen4FFN, columns int) error {
 	for k := range b.src {
 		for n, e := range misses {
 			go func(k, n, e int) {
+				t0 := time.Now()
 				one, err := b.src[k].layout(e)
+				t1 := time.Now()
 				if err == nil {
 					copy(q.staging[k].Bytes()[n*b.src[k].cardBytes:], one)
 				}
+				q.layoutNs.Add(int64(t1.Sub(t0)))
+				q.copyNs.Add(int64(time.Since(t1)))
 				errs <- err
 			}(k, n, e)
 		}
@@ -1063,6 +1148,16 @@ func (p *QwenPipeline) admitQwen4(b *qwen4FFN, columns int) error {
 // and how many it has seen, since the pipeline was built.
 func (p *QwenPipeline) ExpertHits() (hits, picks int) {
 	return p.q4.picked - p.q4.fetched, p.q4.picked
+}
+
+// Qwen4Times is how long passes have spent on the card and on the host's
+// side of the expert cache.
+func (p *QwenPipeline) Qwen4Times() (card, host time.Duration) {
+	if os.Getenv("GOLEM_QWEN4_VERBOSE") != "" {
+		fmt.Fprintf(os.Stderr, "vk: qwen4 fetch: read+layout %v, copy %v, summed over goroutines\n",
+			time.Duration(p.q4.layoutNs.Load()), time.Duration(p.q4.copyNs.Load()))
+	}
+	return p.q4.runTime, p.q4.admitTime
 }
 
 // q4quantNormed is the set that turns the mixer's answer for a sublayer into
