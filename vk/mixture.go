@@ -1533,12 +1533,37 @@ func splitQ8_0(src []byte, rows, cols int) []byte {
 // nn.InParallel decides whether the work justifies a split, so a small matrix
 // still runs on the caller's goroutine and pays nothing for the question.
 func splitRows(src, dst []byte, rows, inStride, outStride int, row func(in, out []byte)) {
+	// A matrix of a few megabytes is laid out on the calling goroutine. The
+	// workers are one pool behind one lock, and Qwen4's expert cache lays out
+	// a dozen experts a token from as many goroutines at once: through the
+	// pool they took turns, and each turn left eight cores spinning after it.
+	if rows*outStride < splitSerialBytes {
+		for r := 0; r < rows; r++ {
+			row(src[r*inStride:(r+1)*inStride], dst[r*outStride:(r+1)*outStride])
+		}
+		return
+	}
 	nn.InParallel(rows, rows*outStride, func(start, end int) {
 		for r := start; r < end; r++ {
 			row(src[r*inStride:(r+1)*inStride], dst[r*outStride:(r+1)*outStride])
 		}
 	})
 }
+
+// packNibbles writes sixteen bytes of Q4_0 order from thirty-two bytes of
+// K-quant nibbles at shift: byte j is weight j's nibble low and weight
+// j+16's high. Eight bytes a step.
+func packNibbles(dst, q []byte, shift uint) {
+	const low = 0x0F0F0F0F0F0F0F0F
+	for j := 0; j < 16; j += 8 {
+		a := binary.LittleEndian.Uint64(q[j:])
+		b := binary.LittleEndian.Uint64(q[j+16:])
+		binary.LittleEndian.PutUint64(dst[j:], (a>>shift)&low|((b>>shift)&low)<<4)
+	}
+}
+
+// splitSerialBytes is the size under which splitRows does not ask the pool.
+const splitSerialBytes = 4 << 20
 
 // rowBytesQ4_K is what one row of that many inputs occupies once splitQ4_K has
 // had it: eighteen bytes to a block of thirty-two, which is the format's own.
@@ -1590,14 +1615,7 @@ func splitQ4_K(src []byte, rows, cols int) []byte {
 			qs := block[16:]
 			for i := 0; i < 8; i++ {
 				b := sb*8 + i
-				qSub := qs[(i/2)*32:]
-				shift := uint(4 * (i & 1))
-				pack := nibbles[b*16 : b*16+16]
-				for j := 0; j < 16; j++ {
-					lo := (qSub[j] >> shift) & 0xF
-					up := (qSub[j+16] >> shift) & 0xF
-					pack[j] = lo | up<<4
-				}
+				packNibbles(nibbles[b*16:b*16+16], qs[(i/2)*32:], uint(4*(i&1)))
 			}
 		}
 	})
@@ -1802,25 +1820,16 @@ func splitQ5_K(src []byte, rows, cols int) []byte {
 				binary.LittleEndian.PutUint16(out[4*b:], nn.Narrow(d1))
 				binary.LittleEndian.PutUint16(out[4*b+2:], nn.Narrow(m1))
 
-				qSub := qs[(i/2)*32:]
-				shift := uint(4 * (i & 1))
-				qhBit := uint8(1) << uint(i)
-
 				// Q4_0's order: byte j carries weight j low and weight j+16
 				// high, so that the staging can mask 0x0F0F0F0F and shift by
 				// four exactly as it does for a Q4_0 block.
+				packNibbles(nibbles[b*16:b*16+16], qs[(i/2)*32:], uint(4*(i&1)))
+				// Bit i of each of the thirty-two qh bytes, eight at a time:
+				// the multiply moves byte k's bit to bit k of the top byte.
 				var hi uint32
-				pack := nibbles[b*16 : b*16+16]
-				for j := 0; j < 16; j++ {
-					lo := (qSub[j] >> shift) & 0xF
-					up := (qSub[j+16] >> shift) & 0xF
-					pack[j] = lo | up<<4
-					if qh[j]&qhBit != 0 {
-						hi |= 1 << uint(j)
-					}
-					if qh[j+16]&qhBit != 0 {
-						hi |= 1 << uint(j+16)
-					}
+				for k := 0; k < 4; k++ {
+					x := binary.LittleEndian.Uint64(qh[8*k:])
+					hi |= uint32(((x>>uint(i))&0x0101010101010101)*0x0102040810204080>>56) << uint(8*k)
 				}
 				binary.LittleEndian.PutUint32(highs[4*b:], hi)
 			}

@@ -58,7 +58,13 @@ func (v *Vocab) encodeWord(m *merge.Merger, symbols []string, word string, out [
 
 	// One symbol per stand-in rune, which is one per byte of the original: the
 	// merges are over the alphabet, not over UTF-8.
-	for _, r := range encodeBytes(word) {
+	encoded := encodeBytes(word)
+	if v.wholeWord {
+		if id, ok := v.ID(encoded); ok {
+			return append(out, id), symbols
+		}
+	}
+	for _, r := range encoded {
 		symbols = append(symbols, string(r))
 	}
 

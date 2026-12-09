@@ -72,6 +72,10 @@ func (m Matrix) RowBytes() int {
 		return m.Cols / SuperBlock * q2_kBlockBytes
 	case Q3_K:
 		return m.Cols / SuperBlock * q3_kBlockBytes
+	case IQ4_NL:
+		return m.Cols / 32 * 18
+	case IQ4_XS:
+		return m.Cols / 256 * 136
 	case Q4_K:
 		return m.Cols / SuperBlock * q4_kBlockBytes
 	case Q5_K:
@@ -270,6 +274,14 @@ func (m Matrix) rows(b *Batch, ys [][]float32, start, end int) {
 			panic("nn: a Q3_K product wants QuantizeK on the batch before the section")
 		}
 		matVecQ3_KRows(m.Data, b, m.Cols, ys, start, end)
+	case IQ4_NL, IQ4_XS:
+		row := make([]float32, m.Cols)
+		for r := start; r < end; r++ {
+			m.Row(r, row)
+			for c := 0; c < b.Size; c++ {
+				ys[c][r] = DotF32(row, b.F[c])
+			}
+		}
 	case Q4_K:
 		matVecQ4_KRows(m.Data, b, m.Cols, ys, start, end)
 	case Q5_K:
@@ -362,6 +374,8 @@ func (m Matrix) Row(index int, out []float32) {
 		DequantizeQ2_K(row, m.Cols, out)
 	case Q3_K:
 		DequantizeQ3_K(row, m.Cols, out)
+	case IQ4_NL, IQ4_XS:
+		dequantIQ4(m.Quant, row, out[:m.Cols])
 	case Q4_K:
 		DequantizeQ4_K(row, m.Cols, out)
 	case H3G, H4G:

@@ -36,6 +36,8 @@ const (
 	// H4G is the same at four bits a weight: 128 weights in 67 bytes, T4G's
 	// size.
 	H4G
+	IQ4_NL
+	IQ4_XS
 )
 
 // Golem says the format is one of golem's own — a matrix stored as A·(q ⊙ W),
@@ -69,6 +71,10 @@ func (q Quant) String() string {
 		return "Q2_K"
 	case Q3_K:
 		return "Q3_K"
+	case IQ4_NL:
+		return "IQ4_NL"
+	case IQ4_XS:
+		return "IQ4_XS"
 	case Q4_K:
 		return "Q4_K"
 	case Q5_K:
@@ -106,6 +112,10 @@ func QuantOf(dtype string) (Quant, bool) {
 		return Q2_K, true
 	case "Q3_K":
 		return Q3_K, true
+	case "IQ4_NL":
+		return IQ4_NL, true
+	case "IQ4_XS":
+		return IQ4_XS, true
 	case "Q4_K":
 		return Q4_K, true
 	case "Q5_K":

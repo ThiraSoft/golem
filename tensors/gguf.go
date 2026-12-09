@@ -8,6 +8,7 @@ package tensors
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"github.com/ThiraSoft/golem/internal/pairbook"
 	"math"
@@ -40,6 +41,7 @@ type GGUF struct {
 	Meta    map[string]any
 	Tensors map[string]Tensor
 
+	parts      []*mapping
 	m          *mapping
 	dataOffset int
 }
@@ -246,6 +248,8 @@ var ggmlTypes = map[uint32]string{
 	12: "Q4_K",
 	13: "Q5_K",
 	14: "Q6_K",
+	20: "IQ4_NL",
+	23: "IQ4_XS",
 	30: "BF16",
 	// golem's own, which llama.cpp will not recognise and is not meant to.
 	golemH3G: "H3G",
@@ -414,6 +418,8 @@ var blockGeometry = map[string][2]int{
 	"Q8_0":   {32, 34},   // one fp16 scale, then 32 signed bytes
 	"Q2_K":   {256, 84},  // 16 packed scale-and-minimum bytes, two-bit quants, 2 fp16
 	"Q3_K":   {256, 110}, // hmask, two-bit quants, twelve packed scales, one fp16
+	"IQ4_NL": {32, 18},
+	"IQ4_XS": {256, 136},
 	"Q4_K":   {256, 144}, // 2 fp16 (d, dmin) + 12 scales + 128 nibbles
 	"Q5_K":   {256, 176}, // 2 fp16 (d, dmin) + 12 scales + 32 high bits + 128 nibbles
 	"Q6_K":   {256, 210}, // 128 low nibbles, 64 high pairs, 16 scales, one fp16
@@ -525,4 +531,10 @@ func (g *GGUF) Get(name string) (Tensor, error) {
 }
 
 // Close releases the mapping. Tensor views must not be used afterwards.
-func (g *GGUF) Close() error { return g.m.Close() }
+func (g *GGUF) Close() error {
+	err := g.m.Close()
+	for _, part := range g.parts {
+		err = errors.Join(err, part.Close())
+	}
+	return err
+}

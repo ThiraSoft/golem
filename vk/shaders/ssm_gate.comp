@@ -20,6 +20,7 @@ layout(std430, binding = 2) readonly  buffer SSMNorm { float ssmNorm[]; };
 layout(push_constant) uniform Push {
     uint inner;   // the stride of a column, and the head's rows times the heads
     float eps;
+    uint sigmoid; // Qwen4's gate is sigmoid(z), Qwen3.8's z*sigmoid(z)
 } p;
 
 const uint LANES = 32u;
@@ -42,6 +43,7 @@ void main() {
     [[unroll]] for (uint r = 0u; r < PER; r++) {
         uint i = r * LANES + lane;
         float z = gateZ[base + i];
-        y[base + i] = v[r] * inv * ssmNorm[i] * (z / (1.0 + exp(-z)));
+        float g = (p.sigmoid != 0u ? 1.0 : z) / (1.0 + exp(-z));
+        y[base + i] = v[r] * inv * ssmNorm[i] * g;
     }
 }

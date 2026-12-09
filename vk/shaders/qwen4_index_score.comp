@@ -1,0 +1,89 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+
+// Qwen4's indexer scores: for each column of a group and each complete pool
+// before it, the sum over four query heads of relu(query . pooled key).
+//
+// A thread owns one pool and scores it against CTILE columns whose queries
+// sit in shared memory, so a pooled key is read once for the tile. A column
+// that still sees every pool (512 or fewer complete ones) is dense and scores
+// nothing: the attention reads it whole.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer Proj   { float proj[];   }; // [cols][640], queries at 128
+layout(std430, binding = 1) readonly  buffer Pooled { uvec4 pooled[]; }; // [slots][maxPools][16]
+layout(std430, binding = 2) writeonly buffer Scores { float scores[]; }; // [group][maxPools]
+layout(std430, binding = 3) readonly  buffer Pos    { uint  posv[];   };
+layout(std430, binding = 4) readonly  buffer Slots  { uint  slotv[];  };
+
+layout(push_constant) uniform Push {
+    uint maxPools;
+    uint first;    // the group's first column in the pass
+    uint columns;  // the group's columns
+    uint topK;     // pools an attention keeps, 512
+} p;
+
+#define CTILE 8u
+const uint ROW = 640u;
+
+shared float qs[CTILE * 512u];
+
+void main() {
+    uint t     = gl_LocalInvocationID.x;
+    uint pool  = gl_WorkGroupID.x * 256u + t;
+    uint c0    = gl_WorkGroupID.y * CTILE;
+
+    uint n[CTILE];
+    uint nMax = 0u;
+    [[unroll]] for (uint c = 0u; c < CTILE; c++) {
+        uint col = c0 + c;
+        n[c] = 0u;
+        if (col < p.columns) {
+            uint pools = (posv[p.first + col] + 1u) / 4u;
+            if (pools > p.topK) n[c] = pools;
+        }
+        nMax = max(nMax, n[c]);
+    }
+    if (gl_WorkGroupID.x * 256u >= nMax) return;
+
+    for (uint i = t; i < CTILE * 512u; i += 256u) {
+        uint c = i / 512u, col = c0 + c;
+        qs[i] = (col < p.columns) ? proj[(p.first + col) * ROW + 128u + i % 512u] : 0.0;
+    }
+    barrier();
+
+    if (pool >= nMax) return;
+    float acc[CTILE * 4u];
+    [[unroll]] for (uint i = 0u; i < CTILE * 4u; i++) acc[i] = 0.0;
+    // The columns of a tile are one conversation unless a batch puts two
+    // side by side; the first column's key is read once and shared, another
+    // conversation's is read for its own column.
+    uint slot0 = slotv[p.first + c0];
+    uint slots[CTILE];
+    [[unroll]] for (uint c = 0u; c < CTILE; c++) {
+        slots[c] = (c0 + c < p.columns) ? slotv[p.first + c0 + c] : slot0;
+    }
+    for (uint j = 0u; j < 16u; j++) {
+        uvec4 w0 = pooled[(slot0 * p.maxPools + pool) * 16u + j];
+        [[unroll]] for (uint c = 0u; c < CTILE; c++) {
+            if (pool >= n[c]) continue;
+            uvec4 w = (slots[c] == slot0) ? w0 : pooled[(slots[c] * p.maxPools + pool) * 16u + j];
+            vec2 a = unpackHalf2x16(w.x), b = unpackHalf2x16(w.y);
+            vec2 e = unpackHalf2x16(w.z), f = unpackHalf2x16(w.w);
+            [[unroll]] for (uint h = 0u; h < 4u; h++) {
+                uint q = c * 512u + h * 128u + j * 8u;
+                acc[c * 4u + h] += a.x * qs[q] + a.y * qs[q + 1u] + b.x * qs[q + 2u] + b.y * qs[q + 3u]
+                                 + e.x * qs[q + 4u] + e.y * qs[q + 5u] + f.x * qs[q + 6u] + f.y * qs[q + 7u];
+            }
+        }
+    }
+    [[unroll]] for (uint c = 0u; c < CTILE; c++) {
+        if (pool >= n[c]) continue;
+        float s = 0.0;
+        for (uint h = 0u; h < 4u; h++) s += max(acc[c * 4u + h], 0.0);
+        // Positive or exactly +0, so the select can order the bits as integers.
+        if (!(s > 0.0)) s = 0.0;
+        scores[(c0 + c) * p.maxPools + pool] = s;
+    }
+}

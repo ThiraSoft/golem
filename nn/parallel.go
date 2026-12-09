@@ -24,16 +24,38 @@ package nn
 // at once rather than spin.
 
 import (
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
-// spinRounds is how long a worker waits before blocking, counted in idle
-// iterations: a few milliseconds, which is longer than the gap between two
-// sections of a token and short enough that a process left alone stops burning
-// a core almost at once.
-const spinRounds = 200000
+// spinDefault reads GOLEM_SPIN_US, for measuring; otherwise it is half a
+// millisecond. Measured 2026-12-09, gemma-4-E2B Q4_0, 128 tokens, medians of
+// four interleaved runs: on the processor 12.56 t/s at the old 56 ms, 12.61
+// at 500 us, 12.64 at 100 us, 12.61 at none; on the card, 1024 tokens, 147
+// t/s throughout and 9 s of processor time against 5.
+func spinDefault() time.Duration {
+	if v, err := time.ParseDuration(os.Getenv("GOLEM_SPIN_US") + "us"); err == nil && v >= 0 {
+		return v
+	}
+	return 500 * time.Microsecond
+}
+
+// spinFor is how long a worker waits on the counter before blocking: longer
+// than the gap between two sections of a token on the processor, and short
+// enough that a process whose sections are far apart (a model on the card,
+// whose host work comes between two dispatches) does not hold every core
+// through the card's turn.
+//
+// It used to be two hundred thousand turns, meant as a few milliseconds. A
+// turn is eight PAUSE instructions, which on an i7-9700K is some 140 cycles
+// each: the two hundred thousand turns were 56 ms, so a worker spun through
+// any wait shorter than that, and a card-bound model kept seven cores busy
+// doing nothing. A time is what the comment meant and what the machine cannot
+// stretch.
+var spinFor = spinDefault()
 
 // yieldEvery is how many turns of a wait go by between two visits to the
 // scheduler.
@@ -96,9 +118,10 @@ func (w *workers) serve(index int) {
 	last := uint64(0)
 	for {
 		spins := 0
+		since := time.Now()
 		for w.sequence.Load() == last {
 			spins++
-			if spins > spinRounds || !w.spin.Load() {
+			if !w.spin.Load() || (spins%yieldEvery == 0 && time.Since(since) > spinFor) {
 				w.sleeping[index].Store(true)
 				// The section may have been published between the test and the
 				// flag; look again before actually blocking.
@@ -109,6 +132,7 @@ func (w *workers) serve(index int) {
 				<-w.wake[index]
 				w.sleeping[index].Store(false)
 				spins = 0
+				since = time.Now()
 			}
 			// A bare spin, not a yield, most of the time: the workers are as
 			// many as the cores. But not only a spin: see yieldEvery.

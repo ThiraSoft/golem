@@ -28,6 +28,7 @@ type BlockConfig struct {
 	OutDim   int // 6144 for 27B
 
 	// SSM / Mamba parameters (blocks where Type == BlockSSM)
+	SigmoidGate     bool
 	SSMConvKernel   int // 4
 	SSMInnerSize    int // 6144
 	SSMStateSize    int // 128

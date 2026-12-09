@@ -23,7 +23,9 @@ func ForwardSSMToken(
 	// gate = bw.AttnGate * x -> [6144] (Gate Z)
 	// alpha = bw.SSMAlpha * x -> [48]
 	// beta = bw.SSMBeta * x -> [48]
-	qkv := scratch.qkv[:10240]
+	keyWidth := bc.SSMGroupCount * bc.SSMStateSize
+	convDim := 2*keyWidth + bc.SSMInnerSize
+	qkv := scratch.qkv[:convDim]
 	gateZ := scratch.gate[:bc.SSMInnerSize]
 	nn.MatVecs([]nn.Matrix{bw.QKV, bw.AttnGate}, scratch.batchX, [][]float32{qkv, gateZ})
 
@@ -51,8 +53,7 @@ func ForwardSSMToken(
 	}
 
 	// 3. Causal 1D Convolution over qkv [10240] with kernel 4:
-	convOut := scratch.convOut[:10240]
-	convDim := 10240
+	convOut := scratch.convOut[:convDim]
 	kernel := bc.SSMConvKernel
 
 	// The GGUF kernel is [conv_kernel, channels] with the kernel contiguous:
@@ -76,9 +77,9 @@ func ForwardSSMToken(
 	// Q: [0 : 2048] (16 heads x 128)
 	// K: [2048 : 4096] (16 heads x 128)
 	// V: [4096 : 10240] (48 heads x 128)
-	qChannels := convOut[0:2048]
-	kChannels := convOut[2048:4096]
-	vChannels := convOut[4096:10240]
+	qChannels := convOut[:keyWidth]
+	kChannels := convOut[keyWidth : 2*keyWidth]
+	vChannels := convOut[2*keyWidth:]
 
 	// 5. L2 Normalization on Q and K heads:
 	numKHeads := bc.SSMGroupCount // 16
@@ -143,7 +144,13 @@ func ForwardSSMToken(
 	}
 
 	// Gate with SiLU(gateZ)
-	nn.SiLUGGMLRange(gateZ, 0, bc.SSMInnerSize)
+	if bc.SigmoidGate {
+		for i, v := range gateZ {
+			gateZ[i] = float32(1 / (1 + math.Exp(-float64(v))))
+		}
+	} else {
+		nn.SiLUGGMLRange(gateZ, 0, bc.SSMInnerSize)
+	}
 	for i := 0; i < bc.SSMInnerSize; i++ {
 		ySSM[i] *= gateZ[i]
 	}
