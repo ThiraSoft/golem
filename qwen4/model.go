@@ -19,7 +19,7 @@ type Model struct {
 	file            *tensors.GGUF
 	device          *vk.Device
 	gpuHead         *vk.QuantHead
-	gpuExperts      *vk.Qwen4Experts
+	pipe            *vk.QwenPipeline
 	cfg             qwen35.Config
 	blocks          []block
 	embedding, head nn.Matrix
@@ -149,6 +149,9 @@ func New(g *tensors.GGUF, context int) (*Model, error) {
 	return m, m.SetSlots(1)
 }
 func (m *Model) SetSlots(n int) error {
+	if m.pipe != nil {
+		return fmt.Errorf("qwen4: the slots are set before the card is")
+	}
 	if n <= 0 || n > m.total {
 		return fmt.Errorf("qwen4: invalid slot count %d", n)
 	}
@@ -208,6 +211,9 @@ func (m *Model) step(id int32, s *sequence, pos int) []float32 {
 	return x
 }
 func (m *Model) ForwardBatch(ids []int32, pos int) [][]float32 {
+	if m.pipe != nil {
+		return m.forwardCard(ids, m.active, pos)
+	}
 	out := make([][]float32, len(ids))
 	for j, id := range ids {
 		out[j] = m.step(id, &m.slots[m.active], pos+j)
@@ -216,6 +222,12 @@ func (m *Model) ForwardBatch(ids []int32, pos int) [][]float32 {
 }
 func (m *Model) ForwardSlots(ids []int32, slots, positions []int) [][]float32 {
 	out := make([][]float32, len(ids))
+	if m.pipe != nil {
+		for j, id := range ids {
+			out[j] = m.forwardCard([]int32{id}, slots[j], positions[j])[0]
+		}
+		return out
+	}
 	for j, id := range ids {
 		out[j] = m.step(id, &m.slots[slots[j]], positions[j])
 	}

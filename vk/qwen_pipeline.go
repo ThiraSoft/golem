@@ -467,6 +467,16 @@ type QwenShape struct {
 	// used by Prism ML Bonsai models before ternary weight projections. Nil
 	// for any non-Prism model.
 	Rotation *QwenRotation
+
+	// SigmoidGate gates the delta net's output by sigmoid(z) rather than
+	// z*sigmoid(z). Qwen4's delta net is Qwen3.8's with that one difference.
+	SigmoidGate bool
+
+	// Qwen4 is the rest of what Qwen4 differs by, and nil for Qwen3.8:
+	// hyper-connections in place of the norms, a mixture of experts in place
+	// of the dense feed forward, and a per-layer embedding at one block.
+	// vk/qwen4_pipeline.go is all of it.
+	Qwen4 *Qwen4Shape
 }
 
 // QwenRotation holds the sign vectors and gather permutation used by Prism
@@ -873,6 +883,9 @@ type QwenPipeline struct {
 	slot int
 
 	owned []*Buffer
+
+	// q4 is Qwen4's half of the pipeline; see vk/qwen4_pipeline.go.
+	q4 *qwen4State
 }
 
 // wideProduct is the pipeline that reads a projection arriving in the model's
@@ -1143,6 +1156,12 @@ func NewQwenPipeline(d *Device, shape QwenShape) (*QwenPipeline, error) {
 			}
 		}
 		if p.setRotAttnOut, err = p.rotPipes.Bind(p.attnOut, p.rotMix, p.attnOutQ, p.attnOutS); err != nil {
+			return nil, err
+		}
+	}
+	if shape.Qwen4 != nil {
+		if p.q4, err = p.newQwen4(); err != nil {
+			p.Close()
 			return nil, err
 		}
 	}
@@ -1736,6 +1755,16 @@ func QwenScratchBytes(s QwenShape, width int) uint64 {
 }
 
 func (p *QwenPipeline) forward(xs [][]float32, at []QwenPlace, slots []int, speculative bool) ([][]float32, error) {
+	runs, err := p.stagePass(xs, at, slots)
+	if err != nil {
+		return nil, err
+	}
+	return p.runPass(runs, len(xs), speculative)
+}
+
+// stagePass writes a pass's columns, places and slots into their host-side
+// buffers, and answers the runs of consecutive columns of one conversation.
+func (p *QwenPipeline) stagePass(xs [][]float32, at []QwenPlace, slots []int) ([]span, error) {
 	s := p.shape
 	columns := len(xs)
 	if columns == 0 || columns > s.width() {
@@ -1789,7 +1818,12 @@ func (p *QwenPipeline) forward(xs [][]float32, at []QwenPlace, slots []int, spec
 		}
 		seen[col[run.first]] = true
 	}
+	return runs, nil
+}
 
+// runPass records (once) and runs a staged pass, and answers its output.
+func (p *QwenPipeline) runPass(runs []span, columns int, speculative bool) ([][]float32, error) {
+	s := p.shape
 	snapAt := int(noSnapshot)
 	key := shapeKey(runs)
 	if speculative {
@@ -1846,6 +1880,10 @@ const noSnapshot = ^uint32(0)
 // the same sequence can be compiled once and replayed, which is what tells a
 // recording's cost apart from the card's.
 func (p *QwenPipeline) record(r *Recorder, runs []span, snapAt int) {
+	if p.q4 != nil {
+		p.recordQwen4(r, runs, snapAt)
+		return
+	}
 	s := p.shape
 	columns := 0
 	for _, run := range runs {
@@ -2413,7 +2451,7 @@ func (p *QwenPipeline) recordSSMState(r *Recorder, b *qwenSSMBlock, runs []span,
 	r.Barrier()
 	p.tl.Stamp(r, "ssm scan")
 
-	gateNorm := ssmGatePush{Inner: uint32(s.Inner), Eps: s.Eps}
+	gateNorm := ssmGatePush{Inner: uint32(s.Inner), Eps: s.Eps, Sigmoid: b2u(s.SigmoidGate)}
 	r.DispatchColumns(b.setNormGate, uint32(s.Rank), uint32(columns), unsafe.Pointer(&gateNorm))
 	r.Barrier()
 	p.tl.Stamp(r, "ssm gate")
@@ -2631,6 +2669,10 @@ func (p *QwenPipeline) ResetState() error {
 }
 
 func (p *QwenPipeline) Close() {
+	if p.q4 != nil {
+		p.q4.close()
+		p.q4 = nil
+	}
 	for _, prog := range p.pass {
 		prog.Close()
 	}

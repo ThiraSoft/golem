@@ -59,16 +59,7 @@ func (m *Model) ffn(layer int, x []float32) []float32 {
 	sum := make([]float32, 2048)
 	for k, id := range ids {
 		e := b.experts[id]
-		var y []float32
-		if m.gpuExperts != nil {
-			y = make([]float32, len(x))
-			if err := m.gpuExperts.Forward(layer*len(b.experts)+int(id), e.gate, e.up, e.down, x, y); err != nil {
-				panic(err)
-			}
-		} else {
-			y = e.forward(x)
-		}
-		nn.AxpyFull(sum, y, weights[k])
+		nn.AxpyFull(sum, e.forward(x), weights[k])
 	}
 	nn.AxpyFull(sum, b.shared.forward(x), sigmoid(project(b.sharedGate, x)[0]))
 	return sum

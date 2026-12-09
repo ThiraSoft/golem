@@ -35,6 +35,9 @@ type ssmQKNormPush struct {
 type ssmGatePush struct {
 	Inner uint32
 	Eps   float32
+	// Sigmoid gates the output by sigmoid(z) where Qwen3.8 takes silu(z):
+	// Qwen4's delta net differs from Qwen3.8's by that one function.
+	Sigmoid uint32
 }
 
 type ssmConvPush struct {

@@ -1,0 +1,1090 @@
+package vk
+
+// Qwen4 on the card: the Qwen3.8 pipeline with three things changed.
+//
+// The delta nets and the gated attentions are Qwen3.8's at a narrower shape,
+// and they run through the same recordSSM and recordAttn. What differs is
+// around them:
+//
+//   - **The residual is four streams.** There is no norm before a sublayer:
+//     a hyper-connection mixer reads the four streams, writes the one vector
+//     the sublayer takes, and a weight a stream for putting the answer back.
+//     shaders/qwen4_hc.comp does the elementwise half; the two low-rank
+//     projections are ordinary quantized mat-vecs.
+//   - **The feed forward is a mixture**: 256 experts, eight a token, and one
+//     shared expert under a sigmoid gate of its own. The router and the pick
+//     are on the card (shaders/router_pick.comp, which fits 256), and the
+//     eight experts are read through vk/qwen4_routed.go's kernels.
+//   - **A per-layer embedding joins at block 1**: hashed n-gram rows the host
+//     gathers, projected and gated here (shaders/qwen4_ple.comp).
+//
+// qwen4/ is the processor's copy of every step and the reference for this one.
+
+import (
+	_ "embed"
+	"fmt"
+	"os"
+	"strconv"
+	"unsafe"
+
+	"github.com/ThiraSoft/golem/nn"
+)
+
+//go:generate glslc -O --target-env=vulkan1.1 -fshader-stage=compute shaders/qwen4_hc.comp -o shaders/qwen4_hc.spv
+//go:generate glslc -O --target-env=vulkan1.1 -fshader-stage=compute shaders/qwen4_ple.comp -o shaders/qwen4_ple.spv
+//go:generate glslc -O --target-env=vulkan1.1 -fshader-stage=compute shaders/qwen4_moe_combine.comp -o shaders/qwen4_moe_combine.spv
+
+//go:embed shaders/qwen4_hc.spv
+var qwen4HCSPIRV []byte
+
+//go:embed shaders/qwen4_ple.spv
+var qwen4PLESPIRV []byte
+
+//go:embed shaders/qwen4_moe_combine.spv
+var qwen4CombineSPIRV []byte
+
+// Qwen4Shape is what Qwen4 adds to a QwenShape.
+type Qwen4Shape struct {
+	Streams   int // hyper-connection streams, 4
+	Rank      int // their low rank, 256
+	Experts   int // 256
+	Used      int // 8
+	ExpertFFN int // 512
+	SharedFFN int // 512
+	// PLEBlock is the block the per-layer embedding joins before, or -1.
+	PLEBlock int
+}
+
+// Qwen4Mixer is one hyper-connection mixer's weights: the per-stream gains,
+// the projection down to the low rank (plus one row a stream for the weights
+// the answer goes back with, except at the head) and the one back up.
+type Qwen4Mixer struct {
+	Gain     []float32
+	Down     []byte
+	DownQ    nn.Quant
+	DownRows int
+	Up       []byte
+	UpQ      nn.Quant
+}
+
+// Qwen4FFN is one block's mixture.
+type Qwen4FFN struct {
+	Router     []float32 // experts rows of dim
+	SharedGate []float32 // one row of dim
+	// The shared expert.
+	Gate, Up, Down    []byte
+	GateQ, UpQ, DownQ nn.Quant
+	// The routed stacks, every expert's rows one after another.
+	GateExps, UpExps, DownExps    []byte
+	GateExpsQ, UpExpsQ, DownExpsQ nn.Quant
+}
+
+// Qwen4PLE is the per-layer embedding's weights.
+type Qwen4PLE struct {
+	Key, Value                             []byte // BF16, Streams*dim and dim rows of dim
+	KeyNorm, QueryNorm, ConvNorm, ConvTaps []float32
+}
+
+type hcPush struct {
+	Mode     uint32
+	Columns  uint32
+	LoStride uint32
+	Eps      float32
+}
+
+type plePush struct {
+	Mode    uint32
+	Columns uint32
+	Ring    uint32
+	Eps     float32
+}
+
+type q4CombinePush struct {
+	Dim, Used, Columns uint32
+}
+
+type qwen4Mixer struct {
+	gain, down, up *Buffer
+	rows           int
+	setNorm        *Set
+	setDown        *Set
+	setUp          *Set
+}
+
+type qwen4FFN struct {
+	router, sgate        *Buffer
+	setRouter, setSGate  *Set
+	shGate, shUp, shDown *Buffer
+	setShGate, setShUp   *Set
+	setShDown            *Set
+	pools                [3]*Buffer // gate, up, down: the whole stacks, or a cache of slots
+	setGate, setUp       *Set
+	setDown              *Set
+	resident             bool
+
+	// A block whose stacks are not on the card keeps a cache of slots there
+	// instead, and the file's own bytes on the host: what a token wants and
+	// the cache does not hold is laid out and sent at the token.
+	src     [3]expertSource
+	setFill [3]*Set
+	where   []int   // expert to slot, or -1
+	holds   []int   // slot to expert, or -1
+	wanted  []int64 // when each slot was last wanted
+	clock   int64
+}
+
+// expertSource is one routed stack as the file holds it.
+type expertSource struct {
+	data       []byte
+	q          nn.Quant
+	rows, cols int // one expert's
+	fileBytes  int // one expert's, in the file
+	cardBytes  int // one expert's, laid out for the card
+}
+
+// layout is expert e's bytes in the card's form.
+func (e expertSource) layout(expert int) ([]byte, error) {
+	return routedLayout(e.q, e.data[expert*e.fileBytes:(expert+1)*e.fileBytes], e.rows, e.cols)
+}
+
+type qwen4State struct {
+	hc, ple, combine, bf16, pick *Pipeline
+	routed                       *routedProducts
+
+	// The four streams and the mixers' scratch.
+	hcX, hcNorm, hcNormQ, hcNormS *Buffer
+	hcLo, hcGate, hcInj           *Buffer
+	hcSmall, hcSmallQ, hcSmallS   *Buffer
+	setQuantNorm, setQuantSmall   *Set
+	setGateStep                   *Set
+	setMixAttn, setMixFFN         *Set
+	setMixHead                    *Set
+	setCombineMix, setCombineFFN  *Set
+	setExpand                     *Set
+	setQuantFFN                   *Set
+	setQuantNormed                *Set
+
+	attnMix, ffnMix []*qwen4Mixer
+	head            *qwen4Mixer
+	ffn             []*qwen4FFN
+
+	// The mixture's scratch.
+	logits, sgLogit, ids, cw, dscale *Buffer
+	gOut, uOut, act, actQ, actS      *Buffer
+	down                             *Buffer
+	shG, shU, shAct, shActQ, shActS  *Buffer
+	shOut                            *Buffer
+	setPick, setAct, setShAct        *Set
+	setCombine                       *Set
+
+	// The per-layer embedding.
+	pleIn, pleEmb, pleKey, pleKeyN, pleQueryN *Buffer
+	pleValue, pleGated, pleHist               *Buffer
+	pleKeyW, pleValueW                        *Buffer
+	pleKeyNorm, pleQueryNorm                  *Buffer
+	pleConvNorm, pleConvW                     *Buffer
+	setPLEKey, setPLEValue                    *Set
+	setPLEKeyNorm, setPLEQueryNorm            *Set
+	setPLE                                    *Set
+	ring                                      int
+	hasPLE                                    bool
+
+	isSSM []bool
+
+	// The expert cache. Blocks are resident in order until the plan's count,
+	// and every later block gets slots of its own.
+	planned         bool
+	residentBlocks  int
+	slots           int
+	fill            *Pipeline
+	staging         [3]*Buffer // the misses of one block, laid out
+	fills           *Buffer    // a count, then (staging index, slot) pairs
+	slotIDs         *Buffer    // the picks as slots, host side
+	idsBack         *Buffer    // the picks as experts, read back
+	maxFetch        int
+	fetched, picked int
+}
+
+func (q *qwen4State) close() {
+	for _, pipe := range []*Pipeline{q.hc, q.ple, q.combine, q.bf16, q.pick, q.fill} {
+		if pipe != nil {
+			pipe.Close()
+		}
+	}
+	if q.routed != nil {
+		q.routed.Close()
+	}
+}
+
+func (p *QwenPipeline) newQwen4() (*qwen4State, error) {
+	s := p.shape
+	g := s.Qwen4
+	if s.Dim != 2048 || g.Streams != 4 || g.Rank != 256 {
+		return nil, fmt.Errorf("vk: the Qwen4 kernels are written for a width of 2048, four streams and a rank of 256, given %d, %d and %d", s.Dim, g.Streams, g.Rank)
+	}
+	if g.Experts > 256 || g.Used > 32 {
+		return nil, fmt.Errorf("vk: the router picks up to 32 of up to 256 experts, given %d of %d", g.Used, g.Experts)
+	}
+	q := &qwen4State{routed: newRoutedProducts(p.d)}
+	fail := func(err error) (*qwen4State, error) {
+		q.close()
+		return nil, err
+	}
+	var err error
+	for _, b := range []struct {
+		into  **Pipeline
+		spirv []byte
+		binds int
+		push  uintptr
+	}{
+		{&q.hc, qwen4HCSPIRV, 8, unsafe.Sizeof(hcPush{})},
+		{&q.ple, qwen4PLESPIRV, 10, unsafe.Sizeof(plePush{})},
+		{&q.combine, qwen4CombineSPIRV, 5, unsafe.Sizeof(q4CombinePush{})},
+		{&q.bf16, matvecBF16SPIRV, 3, unsafe.Sizeof(matvecKPush{})},
+		{&q.pick, routerPickSPIRV, 4, unsafe.Sizeof(routerPush{})},
+	} {
+		if *b.into, err = p.d.NewPipeline(b.spirv, b.binds, uint32(b.push)); err != nil {
+			return fail(err)
+		}
+	}
+	for _, w := range []struct {
+		columns int
+		spirv   []byte
+	}{{2, matvecBF16_2SPIRV}, {4, matvecBF16_4SPIRV}, {8, matvecBF16_8SPIRV}, {16, matvecBF16_16SPIRV}} {
+		if err := q.bf16.Wide(w.columns, w.spirv); err != nil {
+			return fail(err)
+		}
+	}
+
+	wide := s.width()
+	dim := s.Dim
+	hcw := dim * g.Streams
+	sizes := []struct {
+		into  **Buffer
+		bytes int
+	}{
+		{&q.hcX, hcw * wide * 4}, {&q.hcNorm, hcw * wide * 4},
+		{&q.hcNormQ, hcw * wide}, {&q.hcNormS, 2 * hcw / quantBlock * wide * 4},
+		{&q.hcLo, (g.Rank + g.Streams) * wide * 4}, {&q.hcGate, hcw * wide * 4},
+		{&q.hcInj, g.Streams * wide * 4},
+		{&q.hcSmall, g.Rank * wide * 4}, {&q.hcSmallQ, g.Rank * wide}, {&q.hcSmallS, 2 * g.Rank / quantBlock * wide * 4},
+		{&q.logits, g.Experts * wide * 4}, {&q.sgLogit, wide * 4},
+		{&q.ids, g.Used * wide * 4}, {&q.cw, g.Used * wide * 4},
+		{&q.gOut, g.Used * g.ExpertFFN * wide * 4}, {&q.uOut, g.Used * g.ExpertFFN * wide * 4},
+		{&q.act, g.Used * g.ExpertFFN * wide * 4}, {&q.actQ, g.Used * g.ExpertFFN * wide},
+		{&q.actS, 2 * g.Used * g.ExpertFFN / quantBlock * wide * 4},
+		{&q.down, g.Used * dim * wide * 4},
+		{&q.shG, g.SharedFFN * wide * 4}, {&q.shU, g.SharedFFN * wide * 4},
+		{&q.shAct, g.SharedFFN * wide * 4}, {&q.shActQ, g.SharedFFN * wide},
+		{&q.shActS, 2 * g.SharedFFN / quantBlock * wide * 4},
+		{&q.shOut, dim * wide * 4},
+	}
+	for _, l := range sizes {
+		if *l.into, err = p.local(l.bytes); err != nil {
+			return fail(err)
+		}
+	}
+	ones := make([]float32, g.Experts)
+	for i := range ones {
+		ones[i] = 1
+	}
+	if q.dscale, err = p.upload(asBytes(ones)); err != nil {
+		return fail(err)
+	}
+
+	hcSet := func(x, normed, y, gain *Buffer) (*Set, error) {
+		if gain == nil {
+			gain = p.none
+		}
+		return q.hc.NewSet([]*Buffer{x, normed, q.hcLo, q.hcGate, q.hcInj, y, gain, q.hcSmall})
+	}
+	for _, u := range []struct {
+		into **Set
+		y    *Buffer
+	}{
+		{&q.setMixAttn, p.normed}, {&q.setMixFFN, p.ffnNorm}, {&q.setMixHead, p.stage},
+		{&q.setCombineMix, p.mixOut}, {&q.setCombineFFN, p.ffnOut}, {&q.setExpand, p.xs},
+		{&q.setGateStep, p.none},
+	} {
+		if *u.into, err = hcSet(q.hcX, q.hcNorm, u.y, nil); err != nil {
+			return fail(err)
+		}
+	}
+	for _, u := range []struct {
+		into         **Set
+		src, aq, as_ *Buffer
+	}{
+		{&q.setQuantNorm, q.hcNorm, q.hcNormQ, q.hcNormS},
+		{&q.setQuantSmall, q.hcSmall, q.hcSmallQ, q.hcSmallS},
+	} {
+		if *u.into, err = p.pipeQuant.NewSet([]*Buffer{u.src, u.aq, u.as_}); err != nil {
+			return fail(err)
+		}
+	}
+	if q.setQuantFFN, err = p.pipeQuant.NewSet([]*Buffer{p.ffnNorm, p.ffnNormQ, p.ffnNormS}); err != nil {
+		return fail(err)
+	}
+	if q.setPick, err = q.pick.NewSet([]*Buffer{q.logits, q.dscale, q.ids, q.cw}); err != nil {
+		return fail(err)
+	}
+	if q.setAct, err = p.pipeSwiglu.NewSet([]*Buffer{q.gOut, q.uOut, q.act, q.actQ, q.actS}); err != nil {
+		return fail(err)
+	}
+	if q.setShAct, err = p.pipeSwiglu.NewSet([]*Buffer{q.shG, q.shU, q.shAct, q.shActQ, q.shActS}); err != nil {
+		return fail(err)
+	}
+	if q.setCombine, err = q.combine.NewSet([]*Buffer{q.down, q.cw, q.shOut, q.sgLogit, p.ffnOut}); err != nil {
+		return fail(err)
+	}
+	q.attnMix = make([]*qwen4Mixer, 0)
+	return q, nil
+}
+
+// uploadMixer puts one mixer on the card and binds its three steps.
+func (p *QwenPipeline) uploadMixer(m Qwen4Mixer) (*qwen4Mixer, error) {
+	s := p.shape
+	q := p.q4
+	hcw := s.Dim * s.Qwen4.Streams
+	if len(m.Gain) != hcw {
+		return nil, fmt.Errorf("vk: a mixer's gain is %d wide, the streams %d", len(m.Gain), hcw)
+	}
+	x := &qwen4Mixer{rows: m.DownRows}
+	var err error
+	if x.gain, err = p.upload(asBytes(m.Gain)); err != nil {
+		return nil, err
+	}
+	if x.setNorm, err = q.hc.NewSet([]*Buffer{q.hcX, q.hcNorm, q.hcLo, q.hcGate, q.hcInj, p.none, x.gain, q.hcSmall}); err != nil {
+		return nil, err
+	}
+	pipe, err := p.uploadInto(&x.down, m.Down, m.DownRows, hcw, m.DownQ)
+	if err != nil {
+		return nil, fmt.Errorf("vk: a mixer's down projection: %w", err)
+	}
+	if x.setDown, err = pipe.NewSet([]*Buffer{x.down, q.hcNormQ, q.hcNormS, q.hcLo}); err != nil {
+		return nil, err
+	}
+	if pipe, err = p.uploadInto(&x.up, m.Up, hcw, s.Qwen4.Rank, m.UpQ); err != nil {
+		return nil, fmt.Errorf("vk: a mixer's up projection: %w", err)
+	}
+	if x.setUp, err = pipe.NewSet([]*Buffer{x.up, q.hcSmallQ, q.hcSmallS, q.hcGate}); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// SetQwen4Layout names which blocks are delta nets, where Qwen3.8 has
+// SetNorms do it. Every block's mixers and mixture follow.
+func (p *QwenPipeline) SetQwen4Layout(isSSM []bool) {
+	p.isSSM = isSSM
+	q := p.q4
+	q.attnMix = make([]*qwen4Mixer, len(isSSM))
+	q.ffnMix = make([]*qwen4Mixer, len(isSSM))
+	q.ffn = make([]*qwen4FFN, len(isSSM))
+	// recordQwen4 walks the feed forwards by this, as record does.
+	p.ffnBlocks = make([]*qwenFFNBlock, len(isSSM))
+}
+
+// SetQwen4Mixers uploads block i's two mixers.
+func (p *QwenPipeline) SetQwen4Mixers(i int, attn, ffn Qwen4Mixer) error {
+	var err error
+	if p.q4.attnMix[i], err = p.uploadMixer(attn); err != nil {
+		return err
+	}
+	p.q4.ffnMix[i], err = p.uploadMixer(ffn)
+	return err
+}
+
+// SetQwen4Head uploads the mixer in front of the output projection.
+func (p *QwenPipeline) SetQwen4Head(m Qwen4Mixer) error {
+	var err error
+	p.q4.head, err = p.uploadMixer(m)
+	return err
+}
+
+// SetQwen4PLE uploads the per-layer embedding.
+func (p *QwenPipeline) SetQwen4PLE(w Qwen4PLE) error {
+	s := p.shape
+	q := p.q4
+	g := s.Qwen4
+	hcw := s.Dim * g.Streams
+	wide := s.width()
+	q.ring = wide + 16
+	var err error
+	if q.pleIn, err = p.d.Host(s.Dim*wide*4, bufferUsageStorage|bufferUsageTransferSrc); err != nil {
+		return err
+	}
+	p.owned = append(p.owned, q.pleIn)
+	for _, l := range []struct {
+		into  **Buffer
+		bytes int
+	}{
+		{&q.pleEmb, s.Dim * wide * 4}, {&q.pleKey, hcw * wide * 4}, {&q.pleKeyN, hcw * wide * 4},
+		{&q.pleQueryN, hcw * wide * 4}, {&q.pleValue, s.Dim * wide * 4}, {&q.pleGated, hcw * wide * 4},
+		{&q.pleHist, s.slots() * q.ring * hcw * 4},
+	} {
+		if *l.into, err = p.local(l.bytes); err != nil {
+			return err
+		}
+	}
+	for _, u := range []struct {
+		into **Buffer
+		data []byte
+	}{
+		{&q.pleKeyW, w.Key}, {&q.pleValueW, w.Value},
+		{&q.pleKeyNorm, asBytes(w.KeyNorm)}, {&q.pleQueryNorm, asBytes(w.QueryNorm)},
+		{&q.pleConvNorm, asBytes(w.ConvNorm)}, {&q.pleConvW, asBytes(w.ConvTaps)},
+	} {
+		if *u.into, err = p.upload(u.data); err != nil {
+			return err
+		}
+	}
+	if q.setPLEKey, err = q.bf16.NewSet([]*Buffer{q.pleKeyW, q.pleEmb, q.pleKey}); err != nil {
+		return err
+	}
+	if q.setPLEValue, err = q.bf16.NewSet([]*Buffer{q.pleValueW, q.pleEmb, q.pleValue}); err != nil {
+		return err
+	}
+	if q.setPLEKeyNorm, err = q.hc.NewSet([]*Buffer{q.pleKey, q.pleKeyN, q.hcLo, q.hcGate, q.hcInj, p.none, q.pleKeyNorm, q.hcSmall}); err != nil {
+		return err
+	}
+	if q.setPLEQueryNorm, err = q.hc.NewSet([]*Buffer{q.hcX, q.pleQueryN, q.hcLo, q.hcGate, q.hcInj, p.none, q.pleQueryNorm, q.hcSmall}); err != nil {
+		return err
+	}
+	if q.setPLE, err = q.ple.NewSet([]*Buffer{q.hcX, q.pleKeyN, q.pleQueryN, q.pleValue, q.pleGated,
+		q.pleHist, q.pleConvW, q.pleConvNorm, p.posBuf, p.slotBuf}); err != nil {
+		return err
+	}
+	q.hasPLE = true
+	return nil
+}
+
+// AddQwen4FFN uploads block i's mixture. The routed stacks go on the card
+// while it has room for them and stay in host memory after, which the
+// kernels read across the bus.
+func (p *QwenPipeline) AddQwen4FFN(i int, f Qwen4FFN) error {
+	s := p.shape
+	q := p.q4
+	g := s.Qwen4
+	b := &qwen4FFN{}
+	var err error
+	if b.router, err = p.upload(asBytes(f.Router)); err != nil {
+		return err
+	}
+	if b.sgate, err = p.upload(asBytes(f.SharedGate)); err != nil {
+		return err
+	}
+	if b.setRouter, err = p.pipeMatF32.NewSet([]*Buffer{b.router, p.ffnNorm, q.logits}); err != nil {
+		return err
+	}
+	if b.setSGate, err = p.pipeMatF32.NewSet([]*Buffer{b.sgate, p.ffnNorm, q.sgLogit}); err != nil {
+		return err
+	}
+	for _, u := range []struct {
+		into       **Buffer
+		set        **Set
+		xq, xs, y  *Buffer
+		data       []byte
+		rows, cols int
+		q          nn.Quant
+		name       string
+	}{
+		{&b.shGate, &b.setShGate, p.ffnNormQ, p.ffnNormS, q.shG, f.Gate, g.SharedFFN, s.Dim, f.GateQ, "gate"},
+		{&b.shUp, &b.setShUp, p.ffnNormQ, p.ffnNormS, q.shU, f.Up, g.SharedFFN, s.Dim, f.UpQ, "up"},
+		{&b.shDown, &b.setShDown, q.shActQ, q.shActS, q.shOut, f.Down, s.Dim, g.SharedFFN, f.DownQ, "down"},
+	} {
+		pipe, perr := p.uploadInto(u.into, u.data, u.rows, u.cols, u.q)
+		if perr != nil {
+			return fmt.Errorf("vk: block %d's shared %s: %w", i, u.name, perr)
+		}
+		if *u.set, err = pipe.NewSet([]*Buffer{*u.into, u.xq, u.xs, u.y}); err != nil {
+			return err
+		}
+	}
+
+	srcs := [3]expertSource{
+		{data: f.GateExps, q: f.GateExpsQ, rows: g.ExpertFFN, cols: s.Dim},
+		{data: f.UpExps, q: f.UpExpsQ, rows: g.ExpertFFN, cols: s.Dim},
+		{data: f.DownExps, q: f.DownExpsQ, rows: s.Dim, cols: g.ExpertFFN},
+	}
+	total := 0
+	for k := range srcs {
+		if len(srcs[k].data)%g.Experts != 0 {
+			return fmt.Errorf("vk: block %d's routed stack %d is %d bytes, not %d experts", i, k, len(srcs[k].data), g.Experts)
+		}
+		srcs[k].fileBytes = len(srcs[k].data) / g.Experts
+		one, err := srcs[k].layout(0)
+		if err != nil {
+			return fmt.Errorf("vk: block %d's routed stack %d: %w", i, k, err)
+		}
+		srcs[k].cardBytes = len(one)
+		total += srcs[k].cardBytes * g.Experts
+	}
+	if !q.planned {
+		if err := p.planQwen4Experts(total); err != nil {
+			return err
+		}
+	}
+	resident := 0
+	for _, o := range q.ffn {
+		if o != nil && o.resident {
+			resident++
+		}
+	}
+	b.resident = resident < q.residentBlocks
+	if os.Getenv("GOLEM_QWEN4_VERBOSE") != "" {
+		fmt.Fprintf(os.Stderr, "vk: qwen4 block %d stacks %d MiB, card free %d MiB, resident %v\n",
+			i, total>>20, p.d.DeviceLocalFree()>>20, b.resident)
+	}
+	for k, src := range srcs {
+		if b.resident {
+			layout, err := routedLayout(src.q, src.data, src.rows*g.Experts, src.cols)
+			if err != nil {
+				return fmt.Errorf("vk: block %d's routed stack %d: %w", i, k, err)
+			}
+			b.pools[k], err = p.upload(layout)
+			if err != nil {
+				return fmt.Errorf("vk: block %d's routed stack %d: %w", i, k, err)
+			}
+			continue
+		}
+		b.src[k] = src
+		if b.pools[k], err = p.local(src.cardBytes * q.slots); err != nil {
+			return fmt.Errorf("vk: block %d's cache %d: %w", i, k, err)
+		}
+		if b.setFill[k], err = q.fill.NewSet([]*Buffer{q.staging[k], b.pools[k], q.fills}); err != nil {
+			return err
+		}
+	}
+	if !b.resident {
+		b.where = make([]int, g.Experts)
+		for e := range b.where {
+			b.where[e] = -1
+		}
+		b.holds = make([]int, q.slots)
+		for k := range b.holds {
+			b.holds[k] = -1
+		}
+		b.wanted = make([]int64, q.slots)
+	}
+	for k, u := range []struct {
+		into  **Set
+		xq    *Buffer
+		xs    *Buffer
+		y     *Buffer
+		quant nn.Quant
+	}{
+		{&b.setGate, p.ffnNormQ, p.ffnNormS, q.gOut, f.GateExpsQ},
+		{&b.setUp, p.ffnNormQ, p.ffnNormS, q.uOut, f.UpExpsQ},
+		{&b.setDown, q.actQ, q.actS, q.down, f.DownExpsQ},
+	} {
+		pipe, perr := q.routed.get(u.quant)
+		if perr != nil {
+			return fmt.Errorf("vk: block %d: %w", i, perr)
+		}
+		if *u.into, err = pipe.NewSet([]*Buffer{b.pools[k], u.xq, u.xs, u.y, q.ids}); err != nil {
+			return err
+		}
+	}
+	q.ffn[i] = b
+	return nil
+}
+
+// planQwen4Experts decides how many blocks keep their whole stacks on the
+// card and how many slots every other block's cache gets, from one block's
+// stacks in bytes and what the card has free.
+//
+// A resident block costs nothing a token; a cached one costs a round trip to
+// the host, for the host to see what the router picked and send what the
+// cache lacks. So the plan is as many resident blocks as leave the rest a
+// cache of `want` slots each, and GOLEM_QWEN4_SLOTS and GOLEM_QWEN4_RESIDENT
+// override either side.
+func (p *QwenPipeline) planQwen4Experts(block int) error {
+	s := p.shape
+	q := p.q4
+	g := s.Qwen4
+	blocks := len(p.isSSM)
+	// The largest block's, as a margin for the others: the stacks vary
+	// between formats by a fifth.
+	block = block * 5 / 4
+	expert := block / g.Experts
+	const margin = 1 << 30
+	free := int(p.d.DeviceLocalFree()) - margin
+	want := 96
+	if v := envInt("GOLEM_QWEN4_SLOTS"); v > 0 {
+		want = min(v, g.Experts)
+	}
+	slotBytes := want * expert
+	resident := 0
+	if free > blocks*slotBytes {
+		resident = min(blocks, (free-blocks*slotBytes)/(block-slotBytes))
+	}
+	if v, ok := envSet("GOLEM_QWEN4_RESIDENT"); ok {
+		resident = min(max(v, 0), blocks)
+	}
+	slots := want
+	if rest := blocks - resident; rest > 0 && free > resident*block {
+		slots = min(g.Experts, (free-resident*block)/rest/expert)
+	}
+	if blocks > resident && slots < g.Used {
+		return fmt.Errorf("vk: the card has room for %d expert slots a block, and a token wants %d", slots, g.Used)
+	}
+	q.planned, q.residentBlocks, q.slots = true, resident, slots
+	// The staging holds every miss of one block for the widest pass the
+	// cache can serve: a pass may not want more experts than it has slots.
+	q.maxFetch = min(slots, g.Used*s.width())
+	var err error
+	if q.fill, err = p.d.NewPipeline(moeFillSPIRV, 3, uint32(unsafe.Sizeof(fillPush{}))); err != nil {
+		return err
+	}
+	if blocks > resident {
+		// One expert's largest form of each of the three, in the file's
+		// formats: Q6_K's down is the widest of what this model stores.
+		for k := range q.staging {
+			if q.staging[k], err = p.d.Host(q.maxFetch*expert, bufferUsageStorage); err != nil {
+				return err
+			}
+			p.owned = append(p.owned, q.staging[k])
+		}
+	} else {
+		for k := range q.staging {
+			q.staging[k] = p.none
+		}
+	}
+	if q.fills, err = p.d.Host((1+2*q.maxFetch)*4, bufferUsageStorage); err != nil {
+		return err
+	}
+	if q.slotIDs, err = p.d.Host(g.Used*s.width()*4, bufferUsageStorage|bufferUsageTransferSrc); err != nil {
+		return err
+	}
+	if q.idsBack, err = p.d.Readback(g.Used*s.width()*4, bufferUsageStorage); err != nil {
+		return err
+	}
+	p.owned = append(p.owned, q.fills, q.slotIDs, q.idsBack)
+	if os.Getenv("GOLEM_QWEN4_VERBOSE") != "" {
+		fmt.Fprintf(os.Stderr, "vk: qwen4 plan: %d resident blocks, %d slots for each of the other %d\n", resident, slots, blocks-resident)
+	}
+	return nil
+}
+
+// CacheWidth is the widest pass the expert cache can serve: a pass's picks
+// must all fit in a block's slots at once.
+func (p *QwenPipeline) CacheWidth() int {
+	q := p.q4
+	if q == nil || q.residentBlocks >= len(p.isSSM) {
+		return p.shape.width()
+	}
+	return max(1, min(p.shape.width(), q.slots/p.shape.Qwen4.Used))
+}
+
+func envInt(name string) int {
+	v, _ := envSet(name)
+	return v
+}
+
+func envSet(name string) (int, bool) {
+	v, ok := os.LookupEnv(name)
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// ResidentExperts is how many blocks keep their routed stacks on the card.
+func (p *QwenPipeline) ResidentExperts() int {
+	n := 0
+	for _, f := range p.q4.ffn {
+		if f != nil && f.resident {
+			n++
+		}
+	}
+	return n
+}
+
+// ForwardQwen4 is ForwardSlots with the per-layer embedding's rows beside the
+// token embeddings: ples[c] is column c's gathered n-gram vector.
+func (p *QwenPipeline) ForwardQwen4(xs, ples [][]float32, at []QwenPlace, slots []int) ([][]float32, error) {
+	q := p.q4
+	if q == nil {
+		return nil, fmt.Errorf("vk: this pipeline is not Qwen4's")
+	}
+	if q.hasPLE {
+		if len(ples) != len(xs) {
+			return nil, fmt.Errorf("vk: %d columns and %d per-layer embeddings", len(xs), len(ples))
+		}
+		in := q.pleIn.Floats()
+		for c, e := range ples {
+			copy(in[c*p.shape.Dim:(c+1)*p.shape.Dim], e)
+		}
+	}
+	runs, err := p.stagePass(xs, at, slots)
+	if err != nil {
+		return nil, err
+	}
+	return p.runQwen4(runs, len(xs))
+}
+
+// recordMixer is one hyper-connection mixer: the streams in, the sublayer's
+// input out in floats (into the mix set's y) and in Q8_0 when quant says so.
+func (p *QwenPipeline) recordMixer(r *Recorder, x *qwen4Mixer, mix, quant *Set, columns int) {
+	s := p.shape
+	q := p.q4
+	g := s.Qwen4
+	hcw := s.Dim * g.Streams
+	cols := uint32(columns)
+	norm := hcPush{Mode: 0, Columns: cols, LoStride: uint32(x.rows), Eps: s.Eps}
+	r.DispatchColumns(x.setNorm, uint32(g.Streams), cols, unsafe.Pointer(&norm))
+	r.Barrier()
+	qp := swigluPush{N: uint32(hcw), Columns: cols}
+	r.Dispatch(q.setQuantNorm, uint32((hcw/quantBlock*columns+255)/256), unsafe.Pointer(&qp))
+	r.Barrier()
+	p.product(r, x.setDown, x.rows, columns, moePush{dim: uint32(x.rows), ffn: uint32(hcw), used: 1})
+	r.Barrier()
+	gate := hcPush{Mode: 1, Columns: cols, LoStride: uint32(x.rows), Eps: s.Eps}
+	r.Dispatch(q.setGateStep, cols, unsafe.Pointer(&gate))
+	r.Barrier()
+	qs := swigluPush{N: uint32(g.Rank), Columns: cols}
+	r.Dispatch(q.setQuantSmall, uint32((g.Rank/quantBlock*columns+255)/256), unsafe.Pointer(&qs))
+	r.Barrier()
+	p.product(r, x.setUp, hcw, columns, moePush{dim: uint32(hcw), ffn: uint32(g.Rank), used: 1})
+	r.Barrier()
+	m := hcPush{Mode: 2, Columns: cols, LoStride: uint32(x.rows), Eps: s.Eps}
+	r.Dispatch(mix, uint32((s.Dim*columns+255)/256), unsafe.Pointer(&m))
+	r.Barrier()
+	if quant != nil {
+		qo := swigluPush{N: uint32(s.Dim), Columns: cols}
+		r.Dispatch(quant, uint32((s.Dim/quantBlock*columns+255)/256), unsafe.Pointer(&qo))
+		r.Barrier()
+	}
+}
+
+// recordCombine puts a sublayer's answer back into the four streams.
+func (p *QwenPipeline) recordCombine(r *Recorder, set *Set, columns int) {
+	s := p.shape
+	hcw := s.Dim * s.Qwen4.Streams
+	c := hcPush{Mode: 3, Columns: uint32(columns)}
+	r.Dispatch(set, uint32((hcw*columns+255)/256), unsafe.Pointer(&c))
+	r.Barrier()
+}
+
+// recordPLE adds the per-layer embedding into the streams.
+func (p *QwenPipeline) recordPLE(r *Recorder, columns int) {
+	s := p.shape
+	q := p.q4
+	g := s.Qwen4
+	hcw := s.Dim * g.Streams
+	cols := uint32(columns)
+	p.productK(r, q.setPLEKey, hcw, columns, matvecKPush{Dim: uint32(hcw), FFN: uint32(s.Dim)})
+	p.productK(r, q.setPLEValue, s.Dim, columns, matvecKPush{Dim: uint32(s.Dim), FFN: uint32(s.Dim)})
+	qn := hcPush{Mode: 0, Columns: cols, Eps: s.Eps}
+	r.DispatchColumns(q.setPLEQueryNorm, uint32(g.Streams), cols, unsafe.Pointer(&qn))
+	r.Barrier()
+	r.DispatchColumns(q.setPLEKeyNorm, uint32(g.Streams), cols, unsafe.Pointer(&qn))
+	r.Barrier()
+	for mode := uint32(0); mode < 2; mode++ {
+		pp := plePush{Mode: mode, Columns: cols, Ring: uint32(q.ring), Eps: s.Eps}
+		r.DispatchColumns(q.setPLE, uint32(g.Streams), cols, unsafe.Pointer(&pp))
+		r.Barrier()
+	}
+	pp := plePush{Mode: 2, Columns: cols, Ring: uint32(q.ring), Eps: s.Eps}
+	r.Dispatch(q.setPLE, uint32((hcw*columns+255)/256), unsafe.Pointer(&pp))
+	r.Barrier()
+}
+
+// recordMoEFront is block i's mixture up to the pick: the router, the shared
+// expert's gate and up, and which experts each column wants.
+func (p *QwenPipeline) recordMoEFront(r *Recorder, i, columns int) {
+	s := p.shape
+	q := p.q4
+	g := s.Qwen4
+	b := q.ffn[i]
+	cols := uint32(columns)
+	p.productK(r, b.setRouter, g.Experts, columns, matvecKPush{Dim: uint32(g.Experts), FFN: uint32(s.Dim)})
+	p.productK(r, b.setSGate, 1, columns, matvecKPush{Dim: 1, FFN: uint32(s.Dim)})
+	shared := moePush{dim: uint32(g.SharedFFN), ffn: uint32(s.Dim), used: 1}
+	p.product(r, b.setShGate, g.SharedFFN, columns, shared)
+	p.product(r, b.setShUp, g.SharedFFN, columns, shared)
+	r.Barrier()
+	pick := routerPush{n: uint32(s.Dim), experts: uint32(g.Experts), used: uint32(g.Used), columns: cols}
+	r.DispatchColumns(q.setPick, 1, cols, unsafe.Pointer(&pick))
+	act := swigluPush{N: uint32(g.SharedFFN), Columns: cols}
+	r.Dispatch(q.setShAct, uint32((g.SharedFFN/quantBlock*columns+255)/256), unsafe.Pointer(&act))
+	r.Barrier()
+}
+
+// recordMoEBack is the rest of block i's mixture: the chosen experts, the
+// shared expert's down, and the sum into ffnOut.
+func (p *QwenPipeline) recordMoEBack(r *Recorder, i, columns int) {
+	s := p.shape
+	q := p.q4
+	g := s.Qwen4
+	b := q.ffn[i]
+	cols := uint32(columns)
+	for c := 0; c < columns; c++ {
+		up := moePush{dim: uint32(g.ExpertFFN), ffn: uint32(s.Dim), used: uint32(g.Used), col: uint32(c)}
+		r.DispatchColumns(b.setGate, uint32(g.ExpertFFN/routedOuts), uint32(g.Used), unsafe.Pointer(&up))
+		r.DispatchColumns(b.setUp, uint32(g.ExpertFFN/routedOuts), uint32(g.Used), unsafe.Pointer(&up))
+	}
+	p.product(r, b.setShDown, s.Dim, columns, moePush{dim: uint32(s.Dim), ffn: uint32(g.SharedFFN), used: 1})
+	r.Barrier()
+	ra := swigluPush{N: uint32(g.ExpertFFN), Columns: uint32(g.Used * columns)}
+	r.Dispatch(q.setAct, uint32((g.ExpertFFN/quantBlock*g.Used*columns+255)/256), unsafe.Pointer(&ra))
+	r.Barrier()
+	for c := 0; c < columns; c++ {
+		dn := moePush{dim: uint32(s.Dim), ffn: uint32(g.ExpertFFN), used: uint32(g.Used), act: 1, col: uint32(c)}
+		r.DispatchColumns(b.setDown, uint32(s.Dim/routedOuts), uint32(g.Used), unsafe.Pointer(&dn))
+	}
+	r.Barrier()
+	cp := q4CombinePush{Dim: uint32(s.Dim), Used: uint32(g.Used), Columns: cols}
+	r.Dispatch(q.setCombine, uint32((s.Dim*columns+255)/256), unsafe.Pointer(&cp))
+	r.Barrier()
+}
+
+// recordFetch sends block i's misses from the staging into its cache, and the
+// picks as slots into the ids the expert kernels read.
+func (p *QwenPipeline) recordFetch(r *Recorder, i, columns int) {
+	q := p.q4
+	b := q.ffn[i]
+	picks := p.shape.Qwen4.Used * columns
+	fetches := min(q.maxFetch, picks)
+	for k := range b.setFill {
+		fp := fillPush{Words: uint32(b.src[k].cardBytes / 4), Groups: fillGroups}
+		r.Dispatch(b.setFill[k], uint32(fetches*fillGroups), unsafe.Pointer(&fp))
+	}
+	r.Copy(q.ids, 0, q.slotIDs, picks*4)
+	r.Barrier()
+}
+
+// recordQwen4 is record for Qwen4: one pass, every block, one submission.
+// With a cache, the pass is cut after every cached block's pick, and seg
+// names which piece to record; -1 records the whole of it.
+func (p *QwenPipeline) recordQwen4(r *Recorder, runs []span, snapAt int) {
+	p.recordQwen4Seg(r, runs, snapAt, -1)
+}
+
+func (p *QwenPipeline) recordQwen4Seg(r *Recorder, runs []span, snapAt, want int) {
+	s := p.shape
+	q := p.q4
+	columns := widthOf(runs)
+	hcw := s.Dim * s.Qwen4.Streams
+	seg := 0
+	on := func() bool { return want < 0 || seg == want }
+
+	tl := p.tl
+	if on() {
+		if tl != nil {
+			tl.Reset(r)
+			tl.Stamp(r, "start")
+		}
+		r.Copy(p.xs, 0, p.xin, s.Dim*columns*4)
+		if q.hasPLE {
+			r.Copy(q.pleEmb, 0, q.pleIn, s.Dim*columns*4)
+		}
+		p.copyPlaces(r, columns)
+		r.Barrier()
+		expand := hcPush{Mode: 4, Columns: uint32(columns)}
+		r.Dispatch(q.setExpand, uint32((hcw*columns+255)/256), unsafe.Pointer(&expand))
+		r.Barrier()
+	}
+	for i := range p.isSSM {
+		if on() {
+			if q.hasPLE && i == s.Qwen4.PLEBlock {
+				p.recordPLE(r, columns)
+				tl.Stamp(r, "ple")
+			}
+			p.recordMixer(r, q.attnMix[i], q.setMixAttn, p.q4quantNormed(), columns)
+			tl.Stamp(r, "hc attn")
+			if p.isSSM[i] {
+				p.recordSSM(r, p.ssmBlocks[i], runs, snapAt)
+			} else {
+				p.recordAttn(r, p.attnBlocks[i], runs)
+			}
+			r.Barrier()
+			tl.Stamp(r, "mixer")
+			p.recordCombine(r, q.setCombineMix, columns)
+			p.recordMixer(r, q.ffnMix[i], q.setMixFFN, q.setQuantFFN, columns)
+			tl.Stamp(r, "hc ffn")
+			p.recordMoEFront(r, i, columns)
+		}
+		if !q.ffn[i].resident && want >= 0 {
+			if on() {
+				r.Copy(q.idsBack, 0, q.ids, s.Qwen4.Used*columns*4)
+			}
+			seg++
+			if on() {
+				p.recordFetch(r, i, columns)
+			}
+		}
+		if on() {
+			p.recordMoEBack(r, i, columns)
+			tl.Stamp(r, "moe")
+			p.recordCombine(r, q.setCombineFFN, columns)
+		}
+	}
+	if on() {
+		p.recordMixer(r, q.head, q.setMixHead, nil, columns)
+		tl.Stamp(r, "head mix")
+	}
+}
+
+// cuts is the blocks a pass is cut after: the ones with a cache.
+func (p *QwenPipeline) cuts() []int {
+	var out []int
+	for i, f := range p.q4.ffn {
+		if f != nil && !f.resident {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// runQwen4 runs a staged pass piece by piece, filling each cached block's
+// cache between the pieces.
+func (p *QwenPipeline) runQwen4(runs []span, columns int) ([][]float32, error) {
+	cuts := p.cuts()
+	if len(cuts) == 0 {
+		return p.runPass(runs, columns, false)
+	}
+	if columns > p.CacheWidth() {
+		return nil, fmt.Errorf("vk: a pass of %d columns, and the expert cache serves %d", columns, p.CacheWidth())
+	}
+	if p.pass == nil {
+		p.pass = map[string]*Program{}
+	}
+	base := shapeKey(runs)
+	for seg := 0; seg <= len(cuts); seg++ {
+		key := fmt.Sprintf("%s#%d", base, seg)
+		prog, ok := p.pass[key]
+		if !ok {
+			if len(p.pass) >= programCap*(len(cuts)+1) {
+				p.forgetPasses()
+				p.pass = map[string]*Program{}
+			}
+			var err error
+			if prog, err = p.d.Compile(func(r *Recorder) { p.recordQwen4Seg(r, runs, int(noSnapshot), seg) }); err != nil {
+				return nil, err
+			}
+			p.pass[key] = prog
+		}
+		if err := prog.Run(); err != nil {
+			return nil, err
+		}
+		if seg < len(cuts) {
+			if err := p.admitQwen4(p.q4.ffn[cuts[seg]], columns); err != nil {
+				return nil, err
+			}
+		}
+	}
+	out := make([][]float32, columns)
+	normed := p.stage.Floats()
+	for c := range out {
+		out[c] = normed[c*p.shape.Dim : (c+1)*p.shape.Dim]
+	}
+	return out, nil
+}
+
+// admitQwen4 turns the picks the card read back into slots of block b's
+// cache, evicting the slot wanted longest ago for every miss, and lays the
+// misses out into the staging for the next piece to send.
+func (p *QwenPipeline) admitQwen4(b *qwen4FFN, columns int) error {
+	q := p.q4
+	g := p.shape.Qwen4
+	picks := g.Used * columns
+	ids := unsafe.Slice((*int32)(unsafe.Pointer(&q.idsBack.Bytes()[0])), picks)
+	slots := unsafe.Slice((*int32)(unsafe.Pointer(&q.slotIDs.Bytes()[0])), picks)
+	fills := unsafe.Slice((*int32)(unsafe.Pointer(&q.fills.Bytes()[0])), 1+2*q.maxFetch)
+	start := b.clock + 1
+	var misses []int
+	for i := 0; i < picks; i++ {
+		e := int(ids[i])
+		if e < 0 || e >= g.Experts {
+			return fmt.Errorf("vk: the router picked expert %d of %d", e, g.Experts)
+		}
+		sl := b.where[e]
+		if sl < 0 {
+			// The slot wanted longest ago, and never one this pass has
+			// already given out: a column later in the pass may not take a
+			// slot an earlier one reads.
+			victim := -1
+			for k, when := range b.wanted {
+				if when < start && (victim < 0 || when < b.wanted[victim]) {
+					victim = k
+				}
+			}
+			if victim < 0 || len(misses) >= q.maxFetch {
+				return fmt.Errorf("vk: a pass wants more experts than the %d slots of a block's cache", len(b.wanted))
+			}
+			if had := b.holds[victim]; had >= 0 {
+				b.where[had] = -1
+			}
+			b.holds[victim], b.where[e] = e, victim
+			fills[1+2*len(misses)] = int32(len(misses))
+			fills[2+2*len(misses)] = int32(victim)
+			misses = append(misses, e)
+			sl = victim
+		}
+		b.clock++
+		b.wanted[sl] = b.clock
+		slots[i] = int32(sl)
+	}
+	fills[0] = int32(len(misses))
+	q.fetched += len(misses)
+	q.picked += picks
+	if len(misses) == 0 {
+		return nil
+	}
+	// The layouts are row by row and independent, so the misses are laid out
+	// side by side, a stack and an expert to a goroutine.
+	errs := make(chan error, 3*len(misses))
+	for k := range b.src {
+		for n, e := range misses {
+			go func(k, n, e int) {
+				one, err := b.src[k].layout(e)
+				if err == nil {
+					copy(q.staging[k].Bytes()[n*b.src[k].cardBytes:], one)
+				}
+				errs <- err
+			}(k, n, e)
+		}
+	}
+	var first error
+	for range 3 * len(misses) {
+		if err := <-errs; err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// ExpertHits is how many picks the expert cache has answered from the card,
+// and how many it has seen, since the pipeline was built.
+func (p *QwenPipeline) ExpertHits() (hits, picks int) {
+	return p.q4.picked - p.q4.fetched, p.q4.picked
+}
+
+// q4quantNormed is the set that turns the mixer's answer for a sublayer into
+// the eight-bit form the sublayer's projections read.
+func (p *QwenPipeline) q4quantNormed() *Set {
+	if p.q4.setQuantNormed == nil {
+		set, err := p.pipeQuant.NewSet([]*Buffer{p.normed, p.normedQ, p.normedS})
+		if err != nil {
+			panic(fmt.Sprintf("vk: binding the normed quantizer: %v", err))
+		}
+		p.q4.setQuantNormed = set
+	}
+	return p.q4.setQuantNormed
+}
+
+func b2u(b bool) uint32 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// FloatBytes is a float slice's bytes, for a caller handing the pipeline a
+// vector it keeps in floats.
+func FloatBytes(f []float32) []byte { return asBytes(f) }

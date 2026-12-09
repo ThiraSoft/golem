@@ -59,6 +59,31 @@ layout(push_constant) uniform Push {
     uint col;   // the first column of the pass this dispatch answers
 } p;
 
+#ifdef ROUTED
+// The experts a column chose, or the cache slots the admission gave them: one
+// workgroup row a chosen expert, which reads its own rows of the stack.
+// vk/qwen4_moe.go says what fills it.
+layout(std430, binding = 4) readonly buffer ID { int ids[]; };
+#endif
+
+// gIn is the column of the activation this workgroup reads. It is the pass's
+// own column everywhere but in a routed down projection, where each expert
+// reads the activation its own gate and up wrote.
+uint gIn;
+
+#ifdef IQ4XS
+// IQ4_XS's sixteen magnitudes, which are not a grid: a nibble is an index into
+// this table. Shared rather than a constant array, because a local array read
+// at a variable index lives in scratch memory (shaders/router_pick.comp).
+shared int kvs[16];
+uint lut4(uint nib4) {
+    return  uint(kvs[ nib4         & 15u]) & 0xFFu
+         | (uint(kvs[(nib4 >>  8u) & 15u]) & 0xFFu) <<  8u
+         | (uint(kvs[(nib4 >> 16u) & 15u]) & 0xFFu) << 16u
+         | (uint(kvs[(nib4 >> 24u) & 15u]) & 0xFFu) << 24u;
+}
+#endif
+
 
 #if defined(Q6K) || defined(Q3K)
 // sbyte reads one signed byte of the weights, which is what a Q6_K or a Q3_K
@@ -130,8 +155,9 @@ void lanePart(uint rowBase, uint lane, out float answer[COLUMNS]) {
     // bits a block, then the nibbles.
     uint highB = rowBase + 4u * nb;
     uint nib   = rowBase + 8u * nb;
-#elif defined(Q41)
+#elif defined(Q41) || defined(IQ4XS)
     // splitQ4_1: the scale and the minimum of every block, then the nibbles.
+    // splitIQ4_XS: a float scale a block, then the nibbles, the same offsets.
     uint nib = rowBase + 4u * nb;
 #else
     // Q4_0 and Q4_K put their nibbles at the same offset: the one spends two
@@ -192,6 +218,10 @@ void lanePart(uint rowBase, uint lane, out float answer[COLUMNS]) {
         float dd = unpackHalf2x16(w[(magB + 2u * sbi) >> 2])[sbi & 1u];
         float ws = dd * float(sbyte(rowBase + 16u * sbi + 2u * (b & 7u)));
         float wm = dd * float(sbyte(rowBase + 16u * sbi + 2u * (b & 7u) + 1u));
+#elif defined(IQ4XS)
+        // d times the block's six-bit scale less thirty-two, multiplied out on
+        // the host in floats as llama.cpp's dequantizer does.
+        float ws = uintBitsToFloat(w[(rowBase + 4u * b) >> 2]);
 #elif defined(Q41) || defined(Q5K)
         // Both carry an fp16 pair a block and are read the same way. Q4_1's is
         // the file's own; Q5_K's is d*sc and dmin*m already multiplied out,
@@ -213,12 +243,12 @@ void lanePart(uint rowBase, uint lane, out float answer[COLUMNS]) {
         uint at = (nib + 32u * b) >> 2;
         uint ab = b * 8u;
         for (uint c = 0u; c < COLUMNS; c++) {
-            uint ac = (p.col + c) * aw + ab;
+            uint ac = (gIn + c) * aw + ab;
             int acc = 0;
             for (uint u = 0u; u < 8u; u++) {
                 acc = dotPacked4x8AccSatEXT(int(w[at + u]), int(aq[ac + u]), acc);
             }
-            sum[c] += ws * float(acc) * as_[(p.col + c) * 2u * nb + b];
+            sum[c] += ws * float(acc) * as_[(gIn + c) * 2u * nb + b];
         }
 #elif defined(Q6K)
         uint at = (nib + 24u * b) >> 2;
@@ -348,6 +378,10 @@ void lanePart(uint rowBase, uint lane, out float answer[COLUMNS]) {
             uint word = w[at + u];
             lo[u] = word & 0x0F0F0F0Fu;
             hi[u] = (word >> 4) & 0x0F0F0F0Fu;
+#ifdef IQ4XS
+            lo[u] = lut4(lo[u]);
+            hi[u] = lut4(hi[u]);
+#endif
 #ifdef Q5K
             uint x0 = (hbw >> (4u * u)) & 0xFu;
             uint x1 = (hbw >> (16u + 4u * u)) & 0xFu;
@@ -358,8 +392,8 @@ void lanePart(uint rowBase, uint lane, out float answer[COLUMNS]) {
 #endif
 #ifndef Q80
         for (uint c = 0u; c < COLUMNS; c++) {
-            uint ac = (p.col + c) * aw + ab;
-            uint sc = (p.col + c) * 2u * nb;
+            uint ac = (gIn + c) * aw + ab;
+            uint sc = (gIn + c) * 2u * nb;
 #if defined(Q2K)
             // A weight is its magnitude times a scale less a minimum, and both
             // are a group's — so the block's stored activation sum is no use
@@ -407,8 +441,15 @@ void lanePart(uint rowBase, uint lane, out float answer[COLUMNS]) {
 #else
             int acc = 0;
             for (uint u = 0u; u < 4u; u++) {
+#ifdef IQ4XS
+                // The table's magnitudes are signed bytes, so both operands
+                // of the dot are: the unsigned overload would read -127 as 129.
+                acc = dotPacked4x8AccSatEXT(int(lo[u]), int(aq[ac + u]),      acc);
+                acc = dotPacked4x8AccSatEXT(int(hi[u]), int(aq[ac + u + 4u]), acc);
+#else
                 acc = dotPacked4x8AccSatEXT(lo[u], int(aq[ac + u]),      acc);
                 acc = dotPacked4x8AccSatEXT(hi[u], int(aq[ac + u + 4u]), acc);
+#endif
             }
             sum[c]  += float(acc) * ws * as_[sc + b];
 #if defined(Q4K) || defined(Q5K)
@@ -424,6 +465,8 @@ void lanePart(uint rowBase, uint lane, out float answer[COLUMNS]) {
             corr[c] -= wm * as_[sc + nb + b] * 0.125;
 #elif defined(PQ20) || defined(PTQ10)
             corr[c] += ws * as_[sc + nb + b] * 0.125;
+#elif defined(IQ4XS)
+            // Signed magnitudes and no offset: nothing to correct.
 #else
             corr[c] += ws * as_[sc + nb + b];
 #endif
@@ -456,7 +499,7 @@ void main() {
     uint rowBytes = (p.ffn >> 8) * 84u;
 #elif defined(Q5K)
     uint rowBytes = (p.ffn >> 5) * 24u;
-#elif defined(Q41)
+#elif defined(Q41) || defined(IQ4XS)
     uint rowBytes = (p.ffn >> 5) * 20u;
 #elif defined(Q80)
     // Two bytes of scale and thirty-two of signed weights to a block.
@@ -464,16 +507,37 @@ void main() {
 #else
     uint rowBytes = (p.ffn >> 5) * 18u;
 #endif
+#ifdef IQ4XS
+    if (t < 16u) {
+        const int table[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+        kvs[t] = table[t];
+    }
+    barrier();
+#endif
+#ifdef ROUTED
+    // k is which of the column's chosen experts this workgroup row reads.
+    // p.act says whether its input is the pass's column (a gate or an up) or
+    // that expert's own row of the activation (a down).
+    uint k = gl_WorkGroupID.y;
+    uint pick = p.col * p.used + k;
+    gIn = p.act != 0u ? pick : p.col;
+    uint first = uint(ids[pick]) * p.dim;
+    uint outCol = pick;
+#else
+    gIn = p.col;
+    uint first = 0u;
+    uint outCol = p.col;
+#endif
     float part[COLUMNS];
     if (i < p.dim) {
-        lanePart(i * rowBytes, lane, part);
+        lanePart((first + i) * rowBytes, lane, part);
     } else {
         for (uint c = 0u; c < COLUMNS; c++) part[c] = 0.0;
     }
     for (uint c = 0u; c < COLUMNS; c++) {
         float sum = subgroupClusteredAdd(part[c], LANES);
         if (lane == 0u && i < p.dim) {
-            y[(p.col + c) * p.dim + i] = sum;
+            y[(outCol + c) * p.dim + i] = sum;
         }
     }
 }
