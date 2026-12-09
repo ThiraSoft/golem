@@ -66,6 +66,10 @@ func TestGenerationProfile(t *testing.T) {
 		text = string(b)
 	}
 	ids := m.Vocab.Encode(text, false, true)
+	if os.Getenv("GOLEM_QWEN4_PRELOAD_WAIT") != "" {
+		n, took := inner.WaitPreload()
+		fmt.Printf("preload %d MiB in %v (%.2f GB/s)\n", n>>20, took, float64(n)/took.Seconds()/1e9)
+	}
 	pc0, ph0 := inner.Times()
 	t0 := time.Now()
 	h := m.Forward.ForwardBatch(ids, 0)

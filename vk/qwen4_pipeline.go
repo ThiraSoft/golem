@@ -278,6 +278,7 @@ type qwen4State struct {
 	// the page cache keeps them all and no hint drops any (see planPages).
 	keepPages       bool
 	mtp             *qwen4MTP
+	preload         *preload
 	repack          *repackers
 	index           *qwen4Index
 	fetched, picked int
@@ -324,6 +325,7 @@ func (q *qwen4State) advise(b *qwen4FFN, experts []int, willNeed bool) {
 }
 
 func (q *qwen4State) close() {
+	q.preload.close()
 	q.mtp.close()
 	if q.advice != nil {
 		close(q.advice)
@@ -1392,6 +1394,8 @@ func (p *QwenPipeline) cuts() []int {
 // runQwen4 runs a staged pass piece by piece, filling each cached block's
 // cache between the pieces.
 func (p *QwenPipeline) runQwen4(runs []span, columns int, speculative bool) ([][]float32, error) {
+	p.q4.preload.enter()
+	defer p.q4.preload.leave()
 	cuts := p.cuts()
 	if len(cuts) == 0 {
 		return p.runPass(runs, columns, speculative)

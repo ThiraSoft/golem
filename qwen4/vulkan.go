@@ -182,6 +182,7 @@ func (m *Model) UseVulkanStack() error {
 	}
 	m.pipe = pipe
 	m.releaseUploaded()
+	pipe.PreloadQwen4()
 	return nil
 }
 
@@ -335,6 +336,15 @@ func (m *Model) forwardPass(ids []int32, slot int, pos int, speculative bool) []
 		}
 	}
 	return out
+}
+
+// WaitPreload waits for the experts' reading into the page cache that the
+// card's setup started, and answers what it read and how long it took.
+func (m *Model) WaitPreload() (int64, time.Duration) {
+	if m.pipe == nil {
+		return 0, 0
+	}
+	return m.pipe.WaitQwen4Preload()
 }
 
 func (m *Model) VulkanHead() bool  { return m.gpuHead != nil }
