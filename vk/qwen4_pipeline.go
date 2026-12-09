@@ -263,9 +263,12 @@ type qwen4State struct {
 	arenaFills          *Buffer // a count, then (slot, expert) pairs
 	warmFills           *Buffer // a count, then (expert, slot) pairs
 	advice              chan advice
-	repack              *repackers
-	index               *qwen4Index
-	fetched, picked     int
+	// keepPages: the host's memory holds every cached block's stacks, so
+	// the page cache keeps them all and no hint drops any (see planPages).
+	keepPages       bool
+	repack          *repackers
+	index           *qwen4Index
+	fetched, picked int
 	// runTime and admitTime split a pass between the card and the host.
 	runTime, admitTime  time.Duration
 	layoutNs, readBytes atomic.Int64
@@ -285,7 +288,7 @@ type advice struct {
 // not the disk, as long as the host has room for what the card does not hold.
 // The hints go to one goroutine, in order, off the token's path.
 func (q *qwen4State) advise(b *qwen4FFN, experts []int, willNeed bool) {
-	if len(experts) == 0 || b.src[0].file.File == nil {
+	if q.keepPages || len(experts) == 0 || b.src[0].file.File == nil {
 		return
 	}
 	if q.advice == nil {
@@ -828,6 +831,7 @@ func (p *QwenPipeline) PlanQwen4Experts(stacks [][3]int) error {
 		return fmt.Errorf("vk: the card has room for %d expert slots a block, and a narrow pass wants %d", slots, g.Used*narrowWidth)
 	}
 	q.planned, q.residentBlocks, q.slots = true, resident, slots
+	q.keepPages = planPages(cachedBytes * g.Experts)
 	// The staging holds every miss of one block: a narrow pass's picks, or
 	// a wide pass's whole block.
 	q.maxFetch = g.Experts
@@ -880,11 +884,28 @@ func (p *QwenPipeline) PlanQwen4Experts(stacks [][3]int) error {
 	}
 	p.owned = append(p.owned, q.slotIDs, q.idsBack)
 	if os.Getenv("GOLEM_QWEN4_VERBOSE") != "" {
-		fmt.Fprintf(os.Stderr, "vk: qwen4 plan: %d MiB free, %d resident blocks, %d slots for each of the other %d, arena %d MiB\n",
-			free>>20, resident, slots, blocks-resident, arena>>20)
+		fmt.Fprintf(os.Stderr, "vk: qwen4 plan: %d MiB free, %d resident blocks, %d slots for each of the other %d, arena %d MiB, keep pages %v\n",
+			free>>20, resident, slots, blocks-resident, arena>>20, q.keepPages)
 	}
 	return nil
 }
+
+// planPages says whether the page cache can keep the whole of the stacks
+// the card only caches, `host` bytes of them. When it can, the hints that keep
+// it the complement of the card's cache only throw away pages a later miss
+// reads from the disk again. The test is the memory available now, less a
+// headroom for everything else the machine runs. GOLEM_QWEN4_KEEP_PAGES=0 or 1
+// overrides it.
+func planPages(host int) bool {
+	if v, ok := envSet("GOLEM_QWEN4_KEEP_PAGES"); ok {
+		return v != 0
+	}
+	avail := memAvailable()
+	return avail > 0 && int64(host)+headroomBytes <= avail
+}
+
+// headroomBytes is what planPages leaves to the rest of the machine.
+const headroomBytes = 4 << 30
 
 // narrowWidth is the widest pass read by column. A wider one reads its
 // experts by expert, through the scatter, and a cached block's whole stacks
