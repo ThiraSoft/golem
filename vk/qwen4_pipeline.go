@@ -143,6 +143,9 @@ type qwen4FFN struct {
 	resident             bool
 	// A cached block's slots copied into the arena, at a wide pass.
 	setArenaFromCache [3]*Set
+	// The arena's experts the last columns of a wide pass picked, kept in
+	// the cache for the tokens after it.
+	setWarm [3]*Set
 
 	// A block whose stacks are not on the card keeps a cache of slots there
 	// instead, and the file's own bytes on the host: what a token wants and
@@ -258,6 +261,8 @@ type qwen4State struct {
 	setScatter          *Set
 	arena               [3]*Buffer
 	arenaFills          *Buffer // a count, then (slot, expert) pairs
+	warmFills           *Buffer // a count, then (expert, slot) pairs
+	advice              chan advice
 	repack              *repackers
 	fetched, picked     int
 	// runTime and admitTime split a pass between the card and the host.
@@ -265,7 +270,47 @@ type qwen4State struct {
 	layoutNs, readBytes atomic.Int64
 }
 
+// advice is a page-cache hint for one expert of a cached block: the cache
+// took it, so the file's copy can go, or the cache let it go, so the file's
+// copy will be wanted.
+type advice struct {
+	b        *qwen4FFN
+	expert   int
+	willNeed bool
+}
+
+// advise keeps the page cache the complement of the card's: what the slots
+// hold is dropped, what they let go is read ahead. A miss then reads memory,
+// not the disk, as long as the host has room for what the card does not hold.
+// The hints go to one goroutine, in order, off the token's path.
+func (q *qwen4State) advise(b *qwen4FFN, experts []int, willNeed bool) {
+	if len(experts) == 0 || b.src[0].file.File == nil {
+		return
+	}
+	if q.advice == nil {
+		q.advice = make(chan advice, 4096)
+		go func(c chan advice) {
+			for a := range c {
+				for _, src := range a.b.src {
+					if src.file.File != nil {
+						adviseRange(src.file.File, src.file.Offset+int64(a.expert*src.fileBytes), int64(src.fileBytes), a.willNeed)
+					}
+				}
+			}
+		}(q.advice)
+	}
+	for _, e := range experts {
+		select {
+		case q.advice <- advice{b, e, willNeed}:
+		default: // a hint is not worth a wait
+		}
+	}
+}
+
 func (q *qwen4State) close() {
+	if q.advice != nil {
+		close(q.advice)
+	}
 	for _, pipe := range []*Pipeline{q.hc, q.ple, q.combine, q.bf16, q.pick, q.fill, q.scatter} {
 		if pipe != nil {
 			pipe.Close()
@@ -607,7 +652,11 @@ func (p *QwenPipeline) AddQwen4FFN(i int, f Qwen4FFN) error {
 		}
 		b.src[k] = src
 		stage := q.staging[k]
-		if b.pools[k], err = p.local(src.cardBytes * q.slots); err != nil {
+		// Copied from as well as read: CheckQwen4Slots reads a cache back.
+		if b.pools[k], err = p.d.Local(src.cardBytes*q.slots, bufferUsageStorage|bufferUsageTransferSrc); err == nil {
+			p.owned = append(p.owned, b.pools[k])
+		}
+		if err != nil {
 			return fmt.Errorf("vk: block %d's cache %d: %w", i, k, err)
 		}
 		fill := q.fill
@@ -626,6 +675,9 @@ func (p *QwenPipeline) AddQwen4FFN(i int, f Qwen4FFN) error {
 			return err
 		}
 		if b.setArenaFromCache[k], err = q.fill.NewSet([]*Buffer{b.pools[k], q.arena[k], q.arenaFills}); err != nil {
+			return err
+		}
+		if b.setWarm[k], err = q.fill.NewSet([]*Buffer{q.arena[k], b.pools[k], q.warmFills}); err != nil {
 			return err
 		}
 	}
@@ -812,7 +864,7 @@ func (p *QwenPipeline) PlanQwen4Experts(stacks [][3]int) error {
 			return err
 		}
 	}
-	for _, into := range []**Buffer{&q.fills, &q.arenaFills} {
+	for _, into := range []**Buffer{&q.fills, &q.arenaFills, &q.warmFills} {
 		if *into, err = p.d.Host((1+2*q.maxFetch)*4, bufferUsageStorage); err != nil {
 			return err
 		}
@@ -1068,6 +1120,24 @@ func (p *QwenPipeline) recordFetch(r *Recorder, i, columns int) {
 	r.Barrier()
 }
 
+// warmColumns is how many of a wide pass's last columns leave their experts
+// in the cache: the tokens generated after a prompt pick mostly what its end
+// picked.
+const warmColumns = 4
+
+// recordWarm copies the experts the last columns of a wide pass picked from
+// the arena into the slots admitQwen4 gave them, after the block has read
+// the arena and before the next cached block overwrites it.
+func (p *QwenPipeline) recordWarm(r *Recorder, i int) {
+	b := p.q4.ffn[i]
+	r.Barrier()
+	for k := range b.setWarm {
+		fp := fillPush{Words: uint32(b.src[k].cardBytes / 4), Groups: fillGroups}
+		r.Dispatch(b.setWarm[k], uint32(p.q4.maxFetch*fillGroups), unsafe.Pointer(&fp))
+	}
+	r.Barrier()
+}
+
 // recordStagingFill sends stack k's misses from the staging through set:
 // laid out by the card when the stack has a repacker, copied when the host
 // laid them out.
@@ -1152,6 +1222,9 @@ func (p *QwenPipeline) recordQwen4Seg(r *Recorder, runs []span, snapAt, want int
 		}
 		if on() {
 			p.recordMoEBack(r, i, columns)
+			if !q.ffn[i].resident && want >= 0 && columns > narrowWidth {
+				p.recordWarm(r, i)
+			}
 			tl.Stamp(r, "moe")
 			p.recordCombine(r, q.setCombineFFN, columns)
 		}
@@ -1233,7 +1306,7 @@ func (p *QwenPipeline) admitQwen4(b *qwen4FFN, columns int) error {
 	slots := unsafe.Slice((*int32)(unsafe.Pointer(&q.slotIDs.Bytes()[0])), picks)
 	fills := unsafe.Slice((*int32)(unsafe.Pointer(&q.fills.Bytes()[0])), 1+2*q.maxFetch)
 	start := b.clock + 1
-	var misses []int
+	var misses, evicted []int
 	var dests []int32
 	if columns > narrowWidth {
 		// A wide pass lays the block out whole in the arena: every expert it
@@ -1258,6 +1331,7 @@ func (p *QwenPipeline) admitQwen4(b *qwen4FFN, columns int) error {
 			misses, dests = append(misses, e), append(dests, int32(e))
 		}
 		arena[0] = int32(hits)
+		p.warmFrom(b, ids, columns)
 		return p.layMisses(b, misses, dests, fills)
 	}
 	for i := 0; i < picks; i++ {
@@ -1281,6 +1355,7 @@ func (p *QwenPipeline) admitQwen4(b *qwen4FFN, columns int) error {
 			}
 			if had := b.holds[victim]; had >= 0 {
 				b.where[had] = -1
+				evicted = append(evicted, had)
 			}
 			b.holds[victim], b.where[e] = e, victim
 			misses, dests = append(misses, e), append(dests, int32(victim))
@@ -1292,7 +1367,77 @@ func (p *QwenPipeline) admitQwen4(b *qwen4FFN, columns int) error {
 	}
 	q.fetched += len(misses)
 	q.picked += picks
-	return p.layMisses(b, misses, dests, fills)
+	if err := p.layMisses(b, misses, dests, fills); err != nil {
+		return err
+	}
+	q.advise(b, misses, false)
+	q.advise(b, evicted, true)
+	return nil
+}
+
+// warmFrom gives a slot to every expert the last warmColumns columns of a
+// wide pass picked, evicting the slot wanted longest ago, and lists the
+// copies recordWarm makes. The slots are read by this pass only before the
+// copies land, when the block's arena is filled.
+func (p *QwenPipeline) warmFrom(b *qwen4FFN, ids []int32, columns int) {
+	q := p.q4
+	used := p.shape.Qwen4.Used
+	warm := unsafe.Slice((*int32)(unsafe.Pointer(&q.warmFills.Bytes()[0])), 1+2*q.maxFetch)
+	n := 0
+	start := b.clock + 1
+	var took, evicted []int
+	// A slot nobody holds yet takes any expert the pass read: a cache
+	// starts empty, and the first prompt fills it instead of the tokens
+	// after it, one miss at a time.
+	free := 0
+	for i := 0; i < columns*used && n < q.maxFetch; i++ {
+		e := int(ids[i])
+		if b.where[e] >= 0 {
+			continue
+		}
+		for free < len(b.holds) && b.holds[free] >= 0 {
+			free++
+		}
+		if free == len(b.holds) {
+			break
+		}
+		b.holds[free], b.where[e] = e, free
+		b.clock++
+		b.wanted[free] = b.clock
+		took = append(took, e)
+		warm[1+2*n], warm[2+2*n] = int32(e), int32(free)
+		n++
+	}
+	for i := max(0, columns-warmColumns) * used; i < columns*used; i++ {
+		e := int(ids[i])
+		sl := b.where[e]
+		if sl < 0 {
+			// Never a slot this list already fills: two copies into one
+			// slot would race.
+			sl = -1
+			for k, when := range b.wanted {
+				if when < start && (sl < 0 || when < b.wanted[sl]) {
+					sl = k
+				}
+			}
+			if sl < 0 {
+				continue
+			}
+			if had := b.holds[sl]; had >= 0 {
+				b.where[had] = -1
+				evicted = append(evicted, had)
+			}
+			b.holds[sl], b.where[e] = e, sl
+			took = append(took, e)
+			warm[1+2*n], warm[2+2*n] = int32(e), int32(sl)
+			n++
+		}
+		b.clock++
+		b.wanted[sl] = b.clock
+	}
+	warm[0] = int32(n)
+	q.advise(b, took, false)
+	q.advise(b, evicted, true)
 }
 
 // layMisses puts the missed experts into the staging in expert order and

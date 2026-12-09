@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ThiraSoft/golem/nn"
@@ -239,14 +241,33 @@ func (m *Model) forwardCard(ids []int32, slot int, pos int) [][]float32 {
 		xs := make([][]float32, to-from)
 		ples := make([][]float32, to-from)
 		positions := make([]int, to-from)
-		for c, id := range ids[from:to] {
-			xs[c] = make([]float32, m.cfg.Dim)
-			m.embedding.Row(int(id), xs[c])
-			ples[c] = make([]float32, m.ngram.Width())
-			m.ngram.Lookup(id, s.tokens, ples[c])
-			s.tokens = append(s.tokens, id)
-			positions[c] = pos + from + c
+		base := len(s.tokens)
+		s.tokens = append(s.tokens, ids[from:to]...)
+		// The n-gram table is ten gibibytes mapped from the file, and a
+		// token reads a few rows of it at random: mostly page faults to the
+		// disk. One after another they were seconds of a long prompt, so the
+		// columns look theirs up side by side and the disk gets a queue.
+		var wg sync.WaitGroup
+		next := atomic.Int64{}
+		for range min(16, to-from) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					c := int(next.Add(1) - 1)
+					if c >= to-from {
+						return
+					}
+					id := ids[from+c]
+					xs[c] = make([]float32, m.cfg.Dim)
+					m.embedding.Row(int(id), xs[c])
+					ples[c] = make([]float32, m.ngram.Width())
+					m.ngram.Lookup(id, s.tokens[:base+c], ples[c])
+					positions[c] = pos + from + c
+				}
+			}()
 		}
+		wg.Wait()
 		h, err := m.pipe.ForwardQwen4(xs, ples, vk.RunColumns(positions), nil)
 		if err != nil {
 			panic(err)
@@ -307,4 +328,13 @@ func (m *Model) ProfileToken(id int32, pos int) (string, error) {
 	took := time.Since(start)
 	m.pipe.Profile(nil)
 	return tl.Report(took)
+}
+
+// CheckCache holds the first blocks' expert caches on the card to the experts
+// the host believes they hold, for tests.
+func (m *Model) CheckCache(blocks int) (int, error) {
+	if m.pipe == nil {
+		return 0, nil
+	}
+	return m.pipe.CheckQwen4Slots(blocks)
 }

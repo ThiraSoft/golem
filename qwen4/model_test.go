@@ -3,6 +3,7 @@ package qwen4_test
 import (
 	"encoding/json"
 	"github.com/ThiraSoft/golem/engine"
+	"github.com/ThiraSoft/golem/qwen4"
 	"math"
 	"os"
 	"testing"
@@ -120,4 +121,14 @@ func TestPromptAgainstLlamaCpp(t *testing.T) {
 			t.Fatalf("width %d: %d of %d, %.4f", width, top, len(llama), mean)
 		}
 	}
+	// Both widths have filled the expert caches: a token's misses, then a
+	// wide pass's fresh slots and last columns from its arena.
+	checked, err := m.Forward.(*qwen4.Model).CheckCache(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checked == 0 {
+		t.Fatal("no slot was filled")
+	}
+	t.Logf("%d cached experts hold what the host says", checked)
 }

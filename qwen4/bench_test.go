@@ -37,6 +37,13 @@ func TestGenerationProfile(t *testing.T) {
 		text = "Summarize the following notes in one paragraph.\n\n" + strings.Repeat("The bicycle is a human powered vehicle with two wheels attached to a frame, one behind the other. "+
 			"Its history spans more than two centuries of invention, rivalry and slow refinement in many countries. ", 24)
 	}
+	if f := os.Getenv("GOLEM_QWEN4_PROMPT"); f != "" {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text = string(b)
+	}
 	ids := m.Vocab.Encode(text, false, true)
 	pc0, ph0 := inner.Times()
 	t0 := time.Now()
@@ -89,6 +96,25 @@ func TestGenerationProfile(t *testing.T) {
 	fmt.Printf("generation %d tokens in %v (%.2f t/s)\n", n, gen, float64(n)/gen.Seconds())
 	fmt.Printf("per token: card %v, cache host %v, other %v\n", (card-card0)/time.Duration(n), (host-host0)/time.Duration(n), (gen-(card-card0)-(host-host0))/time.Duration(n))
 	fmt.Printf("cache hits %.1f%% over generation (%d picks)\n", 100*float64(hits-hits0)/float64(picks-picks0), picks-picks0)
+	// A server reads prompt after prompt: the second one is its steady state.
+	if os.Getenv("GOLEM_QWEN4_AGAIN") != "" {
+		second := "Answer briefly. " + text
+		if f := os.Getenv("GOLEM_QWEN4_PROMPT2"); f != "" {
+			b, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			second = string(b)
+		}
+		again := m.Vocab.Encode(second, false, true)
+		inner.Reset()
+		c0, h0 := inner.Times()
+		t0 = time.Now()
+		m.Forward.ForwardBatch(again, 0)
+		took := time.Since(t0)
+		c1, h1 := inner.Times()
+		fmt.Printf("second prefill %d tokens in %v (%.1f t/s), card %v, cache host %v\n", len(again), took, float64(len(again))/took.Seconds(), c1-c0, h1-h0)
+	}
 }
 
 // TestTokenProfile is the card's timeline of one generated token.

@@ -6,6 +6,7 @@ package vk
 // prefill's host time.
 
 import (
+	"bytes"
 	_ "embed"
 	"fmt"
 	"sort"
@@ -174,4 +175,56 @@ func sortMisses(misses []int, dests []int32) {
 	}
 	copy(misses, m2)
 	copy(dests, d2)
+}
+
+// CheckQwen4Slots reads back the first `blocks` cached blocks' slots and
+// holds each to the expert the host believes is there, laid out by the host.
+// It is for tests: the cache is filled by three paths (a narrow miss, a wide
+// pass's arena, a fresh slot), and a slot holding the wrong expert would only
+// show as a slightly worse answer.
+func (p *QwenPipeline) CheckQwen4Slots(blocks int) (checked int, err error) {
+	q := p.q4
+	for _, i := range p.cuts() {
+		if blocks == 0 {
+			break
+		}
+		blocks--
+		b := q.ffn[i]
+		for k := range b.src {
+			back, err := p.d.Readback(b.pools[k].Size(), bufferUsageStorage|bufferUsageTransferDst)
+			if err != nil {
+				return checked, err
+			}
+			prog, err := p.d.Compile(func(r *Recorder) { r.Copy(back, 0, b.pools[k], b.pools[k].Size()) })
+			if err != nil {
+				back.Close()
+				return checked, err
+			}
+			err = prog.Run()
+			prog.Close()
+			if err != nil {
+				back.Close()
+				return checked, err
+			}
+			got := back.Bytes()
+			for sl, e := range b.holds {
+				if e < 0 {
+					continue
+				}
+				want, err := b.src[k].layout(e)
+				if err != nil {
+					back.Close()
+					return checked, err
+				}
+				n := b.src[k].cardBytes
+				if !bytes.Equal(got[sl*n:(sl+1)*n], want) {
+					back.Close()
+					return checked, fmt.Errorf("vk: block %d stack %d slot %d does not hold expert %d", i, k, sl, e)
+				}
+				checked++
+			}
+			back.Close()
+		}
+	}
+	return checked, nil
 }
