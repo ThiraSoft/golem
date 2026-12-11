@@ -540,6 +540,9 @@ func (c *Context) savesFor(ids []int32, embeds [][]float32, from, parted int) []
 		return nil
 	}
 	var out []int
+	// Where it parted, or the boundary before, on an engine whose copies
+	// stand only on some positions.
+	parted -= parted % c.runner.CheckpointAlign()
 	for at := (from/checkpointEvery + 1) * checkpointEvery; at < len(ids); at += checkpointEvery {
 		out = append(out, at)
 	}

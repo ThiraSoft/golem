@@ -72,6 +72,7 @@ func (m *Model) UseVulkanStack() error {
 		Eps: cfg.Eps, SigmoidGate: true, PassWidth: passWidth,
 		// A draft needs the delta nets' state copied aside, to undo it.
 		Snapshots: m.drafts(), Drafts: m.draftDepth(),
+		Checkpoints: m.checkpoints,
 		Qwen4: &vk.Qwen4Shape{Streams: 4, Rank: 256, Experts: 256, Used: 8,
 			ExpertFFN: 512, SharedFFN: 512, PLEBlock: 1},
 	}
@@ -415,4 +416,81 @@ func (m *Model) CheckCache(blocks int) (int, error) {
 		return 0, nil
 	}
 	return m.pipe.CheckQwen4Slots(blocks)
+}
+
+// SetCheckpoints asks for n copies of the delta nets' state per conversation,
+// kept aside so that a prompt parting from what a slot holds starts from the
+// latest copy it shares rather than from nothing. It must be called before
+// UseVulkanStack.
+func (m *Model) SetCheckpoints(n int) { m.checkpoints = max(n, 0) }
+
+// Checkpoints is how many copies a slot may keep, which is none off the card.
+func (m *Model) Checkpoints() int {
+	if m.pipe == nil {
+		return 0
+	}
+	return m.pipe.Checkpoints()
+}
+
+// CheckpointAlign is the multiple of positions a copy can be taken at. The
+// indexer pools a pool's four raw keys when its last position is read, from a
+// ring the slot overwrites as it goes on: a copy taken inside a pool would
+// come back to raw keys that are no longer there.
+func (m *Model) CheckpointAlign() int { return 4 }
+
+// SaveCheckpoint keeps the state of the slot in use as its checkpoint k, and
+// how many tokens it has read.
+func (m *Model) SaveCheckpoint(k int) error {
+	if n := len(m.slots[m.active].tokens); n%m.CheckpointAlign() != 0 {
+		return fmt.Errorf("qwen4: a checkpoint after %d tokens is inside a pool of four", n)
+	}
+	if err := m.pipe.UseSlot(m.active); err != nil {
+		return err
+	}
+	if err := m.pipe.SaveCheckpoint(k); err != nil {
+		return err
+	}
+	if err := m.pipe.SaveQwen4History(k, len(m.slots[m.active].tokens)); err != nil {
+		return err
+	}
+	if m.ckLen == nil {
+		m.ckLen = make([][]int, len(m.slots))
+	}
+	if m.ckLen[m.active] == nil {
+		m.ckLen[m.active] = make([]int, m.pipe.Checkpoints())
+	}
+	m.ckLen[m.active][k] = len(m.slots[m.active].tokens)
+	return nil
+}
+
+// RestoreCheckpoint puts the slot in use back to its checkpoint k: the delta
+// nets' state, the rows of the per-layer embedding's ring its convolution
+// reads back, and the tokens the n-gram embedding looks back over. The
+// attentions need nothing, their caches are indexed by position. The row the
+// prediction block reads beside the next token is not in the copy and is
+// cleared, as a new conversation starts it: a draft or two may be lost, never
+// a token of the answer.
+func (m *Model) RestoreCheckpoint(k int) error {
+	if m.ckLen == nil || m.ckLen[m.active] == nil {
+		return fmt.Errorf("qwen4: slot %d has no checkpoint %d", m.active, k)
+	}
+	n := m.ckLen[m.active][k]
+	s := &m.slots[m.active]
+	if n <= 0 || n > len(s.tokens) {
+		return fmt.Errorf("qwen4: checkpoint %d stands after %d tokens, the slot holds %d", k, n, len(s.tokens))
+	}
+	if err := m.pipe.UseSlot(m.active); err != nil {
+		return err
+	}
+	if err := m.pipe.RestoreCheckpoint(k); err != nil {
+		return err
+	}
+	if err := m.pipe.RestoreQwen4History(k, n); err != nil {
+		return err
+	}
+	if err := m.pipe.ResetQwen4Prev(); err != nil {
+		return err
+	}
+	s.tokens = s.tokens[:n]
+	return nil
 }

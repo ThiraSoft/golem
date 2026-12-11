@@ -233,7 +233,11 @@ type qwen4State struct {
 	// The per-layer embedding.
 	pleIn, pleEmb, pleKey, pleKeyN, pleQueryN *Buffer
 	pleValue, pleGated, pleHist               *Buffer
-	pleKeyW, pleValueW                        *Buffer
+	// pleCk keeps, for every checkpoint of every slot, the pleTaps rows of
+	// pleHist before the position the checkpoint stands at: the convolution
+	// reads them, and the ring is written over once the slot goes on.
+	pleCk              *Buffer
+	pleKeyW, pleValueW *Buffer
 	// pleQuant: the two projections are a quantized format (the plain
 	// quants' Q8_0) rather than BF16, and read the embedding's Q8_0 form.
 	pleQuant                       bool
@@ -552,6 +556,49 @@ func (p *QwenPipeline) SetQwen4Head(m Qwen4Mixer) error {
 	return err
 }
 
+// pleTaps is how far back the per-layer embedding's convolution reads:
+// taps at nine, six and three positions (shaders/qwen4_ple.comp).
+const pleTaps = 9
+
+// SaveQwen4History keeps, as checkpoint k of the slot in use, the rows of
+// the per-layer embedding's ring that a slot at position pos reads back. It
+// goes with SaveCheckpoint, which keeps the delta nets' state.
+func (p *QwenPipeline) SaveQwen4History(k, pos int) error {
+	return p.qwen4History(k, pos, true)
+}
+
+// RestoreQwen4History puts those rows back in the ring, where a slot back at
+// position pos reads them.
+func (p *QwenPipeline) RestoreQwen4History(k, pos int) error {
+	return p.qwen4History(k, pos, false)
+}
+
+func (p *QwenPipeline) qwen4History(k, pos int, save bool) error {
+	q, s := p.q4, p.shape
+	if q == nil || q.pleHist == nil {
+		return nil
+	}
+	if k < 0 || k >= s.Checkpoints {
+		return fmt.Errorf("vk: checkpoint %d of the %d a slot keeps", k, s.Checkpoints)
+	}
+	row := s.Dim * s.Qwen4.Streams * 4
+	return p.d.Submit(func(r *Recorder) {
+		for j := 0; j < pleTaps; j++ {
+			at := pos - pleTaps + j
+			if at < 0 {
+				continue
+			}
+			ring := (p.slot*q.ring + at%q.ring) * row
+			ck := ((p.slot*s.Checkpoints+k)*pleTaps + j) * row
+			if save {
+				r.CopyFrom(q.pleCk, ck, q.pleHist, ring, row)
+			} else {
+				r.CopyFrom(q.pleHist, ring, q.pleCk, ck, row)
+			}
+		}
+	})
+}
+
 // SetQwen4PLE uploads the per-layer embedding.
 func (p *QwenPipeline) SetQwen4PLE(w Qwen4PLE) error {
 	s := p.shape
@@ -572,6 +619,7 @@ func (p *QwenPipeline) SetQwen4PLE(w Qwen4PLE) error {
 		{&q.pleEmb, s.Dim * wide * 4}, {&q.pleKey, hcw * wide * 4}, {&q.pleKeyN, hcw * wide * 4},
 		{&q.pleQueryN, hcw * wide * 4}, {&q.pleValue, s.Dim * wide * 4}, {&q.pleGated, hcw * wide * 4},
 		{&q.pleHist, s.slots() * q.ring * hcw * 4},
+		{&q.pleCk, max(4, s.slots()*s.Checkpoints*pleTaps*hcw*4)},
 	} {
 		if *l.into, err = p.local(l.bytes); err != nil {
 			return err

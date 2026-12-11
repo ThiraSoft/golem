@@ -299,6 +299,19 @@ func (r *Runner) Checkpoints() int {
 	return 0
 }
 
+// checkpointAligner is an engine whose copies stand only on some positions.
+type checkpointAligner interface{ CheckpointAlign() int }
+
+// CheckpointAlign is the multiple of positions a copy can be taken at: four
+// for qwen4, whose indexer pools keys four positions at a time and cannot
+// pool again the ones a slot no longer holds; one for the others.
+func (r *Runner) CheckpointAlign() int {
+	if a, ok := r.engine.(checkpointAligner); ok {
+		return max(a.CheckpointAlign(), 1)
+	}
+	return 1
+}
+
 // SaveCheckpoint keeps the state of one slot as its checkpoint k.
 func (r *Runner) SaveCheckpoint(slot, k int) (err error) {
 	r.do(func() {

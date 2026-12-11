@@ -476,6 +476,44 @@ func TestARecurrentCacheResumesFromWhereItLastParted(t *testing.T) {
 	}
 }
 
+// An engine whose copies stand only every few positions, as qwen4's do: its
+// indexer pools keys four positions at a time. The copy where a prompt parts
+// goes back to the boundary before it, and the next prompt feeds the rest.
+type aligningEngine struct {
+	checkpointEngine
+	align int
+}
+
+func (e *aligningEngine) CheckpointAlign() int { return e.align }
+
+func TestARecurrentCacheKeepsItsCopiesOnTheEngineBoundary(t *testing.T) {
+	sheet := make([]int32, 601)
+	for i := range sheet {
+		sheet[i] = int32(1000 + i)
+	}
+	prompt := func(context int32) []int32 {
+		return append(append([]int32(nil), sheet...), context, context, context)
+	}
+	e := &aligningEngine{checkpointEngine{copies: 2}, 4}
+	c := NewContext(running(t, e), 0, 4096, time.Now, 0)
+	c.SetRecurrent(true)
+
+	for i, want := range []int{604, 604, 4, 4} {
+		fed, err := c.Prefill(prompt(int32(i+1)), scores())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fed != want {
+			t.Fatalf("prompt %d: fed %d, want %d", i, fed, want)
+		}
+	}
+	for k, n := range e.saved {
+		if n%4 != 0 {
+			t.Fatalf("copy %d taken after %d tokens, not on a boundary of 4", k, n)
+		}
+	}
+}
+
 // An engine that hangs the client up once it has carried a number of passes.
 type hangingUpEngine struct {
 	recordingEngine

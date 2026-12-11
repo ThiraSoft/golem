@@ -2687,6 +2687,19 @@ func (p *QwenPipeline) ResetState() error {
 	})
 }
 
+// ResetQwen4Prev clears the slot in use's row of the hidden state Qwen4's
+// prediction block reads beside the next token, as ResetState does, and
+// nothing else. A slot put back to a checkpoint has not kept that row.
+func (p *QwenPipeline) ResetQwen4Prev() error {
+	if p.q4 == nil || p.q4.mtp == nil {
+		return nil
+	}
+	row := p.q4.mtp.prev.Size() / p.shape.slots()
+	return p.d.Submit(func(r *Recorder) {
+		r.FillRange(p.q4.mtp.prev, p.slot*row, row, 0)
+	})
+}
+
 func (p *QwenPipeline) Close() {
 	if p.q4 != nil {
 		p.q4.close()

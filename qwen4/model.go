@@ -37,6 +37,12 @@ type Model struct {
 	mtpFile *tensors.GGUF // the block's own file, when it came apart
 	noDraft bool
 	depth   int
+
+	// checkpoints is how many state copies a slot was asked to keep, and
+	// ckLen, slot by slot, how many tokens each copy was taken after; see
+	// SetCheckpoints.
+	checkpoints int
+	ckLen       [][]int
 }
 
 // mtpWeights is the prediction block: an ordinary attention block behind a
