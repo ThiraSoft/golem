@@ -587,7 +587,20 @@ func (d *Device) newBuffer(size uint64, usage uint32, props uint32) (*Buffer, er
 // six buffers to Local took a prefill of sixty-four positions on the Qwen3 4B
 // from 71.9 milliseconds to 46.9, and a token of the 26B from 96.8 to 102.8 a
 // second. Anything a kernel writes and a kernel reads belongs in Local.
+//
+// It asks for cached memory first, and that is about the machine rather than
+// the buffer. The driver hands out uncached host memory as write-combined
+// pages, and when they are freed the kernel's TTM pool keeps them, up to half
+// the RAM by default, out of MemAvailable and ahead of the page cache: a day
+// of runs left 15.8 GiB pooled on a 32 GiB machine, and Qwen4's expert cache,
+// whose misses the page cache serves, fell from 58 tokens a second to 21
+// (2026-12-11). Cached pages are not pooled; they go back when the process
+// ends.
 func (d *Device) Host(size int, usage uint32) (*Buffer, error) {
+	b, err := d.newBuffer(uint64(size), usage, memoryHostVisible|memoryHostCoherent|memoryHostCached)
+	if err == nil {
+		return b, nil
+	}
 	return d.newBuffer(uint64(size), usage, memoryHostVisible|memoryHostCoherent)
 }
 
