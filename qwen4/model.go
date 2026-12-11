@@ -300,8 +300,10 @@ func (m *Model) ForwardBatch(ids []int32, pos int) [][]float32 {
 func (m *Model) ForwardSlots(ids []int32, slots, positions []int) [][]float32 {
 	out := make([][]float32, len(ids))
 	if m.pipe != nil {
-		for j, id := range ids {
-			out[j] = m.forwardCard([]int32{id}, slots[j], positions[j])[0]
+		// A column at a time read a prompt at a tenth of ForwardBatch's rate:
+		// each stretch of one slot's consecutive positions goes in one pass.
+		for _, r := range slotRuns(slots, positions) {
+			copy(out[r[0]:r[1]], m.forwardCard(ids[r[0]:r[1]], slots[r[0]], positions[r[0]]))
 		}
 		return out
 	}
@@ -310,6 +312,22 @@ func (m *Model) ForwardSlots(ids []int32, slots, positions []int) [][]float32 {
 	}
 	return out
 }
+
+// slotRuns cuts a batch into stretches [from, to) of one slot at consecutive
+// positions, in order.
+func slotRuns(slots, positions []int) [][2]int {
+	var runs [][2]int
+	for from := 0; from < len(slots); {
+		to := from + 1
+		for to < len(slots) && slots[to] == slots[from] && positions[to] == positions[to-1]+1 {
+			to++
+		}
+		runs = append(runs, [2]int{from, to})
+		from = to
+	}
+	return runs
+}
+
 func (m *Model) Logits(x, out []float32) {
 	if m.gpuHead == nil {
 		copy(out, project(m.head, x))
