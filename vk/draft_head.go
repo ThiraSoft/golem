@@ -3,6 +3,7 @@ package vk
 import (
 	_ "embed"
 	"fmt"
+	"math"
 	"unsafe"
 
 	"github.com/ThiraSoft/golem/nn"
@@ -227,22 +228,23 @@ func (p *QwenPipeline) install(h *draftHead) {
 func (p *QwenPipeline) HasDraftHead() bool { return p.draft != nil || p.guess != nil }
 
 // DraftTokenAt runs the prediction block and a head behind it, and answers the
-// token at the head's peak and the block's output-normed state, which the next
-// guess of a chain reads as its hidden half.
-func (p *QwenPipeline) DraftTokenAt(eh []float32, at QwenPlace) (int32, []float32, error) {
+// token at the head's peak, the softmax there, and the block's output-normed
+// state, which the next guess of a chain reads as its hidden half. A guessing
+// head's softmax is over its own rows only.
+func (p *QwenPipeline) DraftTokenAt(eh []float32, at QwenPlace) (int32, float32, []float32, error) {
 	s := p.shape
 	h := p.guess
 	if h == nil {
 		h = p.draft
 	}
 	if h == nil {
-		return 0, nil, fmt.Errorf("vk: the pipeline carries no draft head")
+		return 0, 0, nil, fmt.Errorf("vk: the pipeline carries no draft head")
 	}
 	if len(eh) != s.Dim*2 {
-		return 0, nil, fmt.Errorf("vk: the prediction block takes %d floats, given %d", s.Dim*2, len(eh))
+		return 0, 0, nil, fmt.Errorf("vk: the prediction block takes %d floats, given %d", s.Dim*2, len(eh))
 	}
 	if at.Pos >= s.MaxContext {
-		return 0, nil, fmt.Errorf("vk: position %d is past the %d the pipeline was built for", at.Pos, s.MaxContext)
+		return 0, 0, nil, fmt.Errorf("vk: position %d is past the %d the pipeline was built for", at.Pos, s.MaxContext)
 	}
 	copy(p.mtp.ehIn.Floats(), eh)
 	p.setPlace(at)
@@ -252,19 +254,20 @@ func (p *QwenPipeline) DraftTokenAt(eh []float32, at QwenPlace) (int32, []float3
 			p.recordHead(r, h, 1)
 		})
 		if err != nil {
-			return 0, nil, err
+			return 0, 0, nil, err
 		}
 		h.pass = prog
 	}
 	if err := h.pass.Run(); err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
-	row := *(*uint32)(unsafe.Pointer(&h.best.Bytes()[0]))
+	best := unsafe.Slice((*uint32)(unsafe.Pointer(&h.best.Bytes()[0])), 2)
+	row := best[0]
 	tok := int32(row)
 	if h.ids != nil {
 		tok = h.ids[row]
 	}
-	return tok, p.stage.Floats()[:s.Dim], nil
+	return tok, math.Float32frombits(best[1]), p.stage.Floats()[:s.Dim], nil
 }
 
 // PeaksOf is the token at the head's peak for each of the last pass's first

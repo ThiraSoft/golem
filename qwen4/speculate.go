@@ -17,8 +17,8 @@ package qwen4
 
 import (
 	"fmt"
-	"os"
-	"strconv"
+
+	"github.com/ThiraSoft/golem/sample"
 
 	"github.com/ThiraSoft/golem/vk"
 )
@@ -186,13 +186,4 @@ func argmax(v []float32) int32 {
 // level on code.
 const defaultPMin = 0.9
 
-// draftPMin is the confidence below which a step stops drafting, as
-// llama.cpp's --draft-p-min: GOLEM_DRAFT_P_MIN when set, 0 drafting every
-// step to its depth.
-func draftPMin() float32 {
-	v, err := strconv.ParseFloat(os.Getenv("GOLEM_DRAFT_P_MIN"), 32)
-	if err != nil {
-		return defaultPMin
-	}
-	return float32(v)
-}
+func draftPMin() float32 { return sample.DraftPMin(defaultPMin) }

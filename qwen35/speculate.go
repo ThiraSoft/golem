@@ -2,6 +2,7 @@ package qwen35
 
 import (
 	"fmt"
+	"github.com/ThiraSoft/golem/sample"
 	"os"
 	"strconv"
 
@@ -86,6 +87,9 @@ type Speculator struct {
 	// peak says the caller's pick is the row's peak and nothing else, so the
 	// card can find it where the row is written; see SetPeak.
 	peak bool
+	// pMin is how sure a guess must be for another to follow it in the same
+	// step; see sample.DraftPMin.
+	pMin float32
 
 	eh     []float32
 	draft  []float32
@@ -120,7 +124,7 @@ func (m *Model) NewSpeculator() (*Speculator, error) {
 	if !m.Speculate() {
 		return nil, fmt.Errorf("qwen35: this model cannot draft (prediction block on the card: %v)", m.HasMTP())
 	}
-	s := &Speculator{m: m, depth: max(m.draftDepth, 1)}
+	s := &Speculator{m: m, depth: m.depth(), pMin: sample.DraftPMin(defaultPMin)}
 	s.eh = make([]float32, m.Cfg.Dim*2)
 	s.draft = make([]float32, m.Cfg.Vocab)
 	s.verify = make([][]float32, s.depth+1)
@@ -171,7 +175,7 @@ func (s *Speculator) StepAt(token int32, hidden []float32, at Place, pick func([
 	for i := 1; i <= s.depth; i++ {
 		places[i] = places[i-1].Next()
 	}
-	guesses := make([]int32, s.depth)
+	guesses := make([]int32, 0, s.depth)
 	prev, h := token, hidden
 	for i := 0; i < s.depth; i++ {
 		m.W.TokenEmbd.Row(int(prev), s.eh[:dim])
@@ -179,13 +183,16 @@ func (s *Speculator) StepAt(token int32, hidden []float32, at Place, pick func([
 		copy(s.eh[dim:], h)
 		nn.RMSNormPlain(s.eh[dim:], m.W.MTP.HNorm, m.Cfg.Eps)
 		if m.gpuPipe.HasDraftHead() {
-			tok, out, err := m.gpuPipe.DraftTokenAt(s.eh, places[i].gpu())
+			tok, sure, out, err := m.gpuPipe.DraftTokenAt(s.eh, places[i].gpu())
 			if err != nil {
 				return nil, nil, err
 			}
 			h = append(h[:0:0], out...)
-			guesses[i] = tok
-			prev = guesses[i]
+			guesses = append(guesses, tok)
+			prev = tok
+			if sure < s.pMin {
+				break
+			}
 			continue
 		}
 		out, err := m.gpuPipe.DraftMTPAt(s.eh, places[i].gpu())
@@ -194,9 +201,13 @@ func (s *Speculator) StepAt(token int32, hidden []float32, at Place, pick func([
 		}
 		h = append([]float32(nil), out...)
 		m.Logits(h, s.draft)
-		guesses[i] = argmax(s.draft)
+		guesses = append(guesses, argmax(s.draft))
 		prev = guesses[i]
 	}
+	// A step that stopped short of its depth runs only as many columns as it
+	// guessed.
+	n := len(guesses)
+	places = places[:n+1]
 
 	// 2. Run `token` and the guesses through the trunk together. One reading
 	//    of the weights answers all of them, which is the whole of the bargain.
@@ -208,7 +219,7 @@ func (s *Speculator) StepAt(token int32, hidden []float32, at Place, pick func([
 	for i, pl := range places {
 		gpu[i] = pl.gpu()
 	}
-	out, err := m.gpuPipe.ForwardSpeculativeAt(s.embed, gpu)
+	out, err := m.gpuPipe.ForwardSpeculativeAt(s.embed[:n+1], gpu)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -222,11 +233,11 @@ func (s *Speculator) StepAt(token int32, hidden []float32, at Place, pick func([
 			return nil, nil, err
 		}
 	} else {
-		m.LogitsBatch(states, s.verify)
+		m.LogitsBatch(states, s.verify[:len(states)])
 	}
 
 	// 3. Keep the guesses the model agrees with, up to the first it does not.
-	decided := make([]int32, 0, s.depth+1)
+	decided := make([]int32, 0, n+1)
 	kept := 0
 	for i := 0; ; i++ {
 		var truth int32
@@ -236,14 +247,14 @@ func (s *Speculator) StepAt(token int32, hidden []float32, at Place, pick func([
 			truth = pick(s.verify[i])
 		}
 		decided = append(decided, truth)
-		if i == s.depth || truth != guesses[i] {
+		if i == n || truth != guesses[i] {
 			break
 		}
 		kept++
 	}
-	s.Drafted += s.depth
+	s.Drafted += n
 	s.Accepted += kept
-	if kept < s.depth {
+	if kept < n {
 		// The columns past the last kept guess never happened: the keys they
 		// wrote will be overwritten, and the delta nets go back to the copy
 		// taken at the start of the first of them.
@@ -278,4 +289,22 @@ func (m *Model) guessRows() ([]int32, []byte) {
 		rows = append(rows, head.Data[int(id)*rowBytes:int(id+1)*rowBytes]...)
 	}
 	return ids, rows
+}
+
+// defaultDepth and defaultPMin are a step's most guesses when the caller names
+// none, and how sure a guess must be for the next to be made. Bonsai 2 27B
+// PQ2_0, RX 9070 XT, 2026-12-11, song / code, tokens a second: 83.8 / 92.6 at
+// one guess, 85.8 / 99.3 at three every step, 91.9 / 103.7 at three with
+// 0.75 (0.9: 91.0 / 99.2, 0.5: 91.1 / 102.2). Output identical throughout.
+const (
+	defaultDepth = 3
+	defaultPMin  = 0.75
+)
+
+// depth is the caller's number of guesses a step, or defaultDepth.
+func (m *Model) depth() int {
+	if m.draftDepth <= 0 {
+		return defaultDepth
+	}
+	return m.draftDepth
 }

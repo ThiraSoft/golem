@@ -32,7 +32,8 @@ type Model struct {
 	// upload happens later and elsewhere.
 	noDraft bool
 	// draftDepth is how many tokens a speculative step guesses, the
-	// prediction block run on its own output that many times; zero means one.
+	// prediction block run on its own output that many times; zero means
+	// defaultDepth.
 	// Like noDraft it has to be known before the upload, because every guess
 	// past the first is another copy of the recurrence on the card.
 	draftDepth int
