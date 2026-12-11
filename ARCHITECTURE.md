@@ -69,16 +69,15 @@ It is not bit-identical to the CPU path and cannot be: the two sum the same prod
 
 There is no cgo: `vk/` opens `libvulkan.so.1` through `purego`, and `CGO_ENABLED=0 go build ./...` still passes. A machine with no Vulkan loader is one where the flag fails and everything else works.
 
-### The full comparison, 2026-09-03
+### The full comparison
 
-The README carries the two columns that matter. This is all four widths, from
-the same sitting: an RX 9070 XT against llama.cpp's Vulkan build (`ba1df050f`,
+The README carries the Gemma 4 26B A4B, measured on 2026-12-11. This is all four
+widths for the other models, from one sitting: an RX 9070 XT against llama.cpp's Vulkan build (`ba1df050f`,
 b9603) on the same Q4_0 files, both sides warmed before timing, the desktop
 holding 1.0 GiB of the card throughout.
 
 | tokens a second | golem gen | llama gen | golem pp64 | llama pp64 | golem pp256 | llama pp256 | golem pp512 | llama pp512 |
 | --------------- | --------: | --------: | ---------: | ---------: | ----------: | ----------: | ----------: | ----------: |
-| Gemma 4 26B A4B | **153.4** |     125.1 |   **2051** |       1050 |    **3940** |        2867 |    **4434** |        4059 |
 | Gemma 4 12B     |  **72.3** |      64.6 |   **1555** |       1204 |    **2674** |        2561 |        2901 |        2978 |
 | Qwen3 4B        | **180.5** |     172.0 |   **4015** |       3164 |    **6252** |        5702 |        5977 |        7117 |
 | Qwen3 0.6B      |     368.2 | **407.9** |  **13230** |      10064 |   **22711** |       19440 |       23445 |       23677 |
@@ -86,22 +85,13 @@ holding 1.0 GiB of the card throughout.
 Generation is the median of three runs and the prompt columns are one run each.
 
 Reading a prompt, golem is the faster of the two on every model at sixty-four
-and two hundred and fifty-six positions, by a factor of one and nine tenths on
-the 26B A4B at sixty-four. At five hundred and twelve it is ahead on the 26B
-A4B and behind on the other three, because a wide pass is where llama.cpp's
-tiled kernels have the most to amortise.
+and two hundred and fifty-six positions. At five hundred and twelve it is
+behind on these three, because a wide pass is where llama.cpp's tiled kernels
+have the most to amortise.
 
-Generating, golem is ahead on three of the four (23 % on the 26B A4B, 12 % on
-the 12B, 5 % on the 4B) and 11 % behind on the 0.6B, which spends a token in
-dispatch latency rather than in arithmetic.
-
-**That is a change of direction from the table of 2026-08-31**, which had golem
-two to nine per cent behind on generation across the board. Both columns were
-remeasured. llama.cpp's own generation figures agree with themselves to half a
-per cent across two passes, so the movement is golem's. What moved it is not
-one thing: the two-bit and three-bit kernels, the split residency, a
-double-buffered upload path, and a logit head that now claims its device memory
-before the blocks take all of it. No attempt is made here to divide the credit.
+Generating, golem is ahead on two of the three (12 % on the 12B, 5 % on the
+4B) and 11 % behind on the 0.6B, which spends a token in dispatch latency
+rather than in arithmetic.
 
 ### K-quants on the card
 

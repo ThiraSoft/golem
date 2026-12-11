@@ -32,7 +32,7 @@ No Go toolchain? Take a static binary from [the releases](https://github.com/Thi
 
 On one RX 9070 XT, every figure a benchmark in this repository:
 
-- **Gemma 4 26B A4B at 153 tokens a second**, against 125 for llama.cpp on the same file.
+- **Gemma 4 26B A4B at 139 tokens a second**, against 119 for llama.cpp on the same file.
 - **The same 26B in 5 GB of VRAM at 56 tokens a second**, experts left in system memory.
 - **Bonsai 2 27B at 46 tokens a second**, and 63 when it drafts.
 - **A Krea 2 picture in 8.9 seconds**, the same picture ComfyUI draws for the same seed.
@@ -230,11 +230,20 @@ golemquant -model Qwen3-4B-BF16.gguf -out Qwen3-4B.golem -bits 3 -calib wiki.txt
 
 ## Speed
 
-On an RX 9070 XT against llama.cpp's Vulkan build (`ba1df050f`, b9603), same Q4_0 files, both sides warmed, measured on 2026-09-03 in one sitting. Tokens a second, higher is better:
+On an RX 9070 XT against llama.cpp's Vulkan build (`8fe90e1fb`), the same Q4_0 file, both sides warmed. Tokens a second, higher is better:
+
+| Gemma 4 26B A4B | golem | llama.cpp |
+| --- | ---: | ---: |
+| A 1024-token answer, end to end | **139.2** | 118.6 |
+| A token through the model, no sampling | **140.6** | 128.3 |
+| A prompt of 512 | **3906** | 3634 to 3886 |
+
+On this AMD card golem is the faster of the two. On a short answer the two are level: the card takes a couple of seconds to raise its clock, and golem's kernels gain more from that clock than llama.cpp's do.
+
+The other models, same card against llama.cpp b9603 (`ba1df050f`), same Q4_0 files, both sides warmed:
 
 | | golem gen | llama gen | golem pp512 | llama pp512 |
 | --- | ---: | ---: | ---: | ---: |
-| Gemma 4 26B A4B | **153.4** | 125.1 | **4434** | 4059 |
 | Gemma 4 12B | **72.3** | 64.6 | 2901 | **2978** |
 | Qwen3 4B | **180.5** | 172.0 | 5977 | **7117** |
 | Qwen3 0.6B | 368.2 | **407.9** | 23445 | **23677** |
