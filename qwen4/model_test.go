@@ -290,11 +290,12 @@ func TestDraftingAcrossSlots(t *testing.T) {
 		}
 	}
 	// turns is how many steps each slot takes before the other's turn.
-	run := func(turns [2]int) (kept, steps [2]int) {
+	run := func(turns [2]int, peak bool) (kept, steps [2]int) {
 		sp, err := inner.NewSpeculator()
 		if err != nil {
 			t.Fatal(err)
 		}
+		sp.SetPeak(peak)
 		var got [2][]int32
 		var tok [2]int32
 		var pos [2]int
@@ -332,8 +333,14 @@ func TestDraftingAcrossSlots(t *testing.T) {
 		}
 		return kept, steps
 	}
-	keptAlone, stepsAlone := run([2]int{n, n})
-	keptTurns, stepsTurns := run([2]int{3, 2})
+	keptAlone, stepsAlone := run([2]int{n, n}, false)
+	keptTurns, stepsTurns := run([2]int{3, 2}, false)
+	// The verifying peaks found on the card are the same tokens the logits
+	// read back give.
+	keptPeak, stepsPeak := run([2]int{3, 2}, true)
+	if keptPeak != keptTurns || stepsPeak != stepsTurns {
+		t.Fatalf("peaks on the card draft differently: %v of %v against %v of %v", keptPeak, stepsPeak, keptTurns, stepsTurns)
+	}
 	t.Logf("drafts kept per slot: %v of %v one after the other, %v of %v by turns", keptAlone, stepsAlone, keptTurns, stepsTurns)
 	if keptAlone != keptTurns || stepsAlone != stepsTurns {
 		t.Fatalf("a slot drafts differently by turns: %v of %v against %v of %v", keptTurns, stepsTurns, keptAlone, stepsAlone)

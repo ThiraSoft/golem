@@ -131,6 +131,13 @@ func (m *Model) UseVulkanStack() error {
 			ENorm: m.mtp.enorm, HNorm: m.mtp.hnorm, Head: vkMixer(m.mtp.head)}); err != nil {
 			return fail(fmt.Errorf("qwen4: prediction block: %w", err))
 		}
+		// The model's head read once more behind the block, from the same
+		// weights, so that a guess is one recording and one integer back;
+		// see vk/draft_head.go.
+		weights, _ := m.gpuHead.Table()
+		if err := pipe.AddSharedDraftHead(weights, m.head.Quant, m.head.Rows, m.head.Cols); err != nil {
+			return fail(fmt.Errorf("qwen4: draft head: %w", err))
+		}
 		mixtures = append(mixtures[:len(mixtures):len(mixtures)], *b)
 	}
 	if err := pipe.SetQwen4Head(vkMixer(m.final)); err != nil {

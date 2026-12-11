@@ -6,7 +6,9 @@
 //
 // A draft wants a token and not a distribution: reading a quarter of a million
 // logits back to the processor to find their peak costs more than the head
-// that wrote them.
+// that wrote them. What it does want of the distribution is how sure the peak
+// is, so the softmax's value at the peak follows the indices, as float bits:
+// best[columns + col].
 
 layout(local_size_x = 1024) in;
 
@@ -17,6 +19,8 @@ layout(push_constant) uniform Push { uint n; } p;
 
 shared float sv[64];
 shared uint  si[64];
+shared float ss[64];
+shared float peak;
 
 void main() {
     uint t = gl_LocalInvocationID.x;
@@ -38,5 +42,19 @@ void main() {
             if (sv[g] > bv || (sv[g] == bv && si[g] < bi)) { bv = sv[g]; bi = si[g]; }
         }
         best[col] = bi;
+        peak = bv;
+    }
+    barrier();
+    float sum = 0.0;
+    for (uint i = t; i < p.n; i += 1024u) {
+        sum += exp(logits[col * p.n + i] - peak);
+    }
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) { ss[gl_SubgroupID] = sum; }
+    barrier();
+    if (t == 0u) {
+        float total = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; g++) { total += ss[g]; }
+        best[gl_NumWorkGroups.y + col] = floatBitsToUint(1.0 / total);
     }
 }

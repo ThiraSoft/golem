@@ -30,6 +30,9 @@ var argmaxSPIRV []byte
 
 type draftHead struct {
 	rows int
+	// shared says weights belong to another head on the same device, which
+	// frees them.
+	shared bool
 	// ids names the token of each row, and is nil for the model's whole head.
 	ids []int32
 
@@ -95,6 +98,35 @@ func (p *QwenPipeline) AddDraftHead(data []byte, q nn.Quant, rows, cols int, pre
 	return nil
 }
 
+// AddSharedDraftHead is AddDraftHead over weights another head on the same
+// device already holds, in format q: the whole head, verifying and guessing,
+// at no cost in device memory. Qwen4's QuantHead is the other reader.
+func (p *QwenPipeline) AddSharedDraftHead(weights *Buffer, q nn.Quant, rows, cols int) error {
+	if err := p.checkHead(rows, cols, nil); err != nil {
+		return err
+	}
+	pipe, err := p.quants.get(q)
+	if err != nil {
+		return err
+	}
+	h := &draftHead{rows: rows, weights: weights, shared: true}
+	fail := func(err error) error {
+		h.close()
+		return err
+	}
+	if err := p.headBuffers(h, peakColumns); err != nil {
+		return fail(err)
+	}
+	if h.setQuant, err = p.pipeQuant.NewSet([]*Buffer{p.stage, p.normedQ, p.normedS}); err != nil {
+		return fail(err)
+	}
+	if h.setProd, err = pipe.NewSet([]*Buffer{h.weights, p.normedQ, p.normedS, h.logits}); err != nil {
+		return fail(err)
+	}
+	p.install(h)
+	return nil
+}
+
 // AddGolemDraftHead is AddDraftHead for the model's own .golem head, whose
 // weights stay where they are and are read from here as well, by that head's
 // kernels — five bits where the blocks are three or four. pre is the head's
@@ -148,7 +180,7 @@ func (p *QwenPipeline) addGolemHead(k *GolemKernels, weights *Buffer, data []byt
 }
 
 func (p *QwenPipeline) checkHead(rows, cols int, ids []int32) error {
-	if p.mtp == nil {
+	if p.mtp == nil && !p.HasQwen4MTP() {
 		return fmt.Errorf("vk: a draft head needs the prediction block")
 	}
 	if cols != p.shape.Dim {
@@ -167,7 +199,8 @@ func (p *QwenPipeline) headBuffers(h *draftHead, width int) error {
 	if h.logits, err = p.local(h.rows * 4 * width); err != nil {
 		return err
 	}
-	if h.best, err = p.d.Readback(4*width, bufferUsageStorage); err != nil {
+	// A peak's index a column, then the softmax at it a column.
+	if h.best, err = p.d.Readback(8*width, bufferUsageStorage); err != nil {
 		return err
 	}
 	if h.pipeArg, err = p.d.NewPipeline(argmaxSPIRV, 2, 4); err != nil {
@@ -328,6 +361,9 @@ func (h *draftHead) close() {
 	}
 	if h.pipeArg != nil {
 		h.pipeArg.Close()
+	}
+	if h.shared {
+		h.weights = nil
 	}
 	for _, b := range []*Buffer{h.weights, h.signs, h.logits, h.best, h.act} {
 		if b != nil {

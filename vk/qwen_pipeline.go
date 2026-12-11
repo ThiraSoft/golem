@@ -1031,7 +1031,7 @@ func NewQwenPipeline(d *Device, shape QwenShape) (*QwenPipeline, error) {
 	if p.xin, err = d.Host(dim*4, bufferUsageStorage|bufferUsageTransferSrc); err != nil {
 		return nil, err
 	}
-	if p.stage, err = d.Readback(dim*4, bufferUsageStorage); err != nil {
+	if p.stage, err = d.Readback(dim*4, bufferUsageStorage|bufferUsageTransferDst); err != nil {
 		return nil, err
 	}
 	if p.hidden, err = d.Readback(dim*4, bufferUsageStorage); err != nil {

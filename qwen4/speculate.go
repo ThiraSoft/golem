@@ -9,12 +9,16 @@ package qwen4
 // pass. Every token returned is the trunk's own pick: the draft only decides
 // how many come back.
 //
-// How many drafts a step makes is SetDraftDepth's, before the upload: the
-// card keeps a copy of the delta nets' state for each. A second draft reads
-// the block's own residual from the first, as llama.cpp's MTP does.
+// How many drafts a step makes at most is SetDraftDepth's, before the upload:
+// the card keeps a copy of the delta nets' state for each. A second draft
+// reads the block's own residual from the first, as llama.cpp's MTP does, and
+// is made only when the one before it was sure enough (draftPMin): the head's
+// peak and its softmax are found on the card, behind the block.
 
 import (
 	"fmt"
+	"os"
+	"strconv"
 
 	"github.com/ThiraSoft/golem/vk"
 )
@@ -31,16 +35,27 @@ type Speculator struct {
 	draft  []float32
 	verify [][]float32
 
+	// peak says the caller's pick is the row's peak and nothing else, so the
+	// verifying columns' tokens are found on the card and no logits come back.
+	peak bool
+	// pMin is how sure a draft must be for another to follow it in the same
+	// step; the first is always made. Zero drafts depth every step.
+	pMin float32
+
 	// Accepted and Drafted count the run's drafts and the ones kept.
 	Accepted, Drafted int
 }
+
+// SetPeak says whether the caller's pick is a plain argmax: no temperature,
+// no penalty, no grammar.
+func (s *Speculator) SetPeak(on bool) { s.peak = on }
 
 // NewSpeculator prepares the model to draft.
 func (m *Model) NewSpeculator() (*Speculator, error) {
 	if !m.Speculate() {
 		return nil, fmt.Errorf("qwen4: this model cannot draft: the prediction block is not on the card")
 	}
-	s := &Speculator{m: m, depth: m.draftDepth(), x: make([]float32, m.cfg.Dim), draft: make([]float32, m.cfg.Vocab)}
+	s := &Speculator{m: m, depth: m.draftDepth(), pMin: draftPMin(), x: make([]float32, m.cfg.Dim), draft: make([]float32, m.cfg.Vocab)}
 	s.verify = make([][]float32, s.depth+1)
 	for i := range s.verify {
 		s.verify[i] = make([]float32, m.cfg.Vocab)
@@ -57,7 +72,18 @@ func (s *Speculator) Span() int { return s.depth + 1 }
 // SetDraftDepth says how many tokens a step guesses, before the upload.
 func (m *Model) SetDraftDepth(n int) { m.depth = n }
 
-func (m *Model) draftDepth() int { return max(m.depth, 1) }
+// defaultDepth is the most drafts a step makes when the caller names none.
+// With drafting stopped below defaultPMin it beat a fixed one or two on song,
+// code and JSON alike (2026-12-11, UD Q4_K_M, RX 9070 XT): 61.6 / 58.5 / 59.0
+// tokens a second against 59.8 / 55.7 / 58.3 at one.
+const defaultDepth = 3
+
+func (m *Model) draftDepth() int {
+	if m.depth <= 0 {
+		return defaultDepth
+	}
+	return m.depth
+}
 
 // ResetMTP forgets nothing: the block's cache is indexed by position and
 // written again by the next conversation, and the residual it reads is
@@ -79,7 +105,19 @@ func (s *Speculator) Step(token int32, _ []float32, pos int, pick func([]float32
 	ids[0] = token
 	for k := 0; k < s.depth; k++ {
 		m.embedding.Row(int(ids[k]), s.x)
-		out, err := m.pipe.DraftQwen4(s.x, vk.QwenPlace{Pos: pos + k, T: pos + k, H: pos + k, W: pos + k}, k > 0)
+		at := vk.QwenPlace{Pos: pos + k, T: pos + k, H: pos + k, W: pos + k}
+		if m.pipe.HasDraftHead() {
+			tok, p, err := m.pipe.DraftQwen4Token(s.x, at, k > 0)
+			if err != nil {
+				return nil, nil, err
+			}
+			ids = append(ids, tok)
+			if p < s.pMin {
+				break
+			}
+			continue
+		}
+		out, err := m.pipe.DraftQwen4(s.x, at, k > 0)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -90,18 +128,32 @@ func (s *Speculator) Step(token int32, _ []float32, pos int, pick func([]float32
 	hs := m.forwardPass(ids, m.active, pos, true)
 	decided := make([]int32, 0, s.depth+1)
 	kept := 0
-	m.LogitsBatch(hs, s.verify)
+	var peaks []int32
+	if s.peak && m.pipe.HasDraftHead() {
+		var err error
+		if peaks, err = m.pipe.PeaksOf(len(hs)); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		m.LogitsBatch(hs, s.verify[:len(hs)])
+	}
 	for k := 0; ; k++ {
-		truth := pick(s.verify[k])
+		var truth int32
+		if peaks != nil {
+			truth = peaks[k]
+		} else {
+			truth = pick(s.verify[k])
+		}
 		decided = append(decided, truth)
-		if k == s.depth || truth != ids[k+1] {
+		if k == len(ids)-1 || truth != ids[k+1] {
 			break
 		}
 		kept++
 	}
-	s.Drafted += s.depth
+	drafted := len(ids) - 1
+	s.Drafted += drafted
 	s.Accepted += kept
-	if kept < s.depth {
+	if kept < drafted {
 		// The columns past the last kept draft never happened: the delta
 		// nets go back to the copy taken before the first of them, the
 		// block reads the last kept column's residual, and the n-gram
@@ -127,4 +179,20 @@ func argmax(v []float32) int32 {
 		}
 	}
 	return int32(at)
+}
+
+// defaultPMin is how sure a draft must be for another to follow it. Of 0.5,
+// 0.75 and 0.9, 0.9 drew the most tokens a second on song and JSON and was
+// level on code.
+const defaultPMin = 0.9
+
+// draftPMin is the confidence below which a step stops drafting, as
+// llama.cpp's --draft-p-min: GOLEM_DRAFT_P_MIN when set, 0 drafting every
+// step to its depth.
+func draftPMin() float32 {
+	v, err := strconv.ParseFloat(os.Getenv("GOLEM_DRAFT_P_MIN"), 32)
+	if err != nil {
+		return defaultPMin
+	}
+	return float32(v)
 }

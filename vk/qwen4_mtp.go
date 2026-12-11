@@ -20,6 +20,7 @@ package vk
 import (
 	_ "embed"
 	"fmt"
+	"math"
 	"unsafe"
 
 	"github.com/ThiraSoft/golem/nn"
@@ -63,7 +64,7 @@ type qwen4MTP struct {
 	head            *qwen4Mixer
 	setMixHead      *Set
 
-	draft, fixPrev map[int]*Program
+	draft, fixPrev, peak map[int]*Program
 }
 
 // SetQwen4MTP puts the prediction block's front and head on the card. The
@@ -110,7 +111,7 @@ func (p *QwenPipeline) SetQwen4MTP(d Qwen4MTP) error {
 			return err
 		}
 	}
-	if m.out, err = p.d.Readback(dim*4, bufferUsageStorage); err != nil {
+	if m.out, err = p.d.Readback(dim*4, bufferUsageStorage|bufferUsageTransferSrc); err != nil {
 		return err
 	}
 	p.owned = append(p.owned, m.out)
@@ -231,6 +232,56 @@ func (p *QwenPipeline) DraftQwen4(x []float32, at QwenPlace, chained bool) ([]fl
 	return m.out.Floats()[:p.shape.Dim], nil
 }
 
+// DraftQwen4Token is DraftQwen4 with the whole head read behind the block in
+// the same recording, and its peak found there: one integer comes back where
+// a quarter of a million logits did, with the softmax's value at it. It needs
+// AddSharedDraftHead or AddDraftHead first.
+func (p *QwenPipeline) DraftQwen4Token(x []float32, at QwenPlace, chained bool) (int32, float32, error) {
+	q := p.q4
+	if q == nil || q.mtp == nil {
+		return 0, 0, fmt.Errorf("vk: the pipeline carries no prediction block")
+	}
+	h := p.draft
+	if h == nil {
+		return 0, 0, fmt.Errorf("vk: the pipeline carries no draft head")
+	}
+	m := q.mtp
+	if _, err := p.stagePass([][]float32{x}, []QwenPlace{at}, nil); err != nil {
+		return 0, 0, err
+	}
+	if m.peak == nil {
+		m.peak = map[int]*Program{}
+	}
+	key := p.slot * 2
+	if chained {
+		key++
+	}
+	prog, ok := m.peak[key]
+	if !ok {
+		hcw := p.shape.Dim * p.shape.Qwen4.Streams
+		var err error
+		prog, err = p.d.Compile(func(r *Recorder) {
+			p.copyPlaces(r, 1)
+			p.recordQwen4MTP(r, oneRun, 1, false, chained)
+			r.Copy(m.chain, 0, q.hcX, hcw*4)
+			p.recordMixer(r, m.head, m.setMixHead, nil, 1)
+			r.Barrier()
+			r.Copy(p.stage, 0, m.out, p.shape.Dim*4)
+			r.Barrier()
+			p.recordHead(r, h, 1)
+		})
+		if err != nil {
+			return 0, 0, err
+		}
+		m.peak[key] = prog
+	}
+	if err := prog.Run(); err != nil {
+		return 0, 0, err
+	}
+	best := unsafe.Slice((*uint32)(unsafe.Pointer(&h.best.Bytes()[0])), 2)
+	return int32(best[0]), math.Float32frombits(best[1]), nil
+}
+
 // KeepQwen4Column says the conversation stands after column k of the last
 // pass, not its last one: a speculative pass whose drafts were refused. The
 // prediction block's next draft reads that column's residual.
@@ -265,7 +316,7 @@ func (m *qwen4MTP) close() {
 	if m == nil {
 		return
 	}
-	for _, progs := range []map[int]*Program{m.draft, m.fixPrev} {
+	for _, progs := range []map[int]*Program{m.draft, m.fixPrev, m.peak} {
 		for _, prog := range progs {
 			prog.Close()
 		}
