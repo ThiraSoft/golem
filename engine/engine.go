@@ -424,6 +424,9 @@ func openQwen4(g *tensors.GGUF, maxContext int) (*Model, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The file has these as control pieces: without Show the answer loses the
+	// markers the template reads calls and reasoning by.
+	vocab.Show("<tool_call>", "</tool_call>", "<think>", "</think>")
 	tpl, from := fileTemplate(g, qwen35.NewTemplate(), nil, qwen.DeveloperAsSystem)
 	return &Model{Forward: inner, Vocab: vocab, Template: tpl, TemplateFrom: from, Recurrent: true, Vocabulary: vocab.Size(), Blocks: 40, Sampling: sample.Defaults(), closer: inner}, nil
 }

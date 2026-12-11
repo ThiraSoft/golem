@@ -43,6 +43,7 @@ type Vocab struct {
 	ranks    map[merge.Pair]int
 	specials []special.Token // control, unknown and user-defined, longest text first
 	eog      map[int32]bool
+	shown    map[int32]bool // control pieces Piece writes anyway (Show)
 
 	eos    int32
 	addBOS bool

@@ -106,6 +106,26 @@ func TestPieceHidesControlTokensUnlessAsked(t *testing.T) {
 	}
 }
 
+// A control piece Show names is written in a transcript, and still not read
+// from plain text.
+func TestShowWritesAControlPiece(t *testing.T) {
+	v := openVocab(t)
+
+	id, ok := v.ID("<|im_end|>")
+	if !ok {
+		t.Fatal("this vocabulary has no <|im_end|>")
+	}
+	v.Show("<|im_end|>", "no such piece")
+	if got := v.Piece(id, false); got != "<|im_end|>" {
+		t.Errorf("Piece(%d, false) = %q after Show", id, got)
+	}
+	for _, got := range v.Encode("<|im_end|>", false, false) {
+		if got == id {
+			t.Errorf("plain text encoded to the control piece %d", id)
+		}
+	}
+}
+
 // The stand-ins come back as the bytes they stand for.
 func TestPieceDecodesTheAlphabet(t *testing.T) {
 	v := openVocab(t)

@@ -17,7 +17,7 @@ func (v *Vocab) Piece(id int32, special bool) string {
 	}
 	switch v.Kind(id) {
 	case Control, Unknown:
-		if !special {
+		if !special && !v.shown[id] {
 			return ""
 		}
 		return text
@@ -34,6 +34,23 @@ func (v *Vocab) Piece(id int32, special bool) string {
 			return ""
 		}
 		return string(bytes)
+	}
+}
+
+// Show makes Piece write these control pieces even when special is false.
+// Qwen4's file declares its template markers (<tool_call>, <think>) as
+// control pieces, where Qwen3's had them user-defined: dropped, the answer
+// loses the markers the template reads calls and reasoning by. Only decoding
+// changes; the encoder still reads them as plain text unless asked, so a
+// message cannot forge a call. Texts the vocabulary lacks are ignored.
+func (v *Vocab) Show(texts ...string) {
+	if v.shown == nil {
+		v.shown = make(map[int32]bool, len(texts))
+	}
+	for _, text := range texts {
+		if id, ok := v.ID(text); ok {
+			v.shown[id] = true
+		}
 	}
 }
 
