@@ -37,6 +37,49 @@ given back one network at a time. The text encoder stays in system memory and
 the card reads it across the bus, half a second a prompt, so that
 `Options.Keep` can leave the DiT on the card between pictures.
 
+## From a picture
+
+`Request.Image` with `Request.Denoise` under 1 (`-image` and `-denoise`,
+one of `images` and `denoise` in the server's request) starts from a
+picture, the way ComfyUI's VAEEncode into KSampler does:
+
+```go
+w, h := krea2.StartSize(start, p.MaxPixels()) // the picture's own size, as WritePNG should be told
+img, _, err := p.Generate(krea2.Request{Prompt: "...", Image: start, Denoise: 0.7,
+	Width: w, Height: h, Steps: 8, CFG: 1, Seed: 5}, nil)
+```
+
+The picture is encoded by the VAE's encoder (`vaeenc.go`, the Wan 2.1
+encoder for one frame, which makes it 2D as the decoder is), taken into the
+sampler's space, and mixed with the seed's noise at the first sigma of the
+last `Steps` of `int(Steps / Denoise)` steps: at 8 steps and 0.7, the last
+nine of eleven steps' sigmas. The sampler then runs those eight steps as it
+runs the whole schedule. With no size asked for it is drawn at its own, scaled down to `MaxPixels`
+and cut to multiples of 16 (`StartSize`; the server does so unless `size`
+is given, or with `match_image`). A picture that is the size once cut is
+cropped around its middle as VAEEncode crops, and not resampled; any other is
+cropped to the aspect and scaled as ImageScale does with "bilinear" and
+"center", which aliases a large photo brought down several times. PNG is
+read as LoadImage reads it, to the bit; Go's JPEG decoder is not libjpeg and
+lands a few levels away. At a denoise of
+1 the picture is not read and the answer is the one from the sentence alone,
+to the bit.
+
+The encoder's weights go to the card the first time a picture is encoded,
+about a hundred megabytes, and its working memory is the decoder's.
+
+Against ComfyUI on the same graph (`img2img/`, `img2img_accept/`): the
+encode is 0.05% (rms) from ComfyUI's fp16 one, the latent the sampler starts
+from 0.004%, and fed ComfyUI's model answers the sampler goes through its
+latents to the bit. What is left is the DiT's arithmetic, as from text: the
+cat at 256 × 256 is 26.6 dB from ComfyUI's, the portrait at 768 × 1024 25.7
+dB, the same woman and dress with other folds. The encode takes 0.16 s at
+768 × 1024.
+
+This is not the front's edit graph, which adds the picture to the
+conditioning as well (`Krea2EditRebalance`) and samples with euler: only the
+latent starts from the picture here.
+
 ## The same seed
 
 ComfyUI draws two kinds of noise and both are drawn here bit for bit: the
@@ -111,8 +154,8 @@ between the two. `ChromaStrength` is how far it slides, 1 by default and 4 at
 most, `ChromaSpread` how wide the middle it spares is, as a share of the
 half-diagonal, 0.4 by default.
 
-golem holds the decoder of the VAE and not its encoder, so the colour's
-latent is looked for by asking the decoder: one probe a channel gives the
+The colour's latent is looked for by asking the decoder, since what counts
+is what the decoder makes of it: one probe a channel gives the
 slope of each colour there, the shortest shift that lands on the colour is
 taken, and it is corrected a few times because the decoder is not quite a
 straight line. Seventeen decodes of eight latent pixels a side, under a tenth

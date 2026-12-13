@@ -4,6 +4,7 @@
 //
 //	krea2 -prompt "a cat on a wooden table" -seed 42 -out cat.png
 //	krea2 -prompt "..." -lora style.safetensors -lora-strength 0.8
+//	krea2 -prompt "the same cat, in a red hat" -image cat.png -denoise 0.7
 //
 // It needs a Vulkan device with cooperative matrices and about thirteen
 // gigabytes on it.
@@ -12,12 +13,16 @@ package main
 import (
 	"flag"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/ThiraSoft/golem/flux3"
 	"github.com/ThiraSoft/golem/krea2"
 )
 
@@ -42,7 +47,11 @@ func main() {
 	chromaStrength := flag.Float64("chroma-strength", 1, "how much of the colour the noise takes, from 0 to 4")
 	chromaSpread := flag.Float64("chroma-spread", 0, "how much of the middle the colour spares, from 0 to 1; 0 is the default spread")
 	hidePrompt := flag.Bool("hide-prompt", false, "leave the prompt and the negative prompt out of the PNG's metadata")
+	start := flag.String("image", "", "a picture to start from, PNG or JPEG; drawn at its own size (cut to multiples of 16) unless -width or -height is given")
+	denoise := flag.Float64("denoise", 0.7, "with -image, how much of the schedule is run: 1 is the picture from the prompt alone")
 	flag.Parse()
+	sized := false
+	flag.Visit(func(f *flag.Flag) { sized = sized || f.Name == "width" || f.Name == "height" })
 	if strings.ContainsRune(*lora, filepath.Separator) {
 		*loras, *lora = filepath.Split(*lora)
 	}
@@ -53,20 +62,40 @@ func main() {
 	if *seed < 0 {
 		*seed = rand.Int63()
 	}
+	var img0 image.Image
+	if *start != "" {
+		f, err := os.Open(*start)
+		if err != nil {
+			fail(err)
+		}
+		// LoadImage turns a photo upright by its EXIF orientation, and so
+		// does this.
+		img0, err = flux3.DecodeImage(f)
+		f.Close()
+		if err != nil {
+			fail(fmt.Errorf("%s: %w", *start, err))
+		}
+		if !sized {
+			*width, *height = krea2.StartSize(img0, 1024*1024)
+		}
+	}
 
-	start := time.Now()
+	began := time.Now()
 	p, err := krea2.Open(krea2.Options{Encoder: *encoder, DiT: *dit, VAE: *vae, Tokenizer: *tokenizer, LoRAs: *loras,
 		Keep: *n > 1, MaxPixels: max(*width**height, 1024*1024)})
 	if err != nil {
 		fail(err)
 	}
 	defer p.Close()
-	fmt.Fprintf(os.Stderr, "open %v\n", time.Since(start).Round(time.Millisecond))
+	fmt.Fprintf(os.Stderr, "open %v\n", time.Since(began).Round(time.Millisecond))
 
 	for i := 0; i < *n; i++ {
 		r := krea2.Request{Prompt: *prompt, Negative: *negative, Width: *width, Height: *height, Steps: *steps,
 			CFG: float32(*cfg), Seed: uint64(*seed + int64(i)), Lora: *lora, LoraStrength: float32(*loraStrength),
 			Chroma: *chroma, ChromaStrength: float32(*chromaStrength), ChromaSpread: float32(*chromaSpread), HidePrompt: *hidePrompt}
+		if img0 != nil {
+			r.Image, r.Denoise = img0, *denoise
+		}
 		img, tm, err := p.Generate(r, func(step, steps int) { fmt.Fprintf(os.Stderr, "\rstep %d/%d", step, steps) })
 		if err != nil {
 			fail(err)

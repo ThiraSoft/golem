@@ -7,11 +7,14 @@ stage as raw little-endian float32, with meta.json giving each file's shape.
     /mnt/data/dev/ComfyUI/.venv/bin/python ref/krea2/dump.py \
         /mnt/data/dev/ComfyUI testdata/krea2 [stage ...]
 
-Stages: tokens, sample, accept (default: all three), and lora. sample also
+Stages: tokens, sample, accept (default: all three), lora, seeds and img2img. sample also
 records one DiT call and one VAE decode with their waypoints. lora draws the
 acceptance picture again with the front's LoRA, as LoraLoaderModelOnly applies
 it and as the bypass loader does, and one DiT call at 256 × 256 through the
 bypass loader, whose arithmetic is the one without rounding to fp8.
+img2img starts from a picture of an earlier stage (sample's and accept's
+image.png): LoadImage, VAEEncode, KSampler at a denoise of 0.7, VAEDecode,
+with the encoder's waypoints at 256 x 256.
 """
 
 import json
@@ -165,11 +168,57 @@ def vae_hooks(vae, rec):
     return hooks
 
 
-def run(unet, clip, vae, prompt, width, height, steps, cfg, seed, tag, waypoints, dit="dit", extra=None):
+def encoder_hooks(vae, rec):
+    fm = vae.first_stage_model
+    enc = fm.encoder
+    hooks = []
+
+    def grab(name):
+        def h(m, i, o):
+            if name not in rec:
+                rec[name] = first(o).clone()
+        return h
+
+    def pre(m, args, kwargs):
+        if "x" not in rec:
+            rec["x"] = args[0].clone()
+    hooks.append(enc.register_forward_pre_hook(pre, with_kwargs=True))
+    hooks.append(enc.conv1.register_forward_hook(grab("conv1")))
+    for i, m in enumerate(enc.downsamples):
+        hooks.append(m.register_forward_hook(grab("down%02d" % i)))
+    for i, m in enumerate(enc.middle):
+        hooks.append(m.register_forward_hook(grab("middle%d" % i)))
+    hooks.append(enc.head.register_forward_hook(grab("head")))
+    hooks.append(fm.conv1.register_forward_hook(grab("out")))
+    return hooks
+
+
+def load_image(path):
+    """What LoadImage makes of a picture: RGB in [0, 1], 1 x H x W x 3."""
+    from PIL import Image, ImageOps
+    img = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+    return torch.from_numpy(np.array(img).astype(np.float32) / 255.0)[None,]
+
+
+def run(unet, clip, vae, prompt, width, height, steps, cfg, seed, tag, waypoints, dit="dit", extra=None, start=None, denoise=1.0):
     rec = {"steps": [], "noise": []}
     pos = nodes.CLIPTextEncode().encode(clip, prompt)[0]
     neg = nodes.CLIPTextEncode().encode(clip, NEGATIVE)[0]
-    latent = nodes.EmptyLatentImage().generate(width, height, 1)[0]
+    erec = {}
+    if start is None:
+        latent = nodes.EmptyLatentImage().generate(width, height, 1)[0]
+    else:
+        pixels = load_image(start)
+        hooks = encoder_hooks(vae, erec) if waypoints else []
+        try:
+            latent = nodes.VAEEncode().encode(vae, pixels)[0]
+        finally:
+            for h in hooks:
+                h.remove()
+        save(tag + "/pixels", pixels[0])
+        save(tag + "/encoded", latent["samples"])
+        for k, v in erec.items():
+            save(tag + "/enc/" + k, v)
     save(tag + "/cond", pos[0][0][0])
 
     real_prepare = comfy.sample.prepare_noise
@@ -192,12 +241,19 @@ def run(unet, clip, vae, prompt, width, height, steps, cfg, seed, tag, waypoints
         return g
     kds.default_noise_sampler = default
 
+    real_er_sde = kds.sample_er_sde
+
+    def er_sde(model, x, sigmas, *a, **k):
+        rec["sigmas"] = sigmas.clone()
+        return real_er_sde(model, x, sigmas, *a, **k)
+    kds.sample_er_sde = er_sde
+
     def cb(step, x0, x, total):
         rec["steps"].append((x.clone(), x0.clone()))
 
     hooks = []
     drec, vrec = {}, {}
-    if waypoints:
+    if waypoints and start is None:
         hooks += dit_hooks(unet, drec)
         hooks += vae_hooks(vae, vrec)
     try:
@@ -207,19 +263,21 @@ def run(unet, clip, vae, prompt, width, height, steps, cfg, seed, tag, waypoints
         def prep_cb(model, steps, x0_output_dict=None):
             return lambda step, x0, x, total: cb(step, x0, x, total)
         latent_preview.prepare_callback = prep_cb
-        samples = nodes.common_ksampler(unet, seed, steps, cfg, "er_sde", "simple", pos, neg, latent)[0]
+        samples = nodes.common_ksampler(unet, seed, steps, cfg, "er_sde", "simple", pos, neg, latent,
+                                       denoise=denoise)[0]
         latent_preview.prepare_callback = real_cb
         image = nodes.VAEDecode().decode(vae, samples)[0]
     finally:
         comfy.sample.prepare_noise = real_prepare
         kds.default_noise_sampler = real_default
+        kds.sample_er_sde = real_er_sde
         for h in hooks:
             h.remove()
 
 
-    ms = unet.get_model_object("model_sampling")
-    sigmas = comfy.samplers.calculate_sigmas(ms, "simple", steps)
-    save(tag + "/sigmas", sigmas)
+    # The sigmas the sampler was handed: with a denoise below 1, the tail of
+    # a longer schedule.
+    save(tag + "/sigmas", rec["sigmas"])
     save(tag + "/init", rec["init"])
     for i, (x, x0) in enumerate(rec["steps"]):
         save(tag + "/x%d" % i, x)
@@ -231,7 +289,7 @@ def run(unet, clip, vae, prompt, width, height, steps, cfg, seed, tag, waypoints
     from PIL import Image
     arr = np.clip(255. * image[0].cpu().numpy(), 0, 255).astype(np.uint8)
     Image.fromarray(arr).save(os.path.join(OUT, tag, "image.png"))
-    if waypoints:
+    if waypoints and start is None:
         x, t, c = drec.pop("in")
         save(dit + "/x", x)
         save(dit + "/t", t)
@@ -243,6 +301,10 @@ def run(unet, clip, vae, prompt, width, height, steps, cfg, seed, tag, waypoints
                 save("vae/" + k, v)
     req = {"prompt": prompt, "negative": NEGATIVE, "width": width, "height": height,
            "steps": steps, "cfg": cfg, "seed": seed}
+    if start is not None:
+        import shutil
+        shutil.copyfile(start, os.path.join(OUT, tag, "input.png"))
+        req.update({"image": "input.png", "denoise": denoise})
     req.update(extra or {})
     with open(os.path.join(OUT, tag, "request.json"), "w") as f:
         json.dump(req, f)
@@ -300,6 +362,24 @@ def stage_seeds(unet, clip, vae):
             run(m, clip, vae, PROMPTS["portrait"], 768, 1024, 8, 1.0, seed, "seeds/%d/%s" % (seed, tag), False, extra=x)
 
 
+IMG2IMG_PROMPTS = {
+    "short": "a cat wearing a small red knitted hat",
+    "portrait": "portrait of a young woman with copper red hair, green velvet dress, facing the camera, plain grey background, soft light",
+}
+
+
+def stage_img2img(unet, clip, vae):
+    """From the pictures sample and accept drew: the 256 x 256 cat with the
+    encoder's waypoints, and the portrait at the front's size."""
+    for src, tag, prompt, w, h, seed, wp in (
+            ("sample", "img2img", IMG2IMG_PROMPTS["short"], 256, 256, 7, True),
+            ("accept", "img2img_accept", IMG2IMG_PROMPTS["portrait"], 768, 1024, 42, False)):
+        image = os.path.join(OUT, src, "image.png")
+        if not os.path.exists(image):
+            sys.exit("img2img starts from %s: run the %s stage first" % (image, src))
+        run(unet, clip, vae, prompt, w, h, 8, 1.0, seed, tag, wp, start=image, denoise=0.7)
+
+
 def main():
     unet, clip, vae = load()
     with torch.inference_mode():
@@ -313,6 +393,8 @@ def main():
             stage_lora(unet, clip, vae)
         if "seeds" in STAGES:
             stage_seeds(unet, clip, vae)
+        if "img2img" in STAGES:
+            stage_img2img(unet, clip, vae)
     write_meta()
 
 

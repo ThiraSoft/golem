@@ -386,3 +386,67 @@ func TestFlux3TakesAPhonePhoto(t *testing.T) {
 		t.Errorf("the imager got %v", b)
 	}
 }
+
+// denoisingImager starts pictures from an image, as krea2Imager does.
+type denoisingImager struct{ fakeImager }
+
+func (d *denoisingImager) SupportsDenoise() bool { return true }
+
+func TestDenoiseCarriedToAnImagerThatReadsIt(t *testing.T) {
+	d := &denoisingImager{}
+	s := NewServer(nil, nil, "krea2", nil, sample.Params{})
+	s.SetImager(d)
+	rec := httptest.NewRecorder()
+	body := fmt.Sprintf(`{"prompt":"a cat","denoise":0.55,"images":["%s"]}`, tinyPNG(t))
+	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/images/generations", strings.NewReader(body)))
+	if rec.Code != 200 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if d.got.Denoise != 0.55 || len(d.got.Images) != 1 {
+		t.Fatalf("drew with denoise %g and %d images, want 0.55 and 1", d.got.Denoise, len(d.got.Images))
+	}
+	for _, bad := range []string{`0`, `-0.5`, `1.5`} {
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/images/generations", strings.NewReader(`{"prompt":"a cat","denoise":`+bad+`}`)))
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "denoise") {
+			t.Errorf("denoise %s: status %d %s, want 400 naming denoise", bad, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestDenoiseRefusedWhereNotRead(t *testing.T) {
+	_, rec := generate(t, `{"prompt":"a cat","denoise":0.7}`)
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "denoise") {
+		t.Fatalf("status %d %s, want 400 naming denoise", rec.Code, rec.Body)
+	}
+}
+
+func TestKrea2StartsFromOneImage(t *testing.T) {
+	ki := &krea2Imager{}
+	img := image.NewNRGBA(image.Rect(0, 0, 64, 64))
+	if err := ki.Check(PictureRequest{Images: []image.Image{img, img}}); err == nil {
+		t.Error("two images to start from were taken")
+	}
+	if err := ki.Check(PictureRequest{Denoise: 0.5}); err == nil {
+		t.Error("a denoise without an image was taken")
+	}
+	r := ki.Resolve(PictureRequest{Width: 768, Height: 1024, SizeAsked: true, Images: []image.Image{img}})
+	if r.Denoise != krea2DefaultDenoise || r.Width != 768 {
+		t.Errorf("resolved to denoise %g at %d wide, want %g at 768", r.Denoise, r.Width, krea2DefaultDenoise)
+	}
+	ki.maxPixels = 1 << 20
+	wide := image.NewNRGBA(image.Rect(0, 0, 1030, 770))
+	if r := ki.Resolve(PictureRequest{Width: 768, Height: 1024, Images: []image.Image{wide}}); r.Width != 1024 || r.Height != 768 {
+		t.Errorf("no size asked: %d × %d, want the image's 1024 × 768", r.Width, r.Height)
+	}
+	if r := ki.Resolve(PictureRequest{Width: 768, Height: 1024, SizeAsked: true, MatchImage: true, Images: []image.Image{wide}}); r.Width != 1024 {
+		t.Errorf("match_image: %d wide, want 1024", r.Width)
+	}
+	k := toKrea2(r)
+	if k.Image != img || k.Denoise != krea2DefaultDenoise {
+		t.Error("the image or the denoise did not reach krea2's request")
+	}
+	if r := ki.Resolve(PictureRequest{Width: 768}); r.Denoise != 0 {
+		t.Errorf("a request without an image got denoise %g", r.Denoise)
+	}
+}

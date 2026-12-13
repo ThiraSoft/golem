@@ -8,7 +8,9 @@ package main
 // a client that asked for a random one can ask for the same picture again. The
 // PNG carries the request too, and the golem that drew it. A LoRA is named as the
 // front names it, lora and lora_strength. hide_prompt keeps the prompt out of the
-// PNG. With stream, the answer is server-sent events, one a step.
+// PNG. With stream, the answer is server-sent events, one a step. Krea 2 reads
+// one image as the picture to start from, with denoise, as ComfyUI's VAEEncode
+// into KSampler, drawn at the image's own size unless size is given.
 
 import (
 	"bytes"
@@ -50,8 +52,14 @@ type PictureRequest struct {
 	HidePrompt     bool
 	Images         []image.Image
 	// MatchImage sizes the picture after Images[0], the workflows'
-	// match_input_image; FLUX 3 only.
+	// match_input_image.
 	MatchImage bool
+	// Denoise is how much of the schedule a picture started from Images[0]
+	// runs, Krea 2 only; 0 is the default.
+	Denoise float64
+	// SizeAsked says the request named its size; Krea 2 draws a picture
+	// started from an image at the image's own size otherwise.
+	SizeAsked bool
 }
 
 // Imager draws pictures. krea2Imager and flux3Imager are two; the tests have another.
@@ -79,7 +87,16 @@ func toKrea2(r PictureRequest) krea2.Request {
 		ChromaStrength: r.ChromaStrength,
 		ChromaSpread:   r.ChromaSpread,
 		HidePrompt:     r.HidePrompt,
+		Image:          firstImage(r.Images),
+		Denoise:        r.Denoise,
 	}
+}
+
+func firstImage(images []image.Image) image.Image {
+	if len(images) == 0 {
+		return nil
+	}
+	return images[0]
 }
 
 func toFlux3(r PictureRequest) flux3.Request {
@@ -98,7 +115,8 @@ func toFlux3(r PictureRequest) flux3.Request {
 }
 
 type krea2Imager struct {
-	p *krea2.Pipeline
+	p         *krea2.Pipeline
+	maxPixels int // the pipeline's, for sizing a picture after its image
 }
 
 func (ki *krea2Imager) Generate(r PictureRequest, progress krea2.Progress) (*image.NRGBA, krea2.Timings, error) {
@@ -113,8 +131,43 @@ func (ki *krea2Imager) Defaults() (string, int) {
 	return defaultSize, defaultSteps
 }
 
-func (ki *krea2Imager) SupportsImages() bool { return false }
-func (ki *krea2Imager) SupportsLoRA() bool   { return true }
+func (ki *krea2Imager) SupportsImages() bool  { return true }
+func (ki *krea2Imager) SupportsLoRA() bool    { return true }
+func (ki *krea2Imager) SupportsDenoise() bool { return true }
+
+// krea2DefaultDenoise is the denoise of a picture started from an image when
+// the request names none, the one krea2's comparison with ComfyUI is
+// recorded at.
+const krea2DefaultDenoise = 0.7
+
+// Check refuses what Krea 2 would, before the picture is queued.
+func (ki *krea2Imager) Check(r PictureRequest) error {
+	if len(r.Images) > 1 {
+		return fmt.Errorf("images: Krea 2 starts from one picture, got %d", len(r.Images))
+	}
+	if krea2.Partial(r.Denoise) && len(r.Images) == 0 {
+		return fmt.Errorf("denoise %g needs an image to start from", r.Denoise)
+	}
+	if ki.p != nil {
+		return ki.p.Check(toKrea2(r))
+	}
+	return nil
+}
+
+// Resolve fills in what the image decides: its size, unless the request
+// named one and did not ask for match_image, and the default denoise.
+func (ki *krea2Imager) Resolve(r PictureRequest) PictureRequest {
+	if len(r.Images) == 0 {
+		return r
+	}
+	if r.MatchImage || !r.SizeAsked {
+		r.Width, r.Height = krea2.StartSize(r.Images[0], ki.maxPixels)
+	}
+	if r.Denoise == 0 {
+		r.Denoise = krea2DefaultDenoise
+	}
+	return r
+}
 
 type flux3Imager struct {
 	p *flux3.Pipeline
@@ -142,6 +195,17 @@ type checker interface {
 
 func (fi *flux3Imager) SupportsImages() bool { return true }
 func (fi *flux3Imager) SupportsLoRA() bool   { return false }
+
+// denoiser is an Imager that can start a picture from an image at a denoise.
+type denoiser interface {
+	SupportsDenoise() bool
+}
+
+// resolver is an Imager that fills in what a request leaves to it, before
+// the picture is checked, drawn and logged.
+type resolver interface {
+	Resolve(r PictureRequest) PictureRequest
+}
 
 // lockedImager lets one picture be drawn at a time: the card holds one.
 type lockedImager struct {
@@ -179,11 +243,25 @@ func (l *lockedImager) SupportsLoRA() bool {
 	return l.im.SupportsLoRA()
 }
 
+func (l *lockedImager) SupportsDenoise() bool {
+	d, ok := l.im.(denoiser)
+	return ok && d.SupportsDenoise()
+}
+
+func (l *lockedImager) Resolve(r PictureRequest) PictureRequest {
+	if rs, ok := l.im.(resolver); ok {
+		return rs.Resolve(r)
+	}
+	return r
+}
+
 // SetImager lets this server draw pictures.
 func (s *Server) SetImager(im Imager) { s.imager = &lockedImager{im: im} }
 
 // SetKrea2 wires Krea 2 to answer picture generation requests.
-func (s *Server) SetKrea2(p *krea2.Pipeline) { s.SetImager(&krea2Imager{p: p}) }
+func (s *Server) SetKrea2(p *krea2.Pipeline) {
+	s.SetImager(&krea2Imager{p: p, maxPixels: p.MaxPixels()})
+}
 
 // SetFlux3 wires FLUX 3 to answer picture generation requests.
 func (s *Server) SetFlux3(p *flux3.Pipeline) { s.SetImager(&flux3Imager{p: p}) }
@@ -208,8 +286,11 @@ type generationRequest struct {
 	HidePrompt bool `json:"hide_prompt"`
 	// Stream answers with server-sent events: one a step, then the picture.
 	Stream bool `json:"stream"`
-	// MatchImage sizes the picture after the first image (FLUX 3).
+	// MatchImage sizes the picture after the first image.
 	MatchImage bool `json:"match_image"`
+	// Denoise is how much of the schedule runs from the image, above 0 and
+	// at most 1 (Krea 2); 0.7 when an image is given without it.
+	Denoise *float64 `json:"denoise"`
 }
 
 // The mobile front's defaults.
@@ -229,6 +310,9 @@ func (s *Server) generations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	k, err := req.pictureRequest(s.imager)
+	if rs, ok := s.imager.(resolver); ok && err == nil {
+		k = rs.Resolve(k)
+	}
 	if c, ok := s.imager.(checker); ok && err == nil {
 		err = c.Check(k)
 	}
@@ -370,6 +454,7 @@ func (req generationRequest) pictureRequest(im Imager) (PictureRequest, error) {
 		Steps:      steps,
 		CFG:        1,
 		HidePrompt: req.HidePrompt,
+		SizeAsked:  req.Size != "",
 	}
 	if req.CFG != nil {
 		p.CFG = *req.CFG
@@ -429,6 +514,15 @@ func (req generationRequest) pictureRequest(im Imager) (PictureRequest, error) {
 			return p, fmt.Errorf("match_image needs at least one image")
 		}
 		p.MatchImage = true
+	}
+	if req.Denoise != nil {
+		if d, ok := im.(denoiser); !ok || !d.SupportsDenoise() {
+			return p, fmt.Errorf("denoise is not supported by this model")
+		}
+		if *req.Denoise <= 0 || *req.Denoise > 1 {
+			return p, fmt.Errorf("denoise %g: above 0, at most 1", *req.Denoise)
+		}
+		p.Denoise = *req.Denoise
 	}
 	if req.Seed != nil && *req.Seed >= 0 {
 		p.Seed = uint64(*req.Seed)

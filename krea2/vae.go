@@ -1,7 +1,7 @@
 package krea2
 
-// The VAE's decoder: the Wan 2.1 decoder Qwen-Image ships
-// (comfy/ldm/wan/vae.py), for a single frame.
+// The VAE: the Wan 2.1 VAE Qwen-Image ships (comfy/ldm/wan/vae.py), for a
+// single frame. The decoder is here, the encoder in vaeenc.go.
 //
 // One frame makes it a 2D network. A causal 3D convolution pads the time
 // axis with zeros in front of the frame, so only the kernel's last temporal
@@ -27,6 +27,7 @@ import (
 const vaeDim = 96
 
 type vaeConv struct {
+	name                 string
 	w                    int
 	bias                 uint32
 	outs, ins, taps, row uint32
@@ -39,7 +40,8 @@ type vaeRes struct {
 	ins, outs uint32
 }
 
-// VAE is the decoder on the card.
+// VAE is the decoder on the card, and the encoder once a picture has been
+// encoded.
 type VAE struct {
 	k  *vk.K2
 	ck *checkpoint
@@ -54,6 +56,11 @@ type VAE struct {
 	maxLatentPix int
 	bufs         [3]uint32
 	programs     map[[2]int]vaeProgram
+
+	enc         vaeEncoder
+	encErr      error // why the checkpoint's encoder cannot be used
+	encUploaded bool
+	encPrograms map[[2]int]vaeProgram
 }
 
 // OpenVAE uploads the decoder for latents of up to maxLatentPix pixels
@@ -63,7 +70,7 @@ func OpenVAE(d *vk.Device, path string, maxLatentPix int) (*VAE, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := &VAE{ck: ck, maxLatentPix: maxLatentPix, programs: map[[2]int]vaeProgram{}}
+	v := &VAE{ck: ck, maxLatentPix: maxLatentPix, programs: map[[2]int]vaeProgram{}, encPrograms: map[[2]int]vaeProgram{}}
 	fail := func(err error) (*VAE, error) {
 		v.Close()
 		return nil, err
@@ -82,7 +89,7 @@ func OpenVAE(d *vk.Device, path string, maxLatentPix int) (*VAE, error) {
 	// conv checks a convolution's shape and gathers its bias; upload sends
 	// its weights once the machine exists.
 	conv := func(pre string, outs, ins, taps int) vaeConv {
-		c := vaeConv{outs: uint32(outs), ins: uint32(ins), taps: uint32(taps), row: uint32((ins*taps + 31) / 32 * 32)}
+		c := vaeConv{name: pre, outs: uint32(outs), ins: uint32(ins), taps: uint32(taps), row: uint32((ins*taps + 31) / 32 * 32)}
 		if err != nil {
 			return c
 		}
@@ -147,6 +154,9 @@ func OpenVAE(d *vk.Device, path string, maxLatentPix int) (*VAE, error) {
 	if err != nil {
 		return fail(err)
 	}
+	// A VAE file without its encoder still decodes; Encode says why not.
+	v.declareEncoder(conv, res, gamma)
+	v.encErr, err = err, nil
 
 	var a arena
 	stage := 6144 * maxLatentPix // the largest stage: 96 channels at 64 times the latent
@@ -162,36 +172,39 @@ func OpenVAE(d *vk.Device, path string, maxLatentPix int) (*VAE, error) {
 	return v, nil
 }
 
-// upload sends every convolution's fp16 rows to the card, reading them
-// again from the checkpoint: the handles land in the fields the programs
-// read.
-func (v *VAE) upload() error {
-	up := func(c *vaeConv, name string) error {
-		t, err := v.ck.get(name+".weight", "")
-		if err != nil {
-			return err
-		}
-		w, err := floats(t)
-		if err != nil {
-			return err
-		}
-		depth := 1
-		if len(t.Shape) == 5 {
-			depth = t.Shape[2]
-		}
-		outs, ins, taps, row := int(c.outs), int(c.ins), int(c.taps), int(c.row)
-		half := make([]byte, 2*outs*row)
-		for o := 0; o < outs; o++ {
-			for i := 0; i < ins; i++ {
-				for tap := 0; tap < taps; tap++ {
-					src := ((o*ins+i)*depth+depth-1)*taps + tap
-					binary.LittleEndian.PutUint16(half[2*(o*row+i*taps+tap):], floatToHalf(w[src]))
-				}
-			}
-		}
-		c.w, err = v.k.AddWeights(half)
+// uploadConv sends a convolution's fp16 rows to the card, the last slice in
+// time of a 3D one: a single frame padded with zeros in front sees no other.
+func (v *VAE) uploadConv(c *vaeConv, name string) error {
+	t, err := v.ck.get(name+".weight", "")
+	if err != nil {
 		return err
 	}
+	w, err := floats(t)
+	if err != nil {
+		return err
+	}
+	depth := 1
+	if len(t.Shape) == 5 {
+		depth = t.Shape[2]
+	}
+	outs, ins, taps, row := int(c.outs), int(c.ins), int(c.taps), int(c.row)
+	half := make([]byte, 2*outs*row)
+	for o := 0; o < outs; o++ {
+		for i := 0; i < ins; i++ {
+			for tap := 0; tap < taps; tap++ {
+				src := ((o*ins+i)*depth+depth-1)*taps + tap
+				binary.LittleEndian.PutUint16(half[2*(o*row+i*taps+tap):], floatToHalf(w[src]))
+			}
+		}
+	}
+	c.w, err = v.k.AddWeights(half)
+	return err
+}
+
+// upload sends the decoder's convolutions to the card, reading them again
+// from the checkpoint: the handles land in the fields the programs read.
+func (v *VAE) upload() error {
+	up := v.uploadConv
 	res := func(r *vaeRes, pre string) error {
 		if err := up(&r.c2, pre+".residual.2"); err != nil {
 			return err
@@ -244,6 +257,30 @@ func (v *VAE) conv(r *vk.Recorder, c vaeConv, h, w, x, y, residual uint32, upsam
 		X: x, Y: y, Bias: c.bias, Residual: residual, Up: up})
 }
 
+// convDown records a convolution of stride two after a zero pad on the
+// right and the bottom; h × w is the size of its answer.
+func (v *VAE) convDown(r *vk.Recorder, c vaeConv, h, w, x, y uint32) {
+	v.k.Conv(r, c.w, vk.K2Conv{Outputs: c.outs, Inputs: c.ins, H: h, W: w, Taps: c.taps, KStride: c.row,
+		X: x, Y: y, Bias: c.bias, Residual: vk.K2None, Down: 1})
+}
+
+// attention records the middle's attention, one head of 384 over every
+// pixel, on the map in b[0], which it adds its answer to.
+func (v *VAE) attention(r *vk.Recorder, b [3]uint32, gamma uint32, qkv, proj vaeConv, H, W uint32) {
+	P := H * W
+	x, t, u := b[0], b[1], b[2]
+	v.norm(r, x, t, 384, H, W, gamma, false)
+	v.conv(r, qkv, H, W, t, u, vk.K2None, false)
+	q, k, val, o := t, t+384*P, t+2*384*P, t+3*384*P
+	for i, dst := range []uint32{q, k, val} {
+		v.k.Pix(r, vk.K2Pix{Src: u + uint32(i)*384*P, Dst: dst, C: 384, H: H, W: W, Op: vk.K2ToTokens})
+	}
+	v.k.Attn(r, vk.K2Attn{Q: q, QStride: 384, K: k, KStride: 384, V: val, VStride: 384, O: o, OStride: 384,
+		Queries: P, Keys: P, Group: 1, Scale: float32(1 / math.Sqrt(384)), Heads: 1, Seqs: 1, HeadDim: 384})
+	v.k.Pix(r, vk.K2Pix{Src: o, Dst: u, C: 384, H: H, W: W, Op: vk.K2ToPlanes, Residual: vk.K2None})
+	v.conv(r, proj, H, W, u, x, x, false)
+}
+
 func (v *VAE) norm(r *vk.Recorder, src, dst, c, h, w, gamma uint32, silu bool) {
 	s := uint32(0)
 	if silu {
@@ -282,25 +319,13 @@ func (v *VAE) program(h, w int) (vaeProgram, error) {
 	}
 	var out uint32
 	H, W := uint32(h), uint32(w)
-	P := H * W
 	p, err := v.k.Compile(func(r *vk.Recorder) {
 		b := v.bufs
 		// The latent is in b[0].
 		v.conv(r, v.conv2, H, W, b[0], b[1], vk.K2None, false)
 		v.conv(r, v.conv1, H, W, b[1], b[0], vk.K2None, false)
 		b = v.residual(r, b, v.middle[0], H, W)
-		// The attention: one head of 384 over every pixel.
-		x, t, u := b[0], b[1], b[2]
-		v.norm(r, x, t, 384, H, W, v.attnGamma, false)
-		v.conv(r, v.qkv, H, W, t, u, vk.K2None, false)
-		q, k, val, o := t, t+384*P, t+2*384*P, t+3*384*P
-		for i, dst := range []uint32{q, k, val} {
-			v.k.Pix(r, vk.K2Pix{Src: u + uint32(i)*384*P, Dst: dst, C: 384, H: H, W: W, Op: vk.K2ToTokens})
-		}
-		v.k.Attn(r, vk.K2Attn{Q: q, QStride: 384, K: k, KStride: 384, V: val, VStride: 384, O: o, OStride: 384,
-			Queries: P, Keys: P, Group: 1, Scale: float32(1 / math.Sqrt(384)), Heads: 1, Seqs: 1, HeadDim: 384})
-		v.k.Pix(r, vk.K2Pix{Src: o, Dst: u, C: 384, H: H, W: W, Op: vk.K2ToPlanes, Residual: vk.K2None})
-		v.conv(r, v.proj, H, W, u, x, x, false)
+		v.attention(r, b, v.attnGamma, v.qkv, v.proj, H, W)
 		b = v.residual(r, b, v.middle[1], H, W)
 		for _, up := range v.ups {
 			switch up := up.(type) {
@@ -371,16 +396,21 @@ func Image(rgb []float32, width, height int) *image.NRGBA {
 	return img
 }
 
-// Trim gives the decoder's working memory back to the card.
+// Trim gives the VAE's working memory back to the card.
 func (v *VAE) Trim() {
 	for _, p := range v.programs {
 		p.p.Close()
 	}
+	for _, p := range v.encPrograms {
+		p.p.Close()
+	}
 	v.programs = map[[2]int]vaeProgram{}
+	v.encPrograms = map[[2]int]vaeProgram{}
 	v.k.FreeArena()
 }
 
-// WeightBytes is what the decoder holds on the card.
+// WeightBytes is what the VAE holds on the card: the decoder, and the
+// encoder once it has been used.
 func (v *VAE) WeightBytes() int { return v.k.WeightBytes() }
 
 // Close frees the card and the checkpoint.
@@ -388,7 +418,10 @@ func (v *VAE) Close() {
 	for _, p := range v.programs {
 		p.p.Close()
 	}
-	v.programs = nil
+	for _, p := range v.encPrograms {
+		p.p.Close()
+	}
+	v.programs, v.encPrograms = nil, nil
 	if v.k != nil {
 		v.k.Close()
 		v.k = nil

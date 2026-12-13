@@ -43,6 +43,11 @@ line turns off.
   (`bypass1/`), and the first DiT call of the 256 × 256 run through the
   bypass loader with its waypoints (`dit/`); `dump_f32.py ... lora` writes
   that call in float32 under `dit32/`;
+- `img2img/`, `img2img_accept/` (stage `img2img`, after `sample` and
+  `accept`): their pictures (`input.png`) as LoadImage reads them, VAEEncode,
+  KSampler at a denoise of 0.7 and another prompt, VAEDecode; the encode
+  (`encoded`), the shorter schedule, what the sampler went through, and at
+  256 × 256 the encoder's waypoints (`enc/`);
 - `seeds/` (stage `seeds`): the portrait at seeds 43 and 44 without the LoRA
   and with it through both loaders, which is how far ComfyUI parts from
   itself.

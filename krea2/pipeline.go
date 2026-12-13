@@ -1,8 +1,9 @@
 package krea2
 
-// A picture from a sentence: the text encoder, the sampler over the DiT, the
-// VAE, in the order ComfyUI's graph runs them, phased so that the card holds
-// one network's working memory at a time.
+// A picture from a sentence, or from a picture and a sentence: the text
+// encoder, the VAE's encoder for a starting picture, the sampler over the
+// DiT, the VAE's decoder, in the order ComfyUI's graph runs them, phased so
+// that the card holds one network's working memory at a time.
 
 import (
 	"fmt"
@@ -56,6 +57,15 @@ type Request struct {
 	// picture's metadata, and is left out itself; the settings, the seed
 	// and the LoRA stay.
 	HidePrompt bool `json:"hide_prompt,omitempty"`
+	// Image, when set with a Denoise under 1, is the picture to start from,
+	// as ComfyUI's VAEEncode into KSampler: cropped to Width × Height when
+	// it is that size once cut to multiples of 16, else scaled and cropped
+	// as ImageScale does with "bilinear" and "center" (StartPixels), encoded, and noised to the first sigma
+	// of the last Steps of int(Steps / Denoise). A Width and a Height of 0
+	// are the image's own (StartSize). At a Denoise of 1, or 0, the image is
+	// not read and the picture is the one the sentence alone draws.
+	Image   image.Image `json:"-"`
+	Denoise float64     `json:"denoise,omitempty"`
 }
 
 // MaxLoRAStrength is the front's bound on a LoRA's strength.
@@ -152,7 +162,11 @@ func Open(o Options) (*Pipeline, error) {
 	return p, nil
 }
 
-func (p *Pipeline) check(r Request) error {
+// MaxPixels is the largest width × height the pipeline draws.
+func (p *Pipeline) MaxPixels() int { return p.o.MaxPixels }
+
+// Check refuses what Generate would, before anything is drawn.
+func (p *Pipeline) Check(r Request) error {
 	switch {
 	case r.Width < 64 || r.Height < 64 || r.Width%16 != 0 || r.Height%16 != 0:
 		return fmt.Errorf("krea2: %d × %d: width and height are multiples of 16, from 64", r.Width, r.Height)
@@ -172,6 +186,12 @@ func (p *Pipeline) check(r Request) error {
 		return fmt.Errorf("krea2: a chroma strength of %g, from 0 to %d", r.ChromaStrength, MaxChromaStrength)
 	case r.ChromaSpread < 0 || r.ChromaSpread > 1:
 		return fmt.Errorf("krea2: a chroma spread of %g, from 0 to 1", r.ChromaSpread)
+	case !(r.Denoise >= 0 && r.Denoise <= 1):
+		return fmt.Errorf("krea2: a denoise of %g, from 0 to 1", r.Denoise)
+	case Partial(r.Denoise) && r.Image == nil:
+		return fmt.Errorf("krea2: a denoise of %g wants a picture to start from", r.Denoise)
+	case Partial(r.Denoise) && float64(r.Steps)/r.Denoise > flowTimesteps:
+		return fmt.Errorf("krea2: %d steps at a denoise of %g", r.Steps, r.Denoise)
 	}
 	for _, u := range r.Loras {
 		if u.Strength < 0 || u.Strength > MaxLoRAStrength {
@@ -287,7 +307,10 @@ func (p *Pipeline) loraFor(r Request) (*LoRA, float32, error) {
 func (p *Pipeline) Generate(r Request, progress Progress) (*image.NRGBA, Timings, error) {
 	var tm Timings
 	start := time.Now()
-	if err := p.check(r); err != nil {
+	if r.Image != nil && r.Width == 0 && r.Height == 0 {
+		r.Width, r.Height = StartSize(r.Image, p.o.MaxPixels)
+	}
+	if err := p.Check(r); err != nil {
 		return nil, tm, err
 	}
 	cfg := r.CFG != 1
@@ -308,10 +331,25 @@ func (p *Pipeline) Generate(r Request, progress Progress) (*image.NRGBA, Timings
 	}
 	tm.Encode = time.Since(start)
 
-	// The colour's shift is looked for before the DiT takes the card.
+	// The colour's shift and the starting picture's latent are found
+	// before the DiT takes the card.
 	chroma, err := p.chromaFor(r)
 	if err != nil {
 		return nil, tm, err
+	}
+	h, w := r.Height/8, r.Width/8
+	var start0 []float32
+	// A schedule whose tail still starts at 1 weighs the picture by
+	// nothing: it is not encoded.
+	if Partial(r.Denoise) && SigmasDenoise(r.Steps, r.Denoise)[0] < 1 {
+		t := time.Now()
+		start0, err = p.vae.Encode(StartPixels(r.Image, r.Width, r.Height), h, w)
+		p.vae.Trim()
+		if err != nil {
+			return nil, tm, err
+		}
+		LatentIn(start0)
+		tm.Encode += time.Since(t)
 	}
 
 	t := time.Now()
@@ -329,8 +367,7 @@ func (p *Pipeline) Generate(r Request, progress Progress) (*image.NRGBA, Timings
 	}
 	tm.Load = time.Since(t)
 	t = time.Now()
-	h, w := r.Height/8, r.Width/8
-	latent, err := p.sample(pos, posLen, neg, negLen, cfg, r, h, w, chroma, progress)
+	latent, err := p.sample(pos, posLen, neg, negLen, cfg, r, h, w, chroma, start0, progress)
 	if p.o.Keep {
 		p.dit.Trim()
 	} else {
@@ -356,7 +393,9 @@ func (p *Pipeline) Generate(r Request, progress Progress) (*image.NRGBA, Timings
 
 // sample is KSampler's er_sde over the simple schedule, with ComfyUI's CFG
 // when it is not 1: the negative's denoised plus CFG times the difference.
-func (p *Pipeline) sample(pos []float32, posLen int, neg []float32, negLen int, cfg bool, r Request, h, w int, chroma *[16]float32, progress Progress) ([]float32, error) {
+// start, when set, is the starting picture's latent (process_latent_in
+// applied), which the noise is mixed with at the first sigma.
+func (p *Pipeline) sample(pos []float32, posLen int, neg []float32, negLen int, cfg bool, r Request, h, w int, chroma *[16]float32, start []float32, progress Progress) ([]float32, error) {
 	if err := p.dit.SetText(0, pos, posLen); err != nil {
 		return nil, err
 	}
@@ -389,8 +428,9 @@ func (p *Pipeline) sample(pos []float32, posLen int, neg []float32, negLen int, 
 		}
 		return c, nil
 	}
-	// The starting latent is torch's CPU noise at the first sigma, which is
-	// 1: the empty latent it is mixed with is weighed by nothing.
+	// The starting latent is torch's CPU noise at the first sigma. From
+	// text that sigma is 1 and the empty latent it is mixed with is weighed
+	// by nothing; from a picture it is the schedule's tail's first.
 	x := TorchCPURandn(r.Seed, 16*h*w)
 	if chroma != nil {
 		strength := r.ChromaStrength
@@ -399,7 +439,11 @@ func (p *Pipeline) sample(pos []float32, posLen int, neg []float32, negLen int, 
 		}
 		ChromaNoise(x, h, w, *chroma, strength, r.ChromaSpread)
 	}
-	return SampleERSDE(d, x, Sigmas(r.Steps), NewCUDARandn(r.Seed), progress)
+	sigmas := SigmasDenoise(r.Steps, r.Denoise)
+	if start != nil {
+		NoiseScaling(x, start, sigmas[0])
+	}
+	return SampleERSDE(d, x, sigmas, NewCUDARandn(r.Seed), progress)
 }
 
 // Close frees everything.
