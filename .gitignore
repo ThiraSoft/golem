@@ -82,3 +82,4 @@ __pycache__/
 # Sample images in ref/flux3/workflows
 /ref/flux3/workflows/*.jpg
 
+/testdata/qwen3tts/

@@ -95,6 +95,77 @@ func New(g *tensors.GGUF, maxContext int) (*Model, error) {
 	return m, nil
 }
 
+// NewDense binds a configuration and weights the caller built itself, from a
+// checkpoint that is not a GGUF: the talker of a speech model read out of
+// safetensors is a Qwen3 stack like any other, with an input that is not a
+// token. The model owns no file, and nothing here reads W.TokenEmbd unless
+// the caller asks for a token: such a model is driven by ForwardEmbeddings.
+func NewDense(cfg *Config, w *Weights) *Model {
+	m := &Model{
+		Cfg:      cfg,
+		W:        w,
+		cache:    NewCache(cfg),
+		scratch:  NewScratchFor(cfg, w),
+		outputs:  make([][]float32, len(cfg.Blocks)),
+		embedded: map[int]*nn.Batch{},
+	}
+	for i := range m.outputs {
+		m.outputs[i] = make([]float32, cfg.Dim)
+	}
+	m.reserve(1)
+	return m
+}
+
+// ForwardEmbeddings is ForwardMixed with the input vectors given rather than
+// looked up: one Dim-wide row a position. It returns the hidden states after
+// the final norm, in slices reused by the next call.
+func (m *Model) ForwardEmbeddings(rows [][]float32, at []Place) [][]float32 {
+	if len(rows) != len(at) {
+		panic(fmt.Sprintf("qwen: %d rows for %d places", len(rows), len(at)))
+	}
+	if m.stack != nil && len(rows) > m.stack.Columns() {
+		width := m.stack.Columns()
+		out := make([][]float32, len(rows))
+		for from := 0; from < len(rows); from += width {
+			to := min(from+width, len(rows))
+			hidden := m.ForwardEmbeddings(rows[from:to], at[from:to])
+			for i := range hidden {
+				out[from+i] = append([]float32(nil), hidden[i]...)
+			}
+		}
+		return out
+	}
+	cfg, w := m.Cfg, m.W
+	batch := len(rows)
+	m.reserve(batch)
+	xs := m.xs[:batch]
+	for t := range rows {
+		copy(xs[t], rows[t])
+	}
+	if m.stack != nil {
+		m.runStack(xs, at)
+		for t := range rows {
+			copy(m.hidden[t], xs[t])
+		}
+		return m.hidden[:batch]
+	}
+	for i := range cfg.Blocks {
+		bc := cfg.Blocks[i]
+		ropes := m.scratch.RoPE(bc, at)
+		Block(cfg, bc, &w.Blocks[i], ropes, at, m.scratch, xs)
+		copy(m.outputs[i], xs[batch-1])
+	}
+	hidden := m.hidden[:batch]
+	for t := range rows {
+		copy(hidden[t], xs[t])
+		nn.RMSNormPlain(hidden[t], w.OutputNorm, cfg.Eps)
+	}
+	return hidden
+}
+
+// Cache is the active slot's cache, for a caller laying out its own places.
+func (m *Model) Cache() *Cache { return m.cache }
+
 // reserve makes the model's own buffers, and the scratch behind them, wide
 // enough for a batch of that size.
 func (m *Model) reserve(batch int) {
@@ -110,6 +181,9 @@ func (m *Model) reserve(batch int) {
 
 func (m *Model) Close() error {
 	m.closeVulkan()
+	if m.file == nil {
+		return nil
+	}
 	return m.file.Close()
 }
 

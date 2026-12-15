@@ -146,8 +146,24 @@ func (m *Model) Bytes() int {
 }
 
 func (m *Model) Close() error {
+	if m.file == nil {
+		return nil
+	}
 	syscall.Munmap(m.mapped)
 	return m.file.Close()
+}
+
+// FromTensors is a Model over tensors already in memory, for a loader written
+// against one naming that has to read a checkpoint saved under another: the
+// caller renames, or rebuilds, and hands the loader this. It maps no file,
+// and its Close does nothing; the tensors' bytes stay the caller's.
+func FromTensors(ts map[string]Tensor) *Model {
+	m := &Model{tensors: make(map[string]Tensor, len(ts))}
+	for name, t := range ts {
+		t.Name = name
+		m.tensors[name] = t
+	}
+	return m
 }
 
 // Offset is where a tensor's bytes start in the file.
