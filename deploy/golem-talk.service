@@ -1,0 +1,13 @@
+[Unit]
+Description=InfiniteTalk for local video clients
+After=local-fs.target
+RequiresMountsFor=/mnt/data/dev/ComfyUI
+
+[Service]
+WorkingDirectory=%h/dev/golem
+ExecStart=%h/dev/golem/build/golem-talk -addr 127.0.0.1:8095 -talk /mnt/data/dev/ComfyUI
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
