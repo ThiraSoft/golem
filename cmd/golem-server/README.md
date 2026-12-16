@@ -455,6 +455,11 @@ prompt) and `seed` (drawn when absent or -1). The answer is one picture as
 `b64_json`, a PNG, and the `seed` that drew it. `n` above 1 and
 `response_format: url` are refused. One picture is drawn at a time.
 
+`speed` (Krea 2, from text) trades the seed's picture for time: `ramp` draws
+the first steps at a smaller size and is about a third faster at 768 × 1024;
+`normal`, the default, is the picture ComfyUI draws.
+`krea2/README.md` has the measures.
+
 `-krea2-keep` leaves the twelve-gigabyte DiT on the card between pictures;
 without it each picture reads it again, which is most of its time when the
 file is not in the page cache.

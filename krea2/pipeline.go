@@ -67,6 +67,20 @@ type Request struct {
 	// not read and the picture is the one the sentence alone draws.
 	Image   image.Image `json:"-"`
 	Denoise float64     `json:"denoise,omitempty"`
+	// Ramp, a lab setting the server does not read, is the size of each
+	// step as a fraction of the full one (sampleRamp); nil for the full
+	// size throughout. Text to picture only, with no chroma.
+	Ramp []float64 `json:"-"`
+	// Speed is SpeedRamp for a Ramp of RampFor, the normal way when empty;
+	// a set Ramp wins.
+	Speed string `json:"speed,omitempty"`
+	// RampWay, a lab setting the server does not read: how a ramp goes from
+	// one size to the next (RampDefault, RampRestart, RampHist, RampKeep).
+	RampWay string `json:"-"`
+	// Skip and SkipTo, lab settings the server does not read: steps 2 to
+	// SkipTo-1 guessed from the first two (sampleSkip). CFG 1 only.
+	Skip   string `json:"-"`
+	SkipTo int    `json:"-"`
 }
 
 // MaxLoRAStrength is the front's bound on a LoRA's strength.
@@ -188,6 +202,8 @@ func (p *Pipeline) Check(r Request) error {
 		return fmt.Errorf("krea2: a chroma strength of %g, from 0 to %d", r.ChromaStrength, MaxChromaStrength)
 	case r.ChromaSpread < 0 || r.ChromaSpread > 1:
 		return fmt.Errorf("krea2: a chroma spread of %g, from 0 to 1", r.ChromaSpread)
+	case r.Speed != SpeedNormal && r.Speed != SpeedRamp:
+		return fmt.Errorf("krea2: speed %q: normal or ramp", r.Speed)
 	case !(r.Denoise >= 0 && r.Denoise <= 1):
 		return fmt.Errorf("krea2: a denoise of %g, from 0 to 1", r.Denoise)
 	case Partial(r.Denoise) && r.Image == nil:
@@ -369,7 +385,17 @@ func (p *Pipeline) Generate(r Request, progress Progress) (*image.NRGBA, Timings
 	}
 	tm.Load = time.Since(t)
 	t = time.Now()
-	latent, err := p.sample(pos, posLen, neg, negLen, cfg, r, h, w, chroma, start0, progress)
+	if r.Ramp == nil {
+		r.Ramp, _ = RampFor(r.Speed, r.Steps)
+	}
+	var latent []float32
+	if r.Skip != SkipNone && start0 == nil && chroma == nil && !cfg {
+		latent, err = p.sampleSkip(pos, posLen, r, h, w, r.SkipTo, progress)
+	} else if r.Ramp != nil && start0 == nil && chroma == nil {
+		latent, err = p.sampleRamp(pos, posLen, neg, negLen, cfg, r, h, w, progress)
+	} else {
+		latent, err = p.sample(pos, posLen, neg, negLen, cfg, r, h, w, chroma, start0, progress)
+	}
 	if p.o.Keep {
 		p.dit.Trim()
 	} else {

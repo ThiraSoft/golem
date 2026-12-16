@@ -169,6 +169,78 @@ rather than trusting the request. And the spared middle frames the subject
 smaller than the same seed would draw it without a colour, which is
 resolution lost on a face; `ChromaSpread` buys it back.
 
+## Faster: the first steps smaller
+
+`Request.Speed` (`speed` in the server's request) draws the first steps of a
+picture from text at a smaller size, for another picture of the same quality
+a third sooner:
+
+| `speed` | sizes of the 8 steps | 768 × 1024, cfg 1 |
+|---|---|---:|
+| `""` or `normal` | full throughout | 7.58 s |
+| `ramp` | 0.5, 0.5, 0.625, 0.75, 0.875, then full for three | 5.25 s (−31 %) |
+
+Means over ten pictures, five prompts and two seeds, the DiT kept. At
+another number of steps `RampFor` scales the same shape, the last three
+eighths at full size. A picture from an image, or with a chroma colour, is drawn the
+normal way. The picture's metadata says `Speed: ramp`.
+
+Why it works: a step's time follows its tokens (below), and the first steps
+of a schedule only place the large shapes, which half the resolution holds;
+the last steps, where the small detail is made, are drawn at full size. At a
+change of size the last estimate of the clean latent is scaled up (bilinear,
+`Upscale`) and noised to the step's sigma with noise of its own, as a start
+from a picture is. `ramp` also scales up the solver's history, so that
+er_sde keeps its second and third order across the changes instead of
+starting over at first order (`ramp2.go`, `RampHist`); in a blind comparison
+on ten pictures that version was found to have the better small details
+eight times out of ten, for 70 ms more a picture. It has a known flaw: in
+about one picture out of eighty it leaves a smear, a grey-blue streak across
+the subject, which the same seed without the history (`RampRestart`) does
+not have. Comparing the half-size estimate, scaled up and soft, with the
+next one at full size reads detail and fresh noise as a trend, and the
+solver extends it; leaving out only the third order where the size just
+changed (`RampHist1`) does not remove it. Drawing the picture again with
+another seed does.
+
+A seed draws another picture than at the normal speed: the same subject and
+light, another composition. The normal speed is still the one to ask for
+when a seed must give back a known picture.
+
+### What a step costs, and what did not work
+
+A DiT step at 1024, 2048 and 4096 image tokens (512², 512 × 1024 and 1024²)
+takes 326 ms, 613 ms and 1205 ms (`TestStepScaling`): each doubling costs
+1.9 to 2 times as much, the card being full from 2048 tokens on. That rules
+out what needs the card to have room to spare:
+
+- **Speculative sampling** (De Bortoli et al., 2025), with the model or a
+  small one as the draft: its verification evaluates several states at once,
+  which here costs as many steps. Two states at 512² would save 6 %, on the
+  small steps only.
+- **Reusing a step's answer** (TeaCache-like caches): at 8 steps two steps
+  are far apart, and leaving steps 3 to 5 out with the second estimate kept
+  (`skip.go`, `SkipHold`) gives a plausible but oversaturated, smeared picture,
+  worse than 5 plain steps in the same time. A straight line through the
+  first two estimates (`SkipExtrap`) overshoots and destroys it.
+- **The first estimate shared between seeds**: for one prompt it is 0.64 to
+  1.13 (relative distance, 1.41 for unrelated latents) from one seed to
+  another (`TestFirstStepAcrossSeeds`): little to share, and a step at most
+  to save.
+- **The small steps in the middle**, the first at full size: no closer to the
+  normal picture's composition, slower than `ramp`, more artefacts.
+- **A single jump**, three steps at half size then five at full: 5.59 s,
+  slower than the ramp, which has fewer steps at full size, and not told
+  apart from it in a blind comparison.
+- **Keeping the noisy latent at a change of size** (`RampKeep`), scaled up
+  and topped up with the noise the scaling took away: the scaled noise is too
+  smooth, the model reads it as picture, and the result falls apart.
+
+`TestRampBench`, `TestRampWayBench` and `TestSkipBench` (heavy, with
+`GOLEM_FULL_TEST=1`) draw the comparisons; `TestRampWayBench` takes its
+prompts from `GOLEM_BENCH_PROMPT` or a file in `GOLEM_BENCH_PROMPTS`, and a
+LoRA from `GOLEM_BENCH_LORA`.
+
 ## Measured
 
 RX 9070 XT, RADV, 768 × 1024, 8 steps, cfg 1:

@@ -57,6 +57,9 @@ type PictureRequest struct {
 	// Denoise is how much of the schedule a picture started from Images[0]
 	// runs, Krea 2 only; 0 is the default.
 	Denoise float64
+	// Speed is krea2.SpeedRamp, Krea 2 from text only: the first steps drawn
+	// smaller. Empty is the normal way.
+	Speed string
 	// SizeAsked says the request named its size; Krea 2 draws a picture
 	// started from an image at the image's own size otherwise.
 	SizeAsked bool
@@ -89,6 +92,7 @@ func toKrea2(r PictureRequest) krea2.Request {
 		HidePrompt:     r.HidePrompt,
 		Image:          firstImage(r.Images),
 		Denoise:        r.Denoise,
+		Speed:          r.Speed,
 	}
 }
 
@@ -291,6 +295,10 @@ type generationRequest struct {
 	// Denoise is how much of the schedule runs from the image, above 0 and
 	// at most 1 (Krea 2); 0.7 when an image is given without it.
 	Denoise *float64 `json:"denoise"`
+	// Speed is "ramp" (Krea 2): the first steps drawn at a smaller size,
+	// about a third faster, another picture for a seed (krea2/README.md);
+	// "" or "normal" for the reference.
+	Speed string `json:"speed"`
 }
 
 // The mobile front's defaults.
@@ -523,6 +531,16 @@ func (req generationRequest) pictureRequest(im Imager) (PictureRequest, error) {
 			return p, fmt.Errorf("denoise %g: above 0, at most 1", *req.Denoise)
 		}
 		p.Denoise = *req.Denoise
+	}
+	switch req.Speed {
+	case "", "normal":
+	case krea2.SpeedRamp:
+		if d, ok := im.(denoiser); !ok || !d.SupportsDenoise() {
+			return p, fmt.Errorf("speed is not supported by this model")
+		}
+		p.Speed = req.Speed
+	default:
+		return p, fmt.Errorf("speed %q: normal or ramp", req.Speed)
 	}
 	if req.Seed != nil && *req.Seed >= 0 {
 		p.Seed = uint64(*req.Seed)
