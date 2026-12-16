@@ -293,6 +293,10 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 		return err
 	}
 	defer m.Close()
+	// Use eight-bit self attention for long sequences. Keep short
+	// clips in fp16 where attention is cheap. WanAttn8 falls back
+	// to fp16 on unsupported cards or with GOLEM_WAN_FP16_ATTN.
+	m.Attn8 = plane/4 >= 16384
 	err = m.SetLoRA(l, 1)
 	l = nil
 	runtime.GC()
