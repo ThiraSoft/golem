@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"image"
 	_ "image/jpeg"
+	"image/png"
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -322,7 +324,10 @@ func TestTalkRefusesALargerLoRA(t *testing.T) {
 // Two windows of 81 at 640 × 640, the size the decoder needs 4.8 GB of the
 // card for beside the talking DiT: with too small a reserve the card was
 // oversubscribed and a decode ran past the ring's timeout. Long (minutes):
-// run with GOLEM_TALK_FULL=1.
+// run with GOLEM_TALK_FULL=1. GOLEM_TALK_SIZE (WxH), GOLEM_TALK_STEPS and
+// GOLEM_TALK_VOICE (1 for the 3 s voice, one window) change the request;
+// GOLEM_TALK_PNG, a directory, gets every tenth frame; GOLEM_TALK_PROFILE=1
+// says where the time went.
 func TestTalkAtFullSize(t *testing.T) {
 	if os.Getenv("GOLEM_TALK_FULL") == "" {
 		t.Skip("GOLEM_TALK_FULL not set")
@@ -339,14 +344,50 @@ func TestTalkAtFullSize(t *testing.T) {
 	}
 	p := talkPipeline(t)
 	voice := f.read(t, "audio/raw")
-	voice = append(voice, voice...) // 6 s: windows at 0 and 72
+	want := 75
+	if os.Getenv("GOLEM_TALK_VOICE") != "1" {
+		voice = append(voice, voice...) // 6 s: windows at 0 and 72
+		want = 150
+	}
+	r := TalkRequest{Image: img, Voice: voice, Prompt: talkPrompt, Seed: 7}
+	if s := os.Getenv("GOLEM_TALK_SIZE"); s != "" {
+		if _, err := fmt.Sscanf(s, "%dx%d", &r.Width, &r.Height); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s := os.Getenv("GOLEM_TALK_STEPS"); s != "" {
+		if _, err := fmt.Sscan(s, &r.Steps); err != nil {
+			t.Fatal(err)
+		}
+	}
+	steps := r.Steps
+	if steps == 0 {
+		steps = DefaultTalkSteps
+	}
+	if os.Getenv("GOLEM_TALK_PROFILE") != "" {
+		p.talkTimes = map[string]time.Duration{}
+	}
+	dir := os.Getenv("GOLEM_TALK_PNG")
 	start := time.Now()
 	last := start
 	n := 0
-	err = p.Talk(TalkRequest{Image: img, Voice: voice, Prompt: talkPrompt, Seed: 7},
-		func(*image.NRGBA) error { n++; return nil },
+	err = p.Talk(r,
+		func(im *image.NRGBA) error {
+			if dir != "" && n%10 == 0 {
+				fo, err := os.Create(filepath.Join(dir, fmt.Sprintf("frame%03d.png", n)))
+				if err != nil {
+					return err
+				}
+				defer fo.Close()
+				if err := png.Encode(fo, im); err != nil {
+					return err
+				}
+			}
+			n++
+			return nil
+		},
 		func(stage string, done, total int) {
-			if stage == "sample" && done%DefaultTalkSteps != 0 {
+			if stage == "sample" && done%steps != 0 {
 				return
 			}
 			t.Logf("%8v %s %d/%d (free %d MB)", time.Since(last).Round(time.Millisecond), stage, done, total, p.d.DeviceLocalFree()>>20)
@@ -356,7 +397,17 @@ func TestTalkAtFullSize(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("total %v, %d frames", time.Since(start).Round(time.Millisecond), n)
-	if n != 150 {
-		t.Fatalf("%d frames, want 150", n)
+	if p.talkTimes != nil {
+		keys := make([]string, 0, len(p.talkTimes))
+		for k := range p.talkTimes {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			t.Logf("%-28s %v", k, p.talkTimes[k].Round(time.Millisecond))
+		}
+	}
+	if n != want {
+		t.Fatalf("%d frames, want %d", n, want)
 	}
 }

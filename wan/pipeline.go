@@ -165,6 +165,9 @@ type Pipeline struct {
 	// talkFP8, in tests, rounds InfiniteTalk's audio projection to fp8 as
 	// the wrapper does (AudioProj.roundFP8).
 	talkFP8 bool
+	// talkTimes, in the profile tests, gets where Talk's time went by
+	// part.
+	talkTimes map[string]time.Duration
 
 	// ahead is the expert being read into system memory for its turn
 	// (prefetch.go), and idle frees it when no video comes to use it.

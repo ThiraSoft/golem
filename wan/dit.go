@@ -147,7 +147,10 @@ type DiT struct {
 	timeline *vk.Timeline
 	// partTimes, when not nil, gets each part's wall time of a call.
 	partTimes []time.Duration
-	ropeKey   [3]int
+	// In Talk profiles, split streamed block time by GPU timestamp ratios.
+	copyTimeline *vk.Timeline
+	times        map[string]time.Duration
+	ropeKey      [3]int
 }
 
 type paramVec struct{ at, n int }
@@ -613,9 +616,14 @@ func (m *DiT) recordBlock(r *vk.Recorder, i int, N uint32) {
 	}
 
 	if b.sq.streamed {
+		if m.copyTimeline != nil {
+			m.copyTimeline.Reset(r)
+			m.copyTimeline.Stamp(r, "start")
+		}
 		for _, p := range b.all() {
 			m.k.CopyWeights(r, p.w, p.src)
 		}
+		m.copyTimeline.Stamp(r, "copy weights")
 		m.timeline.Stamp(r, "copy weights")
 	}
 
@@ -695,9 +703,13 @@ func (m *DiT) program(key progKey, record func(r *vk.Recorder)) (*vk.Program, er
 	if p, ok := m.programs[key]; ok {
 		return p, nil
 	}
+	start := time.Now()
 	p, err := m.k.Compile(record)
 	if err != nil {
 		return nil, err
+	}
+	if m.times != nil {
+		m.times["dit compile"] += time.Since(start)
 	}
 	m.programs[key] = p
 	return p, nil
@@ -787,6 +799,9 @@ func (m *DiT) run(x []float32, T, H, W int, t float32, last int) error {
 				m.recordTail(r, n)
 			default:
 				m.recordBlock(r, part, n)
+				if m.blocks[part].sq.streamed {
+					m.copyTimeline.Stamp(r, "compute")
+				}
 			}
 		})
 		if err != nil {
@@ -795,6 +810,22 @@ func (m *DiT) run(x []float32, T, H, W int, t float32, last int) error {
 		ts := time.Now()
 		if err := p.Run(); err != nil {
 			return err
+		}
+		if m.times != nil {
+			elapsed := time.Since(ts)
+			if part >= 0 && part < ditBlocks && m.blocks[part].sq.streamed {
+				spans, err := m.copyTimeline.Spans()
+				if err != nil {
+					return err
+				}
+				if len(spans) != 2 || spans[0].Ticks+spans[1].Ticks == 0 {
+					return fmt.Errorf("invalid DiT copy timestamps: %v", spans)
+				}
+				copied := time.Duration(float64(elapsed) * float64(spans[0].Ticks) / float64(spans[0].Ticks+spans[1].Ticks))
+				m.times["dit copy"] += copied
+				elapsed -= copied
+			}
+			m.times["dit compute"] += elapsed
 		}
 		if m.partTimes != nil {
 			m.partTimes = append(m.partTimes, time.Since(ts))
@@ -917,6 +948,7 @@ func (m *DiT) Trim() {
 // Close frees the card and the checkpoint.
 func (m *DiT) Close() {
 	m.forget()
+	m.copyTimeline.Close()
 	if m.k != nil {
 		m.k.Close()
 		m.k = nil

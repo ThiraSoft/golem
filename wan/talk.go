@@ -215,6 +215,13 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 	}
 	frames := talkFrames(len(r.Voice))
 	starts := talkWindows(frames, r.Window, r.Motion)
+	mark := time.Now()
+	tick := func(part string) {
+		if p.talkTimes != nil {
+			p.talkTimes[part] += time.Since(mark)
+		}
+		mark = time.Now()
+	}
 
 	// The voice's features, then the projection that makes each window's
 	// audio tokens out of them.
@@ -230,12 +237,14 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 	if p.talkFP8 {
 		proj.roundFP8()
 	}
+	tick("audio")
 
 	progress("text", 0, 1)
 	conds, err := p.encode(r.Prompt)
 	if err != nil {
 		return err
 	}
+	tick("text")
 
 	v, err := p.openVAE(r.Height, r.Width)
 	if err != nil {
@@ -261,6 +270,7 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 	}
 	latentIn(y)
 	v.Trim()
+	tick("vae open, y")
 
 	// The VAE works beside the DiT between windows: its arena and its
 	// histories (3.7 GB for the decoder at 640 × 640) come out of what the
@@ -293,6 +303,16 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 	if err := m.SetText(conds[0]); err != nil {
 		return err
 	}
+	tick("load")
+	if p.talkTimes != nil {
+		v.times = p.talkTimes
+		defer func() { v.times = nil }()
+		m.times = p.talkTimes
+		m.copyTimeline, err = p.d.NewTimeline(3)
+		if err != nil {
+			return err
+		}
+	}
 
 	sig := talkSigmas(r.Steps, r.Shift)
 	// The wrapper's generator: one draw the sampler makes before the loop
@@ -320,6 +340,7 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 			// The encoder's histories leave before the decoder's come.
 			v.Trim()
 			latentIn(motion)
+			tick("motion encode")
 		}
 		clear(in[16*plane:])
 		markKnown(in, 1, false, T, h, w)
@@ -343,10 +364,12 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 			if p.probe != nil {
 				p.probe(fmt.Sprintf("%scall%d/x", name, s), in[:16*plane])
 			}
+			tick("other")
 			vel, err := m.Call(in, T, h, w, sig[s]*1000)
 			if err != nil {
 				return err
 			}
+			tick("dit")
 			if p.probe != nil {
 				p.probe(fmt.Sprintf("%scall%d/out", name, s), vel)
 			}
@@ -391,6 +414,7 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 		if err != nil {
 			return err
 		}
+		tick("decode")
 		cond = next
 	}
 	progress("window", len(starts), len(starts))

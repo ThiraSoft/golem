@@ -451,9 +451,13 @@ func (v *VAE) program(key string, record func(r *vk.Recorder)) (*vk.Program, err
 	if p, ok := v.programs[key]; ok {
 		return p, nil
 	}
+	start := time.Now()
 	p, err := v.k.Compile(record)
 	if err != nil {
 		return nil, err
+	}
+	if v.times != nil {
+		v.times["compile"] += time.Since(start)
 	}
 	v.programs[key] = p
 	return p, nil
