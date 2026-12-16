@@ -41,6 +41,7 @@ type Device struct {
 	// See that function for what it is for and why it is asked rather than
 	// computed.
 	budget bool
+	float8 bool // VK_EXT_shader_float8 with its matrix cores
 
 	// The compute-only queues OpenWith asked for, which streams take in
 	// turn, and the pool their command buffers come from. Empty when the
@@ -189,6 +190,7 @@ func OpenWith(o Options) (*Device, error) {
 	st16 := storage16BitFeatures{sType: struct16BitStorageFeatures, storageBuffer16BitAccess: 1, uniformAndStorageBuffer16BitAccess: 1}
 	st8 := storage8BitFeatures{sType: struct8BitStorageFeatures, storageBuffer8BitAccess: 1, uniformAndStorageBuffer8BitAccess: 1}
 	waves := subgroupSizeFeatures{sType: structSubgroupSizeFeatures, subgroupSizeControl: 1, computeFullSubgroups: 1}
+	f8 := float8Features{sType: structFloat8Features, shaderFloat8: 1, shaderFloat8CooperativeMatrix: 1}
 	chain := uintptr(unsafe.Pointer(&dot))
 	d.coopmat = true
 	for _, name := range coopmatExtensions {
@@ -206,6 +208,13 @@ func OpenWith(o Options) (*Device, error) {
 		f16.pNext = uintptr(unsafe.Pointer(&st16))
 		st16.pNext = uintptr(unsafe.Pointer(&st8))
 		st8.pNext = uintptr(unsafe.Pointer(&waves))
+		// fp8 on the matrix cores, where the card has it: twice the
+		// products of fp16 an instruction (shaders/wan_flash8.comp).
+		if have[float8Extension] {
+			names = append(names, append([]byte(float8Extension), 0))
+			waves.pNext = uintptr(unsafe.Pointer(&f8))
+			d.float8 = true
+		}
 	}
 	pointers := make([]uintptr, len(names))
 	for i := range names {
@@ -283,6 +292,12 @@ const hostImportExtension = "VK_EXT_external_memory_host"
 // and that figure moves with the desktop, with the driver's own allocations,
 // and with whatever the previous window has not finished releasing.
 const budgetExtension = "VK_EXT_memory_budget"
+
+// float8Extension is fp8 in shaders and on the matrix cores.
+const float8Extension = "VK_EXT_shader_float8"
+
+// Float8 says whether the device's matrix cores take fp8 here.
+func (d *Device) Float8() bool { return d.float8 }
 
 // dotProductExtension is what the Q4_0 and Q6_K kernels are written against.
 // A four-byte-at-a-time signed dot product with a 32-bit accumulator is one

@@ -105,6 +105,9 @@ type DiT struct {
 	patches, out, loraT                    uint32
 
 	lora *loraState
+	// Attn8 runs the self attention in eight bits (vk.K2.WanAttn8): 22%
+	// quicker, 1 to 3% off a call.
+	Attn8 bool
 	// paramAt is where each small tensor sits in the parameters, and base
 	// the parameters as the checkpoint has them, which a LoRA's changes to
 	// biases and norms are added to.
@@ -125,6 +128,7 @@ type progKey struct {
 	part      int // -1 the head, 0..39 a block, 40 the tail, 41 the text
 	t, h, w   int
 	loraEpoch int
+	attn8     bool
 }
 
 // OpenDiT reads an expert for videos of up to maxTokens patches (a latent
@@ -438,6 +442,15 @@ func (m *DiT) recordBlock(r *vk.Recorder, i int, N uint32) {
 		m.timeline.Stamp(r, "rms")
 	}
 	attn := func(keys uint32) {
+		a := vk.K2Attn{Q: m.q, QStride: W, K: m.kb, KStride: W, V: m.vb, VStride: W, O: m.att, OStride: W,
+			Queries: N, Keys: keys, Group: 1, Scale: float32(1 / math.Sqrt(ditHeadDim)),
+			Heads: ditHeads, Seqs: 1, HeadDim: ditHeadDim}
+		// The self attention, the most of a step, in eight bits when asked
+		// and the card has them (vk.K2.WanAttn8).
+		if m.Attn8 && keys == N && m.k.WanAttn8(r, a) {
+			m.timeline.Stamp(r, fmt.Sprintf("attn8 %d keys", keys))
+			return
+		}
 		m.k.Attn(r, vk.K2Attn{Q: m.q, QStride: W, K: m.kb, KStride: W, V: m.vb, VStride: W, O: m.att, OStride: W,
 			Queries: N, Keys: keys, Group: 1, Scale: float32(1 / math.Sqrt(ditHeadDim)),
 			Heads: ditHeads, Seqs: 1, HeadDim: ditHeadDim})
@@ -571,7 +584,7 @@ func (m *DiT) run(x []float32, T, H, W int, t float32, last int) error {
 	n := uint32(N)
 	epoch := m.loraEpoch()
 	for part := -1; part <= last; part++ {
-		key := progKey{part: part, t: T, h: ph, w: pw, loraEpoch: epoch}
+		key := progKey{part: part, t: T, h: ph, w: pw, loraEpoch: epoch, attn8: m.Attn8}
 		p, err := m.program(key, func(r *vk.Recorder) {
 			switch {
 			case part < 0:

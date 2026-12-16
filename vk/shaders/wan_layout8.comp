@@ -1,0 +1,25 @@
+#version 450
+
+// What TestWanFlash8Layout reads: the row and the column of every element of
+// a sixteen-square of fp8 of each use, as the lane holding it sees it.
+// shaders/wan_flash8.comp is written for the layout this finds.
+#extension GL_EXT_float_e4m3 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) buffer M { floate4m3_t m[]; };
+layout(std430, binding = 1) buffer O { float o[]; };
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ar, ac;
+    coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> br, bc;
+    coopMatLoad(ar, m, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(ac, m, 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(br, m, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(bc, m, 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+    if (lane == 0u) { o[0] = float(ar.length()); o[1] = float(br.length()); o[3] = float(gl_SubgroupSize); }
+    for (int i = 0; i < ar.length(); i++) o[16 + 0*1024 + lane*16 + i] = float(ar[i]) * 16.0 + float(ac[i]);
+    for (int i = 0; i < br.length(); i++) o[16 + 1*1024 + lane*16 + i] = float(br[i]) * 16.0 + float(bc[i]);
+}

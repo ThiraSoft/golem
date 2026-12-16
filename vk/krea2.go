@@ -155,6 +155,9 @@ const (
 	k2WanT5Attn
 	k2WanConv
 	k2WanConv64
+	k2WanKV8Max
+	k2WanKV8
+	k2WanFlash8
 	k2Kernels
 )
 
@@ -415,6 +418,9 @@ var k2Specs = [k2Kernels]struct {
 	k2WanT5Attn:       {&wanT5AttnSPIRV, unsafe.Sizeof(K2WanT5Attn{})},
 	k2WanConv:         {&wanConvSPIRV, unsafe.Sizeof(K2WanConv{})},
 	k2WanConv64:       {&wanConv64SPIRV, unsafe.Sizeof(K2WanConv{})},
+	k2WanKV8Max:       {&wanKV8MaxSPIRV, unsafe.Sizeof(wanKV8Push{})},
+	k2WanKV8:          {&wanKV8SPIRV, unsafe.Sizeof(wanKV8Push{})},
+	k2WanFlash8:       {&wanFlash8SPIRV, unsafe.Sizeof(wanFlash8Push{})},
 }
 
 // NewK2 makes the pipelines, an arena of arenaFloats and a parameter buffer
@@ -445,8 +451,11 @@ func NewK2(d *Device, arenaFloats int, params []float32) (*K2, error) {
 		if k2Kernel(i).product() {
 			bindings = 4
 		}
+		if k2Kernel(i).float8() && !d.float8 {
+			continue
+		}
 		wave := uint32(coopmatWave)
-		if k2Kernel(i) == k2Flash128 || k2Kernel(i) == k2FlashG128 {
+		if k2Kernel(i) == k2Flash128 || k2Kernel(i) == k2FlashG128 || k2Kernel(i) == k2WanFlash8 {
 			// Written for the matrix cores' own width; see the shader.
 			wave = 32
 		}
@@ -546,7 +555,7 @@ func (k *K2) Arena() error {
 		return err
 	}
 	if k.kvBytes > 0 {
-		if k.kv, err = k.d.Local(k.kvBytes, bufferUsageStorage); err != nil {
+		if k.kv, err = k.d.Local(k.kvBytes, bufferUsageStorage|bufferUsageTransferDst); err != nil {
 			k.arena.Close()
 			k.arena = nil
 			return err
@@ -608,7 +617,7 @@ func (k *K2) set(kern k2Kernel, w int) *Set {
 	if w >= 0 {
 		first = k.weights[w]
 	}
-	if kern == k2KVHalf || kern == k2FlashG128 {
+	if kern == k2KVHalf || kern == k2FlashG128 || kern.float8() {
 		first = k.kv
 	}
 	bufs := []*Buffer{first, k.arena, k.params}

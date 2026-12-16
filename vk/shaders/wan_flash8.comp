@@ -1,0 +1,181 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_float_e4m3 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+// shaders/krea2_flash.comp's GLOBAL attention with eight bits on the matrix
+// cores, which do twice the products of fp16 an instruction on RDNA 4 (334
+// TOPS in int8, 410 TFLOPS in fp8, 177 in fp16): the long self attention of
+// Wan's DiT, heads of 128, SageAttention 2's way. The scores in int8, the
+// keys less their mean (shaders/wan_kv8.comp), each query scaled by its own
+// largest magnitude to 127 (the lane and its partner hold its column) and
+// each key by its own; the probabilities, at most one, times 448 and the
+// values in fp8 E4M3, each value dimension scaled by its largest magnitude
+// over the tokens. The scales come back out of the float32 sums. The layout
+// of 8-bit matrices is fp16's (TestWanFlash8Layout).
+//
+// The scores in fp8 rather than int8 were 1% off a block and 5 to 10% off a
+// call: E4M3 keeps three bits of a large score.
+
+#define HD 128
+#define WAVES 4
+#define QF 2
+#define BC 32
+#define THREADS (WAVES * 32)
+#define BR (WAVES * 16 * QF)
+#define DT (HD / 16)
+#define KT (BC / 16)
+#define LOG2E 1.4426950408889634
+#define F8MAX 448.0
+
+layout(local_size_x = THREADS) in;
+
+layout(std430, binding = 0) readonly buffer K8 { int8_t k8[]; };
+layout(std430, binding = 0) readonly buffer V8 { floate4m3_t v8[]; };
+layout(std430, binding = 0) readonly buffer KF { float kf[]; };
+layout(std430, binding = 1) buffer A { float a[]; };
+layout(std430, binding = 2) readonly buffer P { float par[]; };
+
+layout(push_constant) uniform Push {
+    uint q, qStride;
+    uint o, oStride;
+    uint queries, keys, np;
+    uint kt, vt;   // bytes in kv
+    uint ks, vs;   // floats in kv
+    uint tiles;
+    float scale;
+} p;
+
+void main() {
+    uint wave = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint head = gl_WorkGroupID.y;
+    uint qBase = p.q + head * uint(HD);
+    uint oBase = p.o + head * uint(HD);
+    uint query0 = gl_WorkGroupID.x * uint(BR) + wave * uint(16 * QF) + (lane & 15u);
+    uint eighth = (lane >> 4) * 8u;
+    float lscale = p.scale * LOG2E;
+    uint np = p.np;
+    uint kBase = p.kt + head * np * uint(HD);
+    uint vBase = p.vt + head * uint(HD) * np;
+    uint ksBase = p.ks + head * np;
+
+    // Qᵀ, each query scaled by its largest magnitude.
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> qb[QF][DT];
+    float qscale[QF];
+    [[unroll]] for (uint f = 0u; f < uint(QF); f++) {
+        uint query = query0 + f * 16u;
+        bool live = query < p.queries;
+        uint at = qBase + query * p.qStride + eighth;
+        float m = 0.0;
+        [[unroll]] for (uint d = 0u; d < uint(DT); d++) {
+            [[unroll]] for (uint i = 0u; i < 8u; i++) m = max(m, live ? abs(a[at + d * 16u + i]) : 0.0);
+        }
+        m = max(m, subgroupShuffleXor(m, 16u));
+        float s = m > 0.0 ? m / 127.0 : 1.0;
+        float inv = 1.0 / s;
+        qscale[f] = s * lscale;
+        [[unroll]] for (uint d = 0u; d < uint(DT); d++) {
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                float x = live ? a[at + d * 16u + i] * inv : 0.0;
+                qb[f][d][i] = int8_t(clamp(round(x), -127.0, 127.0));
+            }
+        }
+    }
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o[QF][DT];
+    [[unroll]] for (uint f = 0u; f < uint(QF); f++) {
+        [[unroll]] for (uint j = 0u; j < uint(DT); j++) o[f][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+    float peak[QF], sum[QF];
+    [[unroll]] for (uint f = 0u; f < uint(QF); f++) { peak[f] = -1.0e30; sum[f] = 0.0; }
+
+    for (uint c0 = 0u; c0 < p.keys; c0 += uint(BC)) {
+        // The keys' scales of the lane's eight rows of each fragment.
+        float kscale[KT][8];
+        [[unroll]] for (uint kt = 0u; kt < uint(KT); kt++) {
+            [[unroll]] for (uint i = 0u; i < 8u; i++) kscale[kt][i] = kf[ksBase + c0 + kt * 16u + eighth + i];
+        }
+
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s[QF][KT];
+        [[unroll]] for (uint kt = 0u; kt < uint(KT); kt++) {
+            [[unroll]] for (uint f = 0u; f < uint(QF); f++) s[f][kt] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+            [[unroll]] for (uint d = 0u; d < uint(DT); d++) {
+                coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ka;
+                coopMatLoad(ka, k8, kBase + (c0 + kt * 16u) * uint(HD) + d * 16u, uint(HD), gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint f = 0u; f < uint(QF); f++) s[f][kt] = coopMatMulAdd(ka, qb[f][d], s[f][kt]);
+            }
+        }
+
+        coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> pb[QF][KT];
+        [[unroll]] for (uint f = 0u; f < uint(QF); f++) {
+            float top = -1.0e30;
+            float sf[KT][8];
+            [[unroll]] for (uint kt = 0u; kt < uint(KT); kt++) {
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    sf[kt][i] = float(s[f][kt][i]) * qscale[f] * kscale[kt][i];
+                }
+            }
+            if (c0 + uint(BC) > p.keys) {
+                [[unroll]] for (uint kt = 0u; kt < uint(KT); kt++) {
+                    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                        if (c0 + kt * 16u + eighth + i >= p.keys) sf[kt][i] = -1.0e30;
+                    }
+                }
+            }
+            [[unroll]] for (uint kt = 0u; kt < uint(KT); kt++) {
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    top = max(top, sf[kt][i]);
+                }
+            }
+            top = max(top, subgroupShuffleXor(top, 16u));
+            float next = max(peak[f], top);
+            float shrink = exp2(peak[f] - next);
+            peak[f] = next;
+            float got = 0.0;
+            [[unroll]] for (uint kt = 0u; kt < uint(KT); kt++) {
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    float e = exp2(sf[kt][i] - next);
+                    got += e;
+                    pb[f][kt][i] = floate4m3_t(e * F8MAX);
+                }
+            }
+            sum[f] = sum[f] * shrink + got;
+            if (subgroupAny(shrink < 1.0)) {
+                [[unroll]] for (uint j = 0u; j < uint(DT); j++) {
+                    [[unroll]] for (uint i = 0u; i < 8u; i++) o[f][j][i] *= shrink;
+                }
+            }
+        }
+
+        [[unroll]] for (uint j = 0u; j < uint(DT); j++) {
+            [[unroll]] for (uint kt = 0u; kt < uint(KT); kt++) {
+                coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> va;
+                coopMatLoad(va, v8, vBase + j * 16u * np + c0 + kt * 16u, np, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint f = 0u; f < uint(QF); f++) o[f][j] = coopMatMulAdd(va, pb[f][kt], o[f][j]);
+            }
+        }
+    }
+
+    [[unroll]] for (uint f = 0u; f < uint(QF); f++) {
+        float total = sum[f] + subgroupShuffleXor(sum[f], 16u);
+        uint query = query0 + f * 16u;
+        if (query < p.queries) {
+            float inv = 1.0 / (total * F8MAX * F8MAX);
+            uint at = oBase + query * p.oStride + eighth;
+            [[unroll]] for (uint j = 0u; j < uint(DT); j++) {
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    float vmax = kf[p.vs + head * uint(HD) + j * 16u + eighth + i];
+                    a[at + j * 16u + i] = o[f][j][i] * vmax * inv;
+                }
+            }
+        }
+    }
+}

@@ -58,6 +58,7 @@ const (
 	structMemoryModelFeatures       = 1000211000
 	structCooperativeMatrixFeatures = 1000506000
 	structSubgroupSizeFeatures      = 1000225002
+	structFloat8Features            = 1000567000
 	structRequiredSubgroupSize      = 1000225001
 	structProperties2               = 1000059001
 	structExternalMemoryBuffer      = 1000072001
@@ -209,6 +210,14 @@ type memoryModelFeatures struct {
 // the cooperative product needs: how many waves a workgroup has decides which
 // rows each of them owns, and that has to be a compile-time constant or the
 // accumulators fall out of registers into memory.
+type float8Features struct {
+	sType                         uint32
+	_                             uint32
+	pNext                         uintptr
+	shaderFloat8                  uint32
+	shaderFloat8CooperativeMatrix uint32
+}
+
 type subgroupSizeFeatures struct {
 	sType                uint32
 	_                    uint32

@@ -1,0 +1,127 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_float_e4m3 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// The keys and values of an attention as shaders/wan_flash8.comp reads them,
+// SageAttention 2's way, beside the arena in kv:
+//
+//   - the keys in int8, a head at a time token by token, less their mean
+//     over the tokens (which moves every score of a query by the same and
+//     leaves the softmax as it was, and leaves the keys' differences, which
+//     are what matter, the whole of the eight bits), each key scaled by its
+//     largest magnitude to 127, the scale kept in floats at ks;
+//   - the values in fp8 E4M3, transposed, a head's dimension at a time over
+//     every token, each dimension scaled by its largest magnitude over the
+//     tokens to 448 (kept at vs).
+//
+// Rows past the tokens are zeros up to np.
+//
+// With STATS it is the first pass: over a chunk of 512 tokens of a head, the
+// keys' sum and the values' largest magnitude of each dimension, written at
+// st, a chunk's 256 floats after another's. Without, the second: a
+// workgroup of sixty-four tokens of one head adds the chunks up and
+// converts.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer K8 { int8_t k8[]; };
+layout(std430, binding = 0) buffer V8 { floate4m3_t v8[]; };
+layout(std430, binding = 0) buffer KF { float kf[]; };
+layout(std430, binding = 1) buffer A { float a[]; };
+layout(std430, binding = 2) readonly buffer P { float par[]; };
+
+layout(push_constant) uniform Push {
+    uint k, kStride;
+    uint v, vStride;
+    uint tokens, np;
+    uint kt, vt;   // bytes: the keys, the values transposed
+    uint ks, vs;   // floats: the keys' scales, the values' largest magnitudes
+    uint st, chunks;
+} p;
+
+shared float sum_[256];
+shared float top_[256];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.y;
+#ifdef STATS
+    uint chunk = gl_WorkGroupID.x;
+    uint d = t & 127u, half_ = t >> 7;
+    uint tok0 = chunk * 512u + half_ * 256u;
+    float s0 = 0.0, s1 = 0.0, m0 = 0.0, m1 = 0.0;
+    for (uint i = 0u; i < 256u; i += 2u) {
+        uint tok = tok0 + i;
+        if (tok < p.tokens) {
+            s0 += a[p.k + tok * p.kStride + head * 128u + d];
+            m0 = max(m0, abs(a[p.v + tok * p.vStride + head * 128u + d]));
+        }
+        if (tok + 1u < p.tokens) {
+            s1 += a[p.k + (tok + 1u) * p.kStride + head * 128u + d];
+            m1 = max(m1, abs(a[p.v + (tok + 1u) * p.vStride + head * 128u + d]));
+        }
+    }
+    sum_[t] = s0 + s1;
+    top_[t] = max(m0, m1);
+    barrier();
+    if (t < 128u) {
+        uint at = p.st + (head * p.chunks + chunk) * 256u;
+        kf[at + d] = sum_[t] + sum_[t + 128u];
+        kf[at + 128u + d] = max(top_[t], top_[t + 128u]);
+    }
+#else
+    uint tok0 = gl_WorkGroupID.x * 64u;
+    if (t < 128u) {
+        float s = 0.0, m = 0.0;
+        for (uint c = 0u; c < p.chunks; c++) {
+            uint at = p.st + (head * p.chunks + c) * 256u;
+            s += kf[at + t];
+            m = max(m, kf[at + 128u + t]);
+        }
+        sum_[t] = s / float(p.tokens);
+        top_[t] = m;
+        if (gl_WorkGroupID.x == 0u) kf[p.vs + head * 128u + t] = m;
+    }
+    barrier();
+    // The keys: four lanes a token, thirty-two dimensions each.
+    {
+        uint r = t >> 2, q = (t & 3u) * 32u;
+        uint tok = tok0 + r;
+        float x[32];
+        float m = 0.0;
+        [[unroll]] for (uint i = 0u; i < 32u; i++) {
+            x[i] = tok < p.tokens ? a[p.k + tok * p.kStride + head * 128u + q + i] - sum_[q + i] : 0.0;
+            m = max(m, abs(x[i]));
+        }
+        m = max(m, subgroupShuffleXor(m, 1u));
+        m = max(m, subgroupShuffleXor(m, 2u));
+        float s = m > 0.0 ? m / 127.0 : 1.0;
+        float inv = 1.0 / s;
+        if (tok < p.np) {
+            uint at = p.kt + (head * p.np + tok) * 128u + q;
+            [[unroll]] for (uint i = 0u; i < 32u; i++) {
+                k8[at + i] = int8_t(clamp(round(x[i] * inv), -127.0, 127.0));
+            }
+            if ((t & 3u) == 0u) kf[p.ks + head * p.np + tok] = s;
+        }
+    }
+    // The values, transposed: a lane a dimension, thirty-two tokens each.
+    {
+        uint d = t & 127u, half_ = t >> 7;
+        float m = top_[d];
+        float inv = m > 0.0 ? 448.0 / m : 1.0;
+        uint at = p.vt + (head * 128u + d) * p.np + tok0 + half_ * 32u;
+        for (uint i = 0u; i < 32u; i++) {
+            uint tok = tok0 + half_ * 32u + i;
+            if (tok >= p.np) break;
+            float y = tok < p.tokens ? a[p.v + tok * p.vStride + head * 128u + d] : 0.0;
+            v8[at + i] = floate4m3_t(clamp(y * inv, -448.0, 448.0));
+        }
+    }
+#endif
+}

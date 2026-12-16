@@ -6,6 +6,7 @@ package vk
 
 import (
 	_ "embed"
+	"os"
 	"unsafe"
 )
 
@@ -23,6 +24,71 @@ var wanGateSPIRV []byte
 
 //go:embed shaders/wan_t5attn.spv
 var wanT5AttnSPIRV []byte
+
+//go:generate glslc -O --target-env=vulkan1.3 -fshader-stage=compute shaders/wan_kv8.comp -o shaders/wan_kv8.spv
+//go:generate glslc -O --target-env=vulkan1.3 -fshader-stage=compute -DSTATS shaders/wan_kv8.comp -o shaders/wan_kv8max.spv
+//go:generate glslc -O --target-env=vulkan1.3 -fshader-stage=compute shaders/wan_flash8.comp -o shaders/wan_flash8.spv
+
+//go:embed shaders/wan_kv8.spv
+var wanKV8SPIRV []byte
+
+//go:embed shaders/wan_kv8max.spv
+var wanKV8MaxSPIRV []byte
+
+//go:embed shaders/wan_flash8.spv
+var wanFlash8SPIRV []byte
+
+func (k k2Kernel) float8() bool {
+	return k == k2WanKV8Max || k == k2WanKV8 || k == k2WanFlash8
+}
+
+type wanKV8Push struct {
+	k, kStride, v, vStride, tokens, np, kt, vt, ks, vs, st, chunks uint32
+}
+
+type wanFlash8Push struct {
+	q, qStride, o, oStride, queries, keys, np, kt, vt, ks, vs, tiles uint32
+	scale                                                            float32
+}
+
+// NoFloat8Attention keeps the long attention in fp16 whatever asks for it.
+var NoFloat8Attention = os.Getenv("GOLEM_WAN_FP16_ATTN") != ""
+
+// WanAttn8 records a's attention, one sequence of heads of 128, in eight bits.
+// At 832 × 480 and 81 frames (32 760 tokens, 40 heads) it takes 173 ms where
+// the fp16 one takes 224: the softmax, not the matrix cores, is most of it
+// now. A call of the DiT comes out 1 to 3% off ComfyUI's where fp16 is 0.1%,
+// half of it from the values in fp8 (in fp16 beside int8 scores it was
+// slower than fp16 throughout).
+// (shaders/wan_kv8.comp, shaders/wan_flash8.comp): the keys
+// and values to fp8 in k.kv, then the attention. It says false, recording
+// nothing, when the card or the room for it is not there.
+func (k *K2) WanAttn8(r *Recorder, a K2Attn) bool {
+	if NoFloat8Attention || !k.d.float8 || k.kv == nil || a.Seqs != 1 || a.Group != 1 || a.HeadDim != 128 {
+		return false
+	}
+	heads := uint32(a.Heads)
+	np := kvRows(a.Keys)
+	kt := uint32(0)
+	vt := heads * np * 128
+	ks := 2 * heads * np * 128 / 4
+	vs := ks + heads*np
+	st := vs + heads*128
+	chunks := (a.Keys + 511) / 512
+	if int(st+heads*chunks*256)*4 > k.kvBytes {
+		return false
+	}
+	kv := wanKV8Push{a.K, a.KStride, a.V, a.VStride, a.Keys, np, kt, vt, ks, vs, st, chunks}
+	r.DispatchColumns(k.set(k2WanKV8Max, -1), chunks, heads, unsafe.Pointer(&kv))
+	r.Barrier()
+	r.DispatchColumns(k.set(k2WanKV8, -1), np/64, heads, unsafe.Pointer(&kv))
+	r.Barrier()
+	tiles := (a.Queries + k2FlashRows - 1) / k2FlashRows
+	f := wanFlash8Push{a.Q, a.QStride, a.O, a.OStride, a.Queries, a.Keys, np, kt, vt, ks, vs, tiles, a.Scale}
+	r.DispatchColumns(k.set(k2WanFlash8, -1), tiles, heads, unsafe.Pointer(&f))
+	r.Barrier()
+	return true
+}
 
 //go:embed shaders/wan_conv.spv
 var wanConvSPIRV []byte
