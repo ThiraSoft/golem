@@ -108,6 +108,10 @@ type Request struct {
 	// card, is past the sixteen gigabytes of GTT the driver gives.
 	Preview bool
 
+	// Attn8 puts the self attention in eight bits without the rest of the
+	// preview: about a tenth quicker a step, 1 to 3 % off ComfyUI.
+	Attn8 bool
+
 	start  []float32 // in tests, the start frame already sized
 	shrunk bool      // the preview's scale applied, by an earlier Resolve
 }
@@ -728,7 +732,7 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 				return tm, err
 			}
 		}
-		m.Attn8 = r.Preview
+		m.Attn8 = r.Preview || r.Attn8
 		tm.Load += time.Since(tl)
 		if os.Getenv("GOLEM_WAN_DEBUG") != "" {
 			c, h, cb, hb := m.Placement()

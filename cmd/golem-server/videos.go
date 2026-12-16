@@ -57,6 +57,8 @@ type videoRequest struct {
 	Stream bool      `json:"stream"`
 	// Preview makes it quickly and a little worse (wan.Request.Preview).
 	Preview bool `json:"preview"`
+	// Attn8: the self attention in eight bits (wan.Request.Attn8).
+	Attn8 bool `json:"attn8"`
 }
 
 type videoMaker struct {
@@ -68,7 +70,7 @@ type videoMaker struct {
 func (s *Server) SetWan(p *wan.Pipeline) { s.video = &videoMaker{p: p} }
 
 func (req videoRequest) wanRequest() (wan.Request, int, error) {
-	r := wan.Request{Prompt: req.Prompt, Negative: req.NegativePrompt, Frames: req.Frames, Steps: req.Steps, NoLoRA: req.NoLoRA, Preview: req.Preview}
+	r := wan.Request{Prompt: req.Prompt, Negative: req.NegativePrompt, Frames: req.Frames, Steps: req.Steps, NoLoRA: req.NoLoRA, Preview: req.Preview, Attn8: req.Attn8}
 	if strings.TrimSpace(req.Prompt) == "" {
 		return r, 0, fmt.Errorf("a video wants a prompt")
 	}

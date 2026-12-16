@@ -50,7 +50,8 @@ func main() {
 	hold := flag.Float64("hold", 0.6, "colour held to the first frame, 0 to 1")
 	overlap := flag.Int("overlap", 17, "frames: how many to go on from")
 	steps2 := flag.Int("steps-next", 0, "steps of the clips after the first; 0 for -steps")
-	preview := flag.Bool("preview", false, "quickly and a little worse: smaller, one expert, the attention in eight bits")
+	preview := flag.Bool("preview", false, "quickly and a little worse: smaller, the attention in eight bits")
+	attn8 := flag.Bool("attn8", false, "the self attention in eight bits, at the size asked for")
 	flag.Parse()
 	if *img == "" || *prompt == "" {
 		fmt.Fprintln(os.Stderr, "wan: -image and -prompt are required")
@@ -86,7 +87,7 @@ func main() {
 	for clip := 0; clip <= *extend; clip++ {
 		r := wan.Request{Prompt: *prompt, Negative: *negative, Width: *width, Height: *height,
 			Frames: *frames, Steps: *steps, CFG: float32(*cfg), NoLoRA: *noLoRA, Seed: uint64(*seed) + 42*uint64(clip),
-			HoldColour: float32(*hold), Reference: start, Latent: func(l *wan.Latent) { latent = l }, Preview: *preview}
+			HoldColour: float32(*hold), Reference: start, Latent: func(l *wan.Latent) { latent = l }, Preview: *preview, Attn8: *attn8}
 		if clip == 0 {
 			r.Image = start
 			r.SVI = *sviFirst
