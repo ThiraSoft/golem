@@ -142,6 +142,12 @@ const LightRank = 64
 // OpenDiTLoRA is OpenDiT with room for LoRAs of up to loraRank, all of them
 // together (Combine adds the ranks up).
 func OpenDiTLoRA(d *vk.Device, path string, maxTokens int, reserve uint64, loraRank int) (*DiT, error) {
+	return openDiT(d, path, nil, maxTokens, reserve, loraRank)
+}
+
+// openDiT is OpenDiTLoRA reading its weights from img, the file read ahead,
+// when it is not nil.
+func openDiT(d *vk.Device, path string, img *fileImage, maxTokens int, reserve uint64, loraRank int) (*DiT, error) {
 	if maxTokens < 1 {
 		return nil, fmt.Errorf("wan: a DiT for %d tokens", maxTokens)
 	}
@@ -234,7 +240,7 @@ func OpenDiTLoRA(d *vk.Device, path string, maxTokens int, reserve uint64, loraR
 	// block that does not fit stays in system memory and is copied into
 	// the slots before it runs.
 	var slots [10]int
-	dr, err := newDirectReader(ck.m)
+	dr, err := newDirectReaderFrom(ck.m, img)
 	if err != nil {
 		return fail(err)
 	}

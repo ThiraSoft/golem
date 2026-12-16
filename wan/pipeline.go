@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ThiraSoft/golem/krea2"
@@ -132,6 +133,66 @@ type Pipeline struct {
 	order []string
 	// probe, in tests, sees the latents along the way.
 	probe func(name string, x []float32)
+
+	// ahead is the expert being read into system memory for its turn
+	// (prefetch.go), and idle frees it when no video comes to use it.
+	aheadMu sync.Mutex
+	ahead   *fileImage
+	idle    *time.Timer
+}
+
+// aheadIdle is how long an expert read ahead for a next clip waits for it.
+const aheadIdle = 3 * time.Minute
+
+// NoReadAhead leaves the experts to be read from the disk at their turn.
+var NoReadAhead = os.Getenv("GOLEM_WAN_NO_AHEAD") != ""
+
+// readAhead starts reading path into system memory, unless it is already.
+func (p *Pipeline) readAhead(path string) {
+	if NoReadAhead {
+		return
+	}
+	p.aheadMu.Lock()
+	defer p.aheadMu.Unlock()
+	if p.ahead != nil {
+		if p.ahead.path == path {
+			return
+		}
+		p.ahead.free()
+		p.ahead = nil
+	}
+	// The garbage of what came before (the LoRAs' floats, the text
+	// encoder's) goes back first, or it counts against the room.
+	runtime.GC()
+	debug.FreeOSMemory()
+	p.ahead = readImage(path)
+	if debugJoin {
+		var have int64
+		if p.ahead != nil {
+			have = p.ahead.have
+		}
+		fmt.Fprintf(os.Stderr, "read ahead %s: %d MB, %d MB left\n", filepath.Base(path), have>>20, memAvailable()>>20)
+	}
+}
+
+// takeAhead hands over path's image, read or being read, or nil.
+func (p *Pipeline) takeAhead(path string) *fileImage {
+	p.aheadMu.Lock()
+	defer p.aheadMu.Unlock()
+	img := p.ahead
+	if img == nil || img.path != path {
+		return nil
+	}
+	p.ahead = nil
+	return img
+}
+
+// dropAhead frees what was read ahead.
+func (p *Pipeline) dropAhead() {
+	p.aheadMu.Lock()
+	defer p.aheadMu.Unlock()
+	p.ahead.free()
+	p.ahead = nil
 }
 
 // Open opens the card and the tokenizer; the networks load as a video
@@ -409,40 +470,72 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 	if err := p.Resolve(&r); err != nil {
 		return tm, err
 	}
+	if debugJoin {
+		fmt.Fprintf(os.Stderr, "card free at the start %d MB\n", p.d.DeviceLocalFree()>>20)
+	}
 	cfg := r.CFG != 1
-	// The LoRAs read while the prompt and the start image are encoded.
+	// The experts in the order they come, each read ahead while the card
+	// does what comes before it.
+	var experts []int
+	if r.Switch > 0 {
+		experts = append(experts, 0)
+	}
+	if r.Switch < r.Steps {
+		experts = append(experts, 1)
+	}
+	expertPath := func(e int) string {
+		if e == 0 {
+			return p.o.High
+		}
+		return p.o.Low
+	}
+	p.aheadMu.Lock()
+	if p.idle != nil {
+		p.idle.Stop()
+	}
+	p.aheadMu.Unlock()
+	defer func() {
+		// What was read for a next clip waits a few minutes for it.
+		p.aheadMu.Lock()
+		p.idle = time.AfterFunc(aheadIdle, p.dropAhead)
+		p.aheadMu.Unlock()
+	}()
+	// The LoRAs read while the prompt and the start image are encoded, the
+	// low-noise expert's once the high-noise one is on the card: two
+	// experts' LoRAs as floats beside an expert read ahead are more than
+	// the system has.
 	type loraRead struct {
 		l   *LoRA
 		err error
 	}
 	var loras [2]chan loraRead
-	for e := 0; e < 2; e++ {
+	readLoRAs := func(e int, then func()) error {
 		files, err := p.loraFiles(r, e)
 		if err != nil {
-			return tm, err
+			return err
 		}
 		if len(files) == 0 {
-			continue
+			if then != nil {
+				then()
+			}
+			return nil
 		}
 		loras[e] = make(chan loraRead, 1)
 		go func(c chan loraRead, files []loraFile) {
-			ls := make([]*LoRA, len(files))
-			ss := make([]float32, len(files))
-			for i, f := range files {
-				l, err := OpenLoRA(f.path)
-				if err != nil {
-					c <- loraRead{nil, err}
-					return
-				}
-				ls[i], ss[i] = l, f.strength
+			// The expert's reading starts before the LoRA is handed over,
+			// or the expert could ask for it before it began.
+			l, err := combineFiles(files)
+			if then != nil {
+				then()
 			}
-			if len(ls) == 1 && ss[0] == 1 {
-				c <- loraRead{ls[0], nil}
-				return
-			}
-			l, err := Combine(ls, ss)
 			c <- loraRead{l, err}
 		}(loras[e], files)
+		return nil
+	}
+	if len(experts) > 0 {
+		if err := readLoRAs(experts[0], nil); err != nil {
+			return tm, err
+		}
 	}
 	defer func() { // a video that fails early leaves none behind
 		for _, c := range loras {
@@ -462,6 +555,11 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 		return tm, err
 	}
 	tm.Text = time.Since(t0)
+	// The first expert reads while the start image is encoded: during the
+	// prompt it would share the disk with the text encoder.
+	if len(experts) > 0 {
+		p.readAhead(expertPath(experts[0]))
+	}
 
 	// The conditioning video: the start frame, then grey.
 	progress("vae encode", 0, 1)
@@ -576,9 +674,21 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 			ready <- got
 			loras[expert] = ready
 		}
-		m, err := OpenDiTLoRA(p.d, path, plane/4, ditReserve, rank)
+		img := p.takeAhead(path)
+		m, err := openDiT(p.d, path, img, plane/4, ditReserve, rank)
+		img.free()
 		if err != nil {
 			return tm, err
+		}
+		// The next expert reads while this one samples: the low-noise one,
+		// or the high-noise one of a clip that goes on from this.
+		if expert == 0 && len(experts) > 1 {
+			if err := readLoRAs(1, func() { p.readAhead(p.o.Low) }); err != nil {
+				m.Close()
+				return tm, err
+			}
+		} else {
+			p.readAhead(expertPath(experts[0]))
 		}
 		if c := loras[expert]; c != nil {
 			got := <-c
@@ -637,6 +747,9 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 			tm.Steps = append(tm.Steps, time.Since(ts))
 		}
 		m.Close()
+		if debugJoin {
+			fmt.Fprintf(os.Stderr, "card free after expert %d %d MB\n", expert, p.d.DeviceLocalFree()>>20)
+		}
 		if p.probe != nil {
 			out := append([]float32(nil), x...)
 			latentOut(out)
@@ -758,6 +871,26 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 	return tm, err
 }
 
+// combineFiles reads LoRA files and puts them together at their strengths.
+func combineFiles(files []loraFile) (*LoRA, error) {
+	ls := make([]*LoRA, len(files))
+	ss := make([]float32, len(files))
+	for i, f := range files {
+		l, err := OpenLoRA(f.path)
+		if err != nil {
+			return nil, err
+		}
+		ls[i], ss[i] = l, f.strength
+	}
+	if len(ls) == 1 && ss[0] == 1 {
+		return ls[0], nil
+	}
+	l, err := Combine(ls, ss)
+	ls = nil
+	runtime.GC()
+	return l, err
+}
+
 // euler is one step of ComfyUI's euler for a flow model: the denoised
 // latent is x - sigma·v, the derivative (x - denoised) / sigma, and x moves
 // along it to the next sigma.
@@ -771,6 +904,12 @@ func euler(x, v []float32, sigma, next float32) {
 
 // Close frees the card.
 func (p *Pipeline) Close() {
+	p.aheadMu.Lock()
+	if p.idle != nil {
+		p.idle.Stop()
+	}
+	p.aheadMu.Unlock()
+	p.dropAhead()
 	if p.vae != nil {
 		p.vae.Close()
 		p.vae = nil
