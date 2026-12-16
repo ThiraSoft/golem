@@ -508,19 +508,28 @@ func loraBytes(r int) uint64 {
 // ArenaBytes is what an expert's arena takes for a video of tokens patches
 // (T·H·W/4 of a T × H × W latent): it has to stay under the 4 GiB one
 // storage buffer holds.
-func ArenaBytes(tokens, loraRank int) uint64 {
+func ArenaBytes(tokens, loraRank int) uint64 { return arenaBytes(tokens, loraRank, false) }
+
+// arenaBytes is ArenaBytes for a talking DiT too, whose arena holds the
+// audio tokens and their keys and values besides.
+func arenaBytes(tokens, loraRank int, talk bool) uint64 {
 	var a arena
-	(&DiT{loraRank: loraRank}).layout(&a, tokens)
+	(&DiT{loraRank: loraRank, talk: talk}).layout(&a, tokens)
 	return uint64(a.n) * 4
 }
 
 // MaxTokens is the most patches an expert's arena holds with LoRAs of
 // loraRank in all.
-func MaxTokens(loraRank int) int {
+func MaxTokens(loraRank int) int { return maxTokens(loraRank, false) }
+
+// TalkMaxTokens is MaxTokens for a talking DiT (OpenTalkDiT).
+func TalkMaxTokens(loraRank int) int { return maxTokens(loraRank, true) }
+
+func maxTokens(loraRank int, talk bool) int {
 	lo, hi := 1, 1<<20
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
-		if ArenaBytes(mid, loraRank) < 1<<32 {
+		if arenaBytes(mid, loraRank, talk) < 1<<32 {
 			lo = mid
 		} else {
 			hi = mid - 1

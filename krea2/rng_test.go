@@ -27,3 +27,14 @@ func near(t *testing.T, name string, got, want []float32, tol float64) {
 		}
 	}
 }
+
+// A generator asked twice gives what one draw of both gives, when the first
+// is a whole number of torch's blocks of sixteen: torch.randn(a) then
+// torch.randn(b) from one generator.
+func TestTorchCPURandnStream(t *testing.T) {
+	g := NewTorchCPURandn(7)
+	a, b := g.Next(4608), g.Next(4608)
+	both := TorchCPURandn(7, 2*4608)
+	near(t, "first", a, both[:4608], 0)
+	near(t, "second", b, both[4608:], 0)
+}

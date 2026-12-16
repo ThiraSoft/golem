@@ -264,3 +264,16 @@ func talkParallel(n int, fn func(lo, hi int)) {
 	}
 	wg.Wait()
 }
+
+// roundFP8 rounds the four weight matrices to fp8 e4m3 without a scale, as
+// the wrapper's load_weights does with fp8 quantization (audio_proj is not
+// among the parameters it keeps). The biases and the norm stay. For the
+// tests that hold the loop to the wrapper's: the float32 weights are the
+// ones stored, and what Talk uses.
+func (a *AudioProj) roundFP8() {
+	for _, l := range []*dense{&a.proj1, &a.proj1vf, &a.proj2, &a.proj3} {
+		for i, v := range l.w {
+			l.w[i] = e4m3(toE4M3(v))
+		}
+	}
+}

@@ -97,7 +97,10 @@ type VAE struct {
 	inE        uint32    // an input frame
 	hand       [3]uint32 // frames handed between the encoder's levels
 	attn       uint32    // the attention's q, k, v and answer
-	programs   map[string]*vk.Program
+	// work is the arena's size in bytes, what the VAE takes on the card
+	// beside its weights once it runs.
+	work     uint64
+	programs map[string]*vk.Program
 	// times, in the profile tests, gets each program's wall time by name.
 	times    map[string]time.Duration
 	timeline *vk.Timeline
@@ -240,6 +243,7 @@ func OpenVAE(d *vk.Device, path string, height, width int) (*VAE, error) {
 	if uint64(a.n)*4 >= 1<<32 {
 		return fail(fmt.Errorf("wan: a VAE arena for %d × %d is %d bytes, past the 4 GiB one storage buffer holds", width, height, uint64(a.n)*4))
 	}
+	v.work = uint64(a.n) * 4
 	if v.k, err = vk.NewK2(d, a.n, par.data); err != nil {
 		return fail(err)
 	}
@@ -496,6 +500,12 @@ func (v *VAE) encoderConvs() []*vconv {
 // into 1 + 4(T - 1) frames of 8h × 8w, RGB in [0, 1], three floats a pixel,
 // each frame handed to emit as it is made.
 func (v *VAE) Decode(latent []float32, T, h, w int, emit func(i int, rgb []float32) error) error {
+	return v.decode(latent, T, h, w, true, emit)
+}
+
+// decode is Decode, the frames left unclamped when clamp is false, as the
+// wrapper's VAE leaves them (InfiniteTalk encodes them again as they are).
+func (v *VAE) decode(latent []float32, T, h, w int, clamp bool, emit func(i int, rgb []float32) error) error {
 	if 64*h*w > v.h*v.w {
 		return fmt.Errorf("wan: a latent of %d × %d is past the frames the VAE was opened for", w, h)
 	}
@@ -520,7 +530,10 @@ func (v *VAE) Decode(latent []float32, T, h, w int, emit func(i int, rgb []float
 		for i := 0; i < P; i++ {
 			for c := 0; c < 3; c++ {
 				x := (planes[c*P+i] + 1) / 2
-				rgb[3*i+c] = min(max(x, 0), 1)
+				if clamp {
+					x = min(max(x, 0), 1)
+				}
+				rgb[3*i+c] = x
 			}
 		}
 		err = emit(n, rgb)

@@ -15,7 +15,20 @@ import "math"
 // of sixteen (the first eight radii, the last eight angles). A length that is
 // not a multiple of sixteen redraws the last sixteen, as torch does.
 func TorchCPURandn(seed uint64, n int) []float32 {
-	m := newMT19937(uint32(seed))
+	return NewTorchCPURandn(seed).Next(n)
+}
+
+// TorchCPU is a torch generator on the CPU, seeded once and asked for
+// torch.randn again and again: its mt19937 goes on from one call to the
+// next, as torch's does.
+type TorchCPU struct{ m *mt19937 }
+
+// NewTorchCPURandn is torch.Generator().manual_seed(seed).
+func NewTorchCPURandn(seed uint64) *TorchCPU { return &TorchCPU{newMT19937(uint32(seed))} }
+
+// Next is the generator's next torch.randn of n values, at least sixteen.
+func (g *TorchCPU) Next(n int) []float32 {
+	m := g.m
 	d := make([]float32, n)
 	if n < 16 {
 		// torch takes a scalar path under sixteen, one Box-Muller pair at a

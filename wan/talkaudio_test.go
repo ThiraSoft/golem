@@ -110,3 +110,17 @@ func TestAudioProjMatchesWrapper(t *testing.T) {
 	w17 := p.Tokens(audioWindow(hidden, 68, 9))
 	compareRMS(t, "loop/w17/audio", w17, f.read(t, "loop/w17/audio"), 0.05)
 }
+
+// Rounded to fp8 as the wrapper's load_weights rounds them, the projection's
+// weights give the tokens its DiT got.
+func TestAudioProjFP8MatchesWrapper(t *testing.T) {
+	f := loadTalkFixtures(t)
+	needFile(t, infiniteTalkWeights)
+	p, err := OpenAudioProj(infiniteTalkWeights)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.roundFP8()
+	win := audioWindow(rows(f.read(t, "audio/hidden"), 12*768), 0, 9)
+	compareRMS(t, "proj/out_fp8", p.Tokens(win), f.read(t, "proj/out_fp8"), 1e-4)
+}

@@ -162,6 +162,9 @@ type Pipeline struct {
 	lastShape                [3]int
 	// probe, in tests, sees the latents along the way.
 	probe func(name string, x []float32)
+	// talkFP8, in tests, rounds InfiniteTalk's audio projection to fp8 as
+	// the wrapper does (AudioProj.roundFP8).
+	talkFP8 bool
 
 	// ahead is the expert being read into system memory for its turn
 	// (prefetch.go), and idle frees it when no video comes to use it.
@@ -227,7 +230,12 @@ func (p *Pipeline) dropAhead() {
 // Open opens the card and the tokenizer; the networks load as a video
 // wants them.
 func Open(o Options) (*Pipeline, error) {
-	for _, f := range []string{o.High, o.Low, o.Encoder, o.VAE} {
+	files := []string{o.Encoder, o.VAE}
+	// A pipeline for InfiniteTalk alone does without Wan 2.2's experts.
+	if o.Talk == (TalkFiles{}) || o.High != "" || o.Low != "" {
+		files = append(files, o.High, o.Low)
+	}
+	for _, f := range append(files, o.Talk.files()...) {
 		if _, err := os.Stat(f); err != nil {
 			return nil, fmt.Errorf("wan: %w", err)
 		}

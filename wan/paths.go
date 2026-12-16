@@ -24,6 +24,8 @@ type Options struct {
 	SVIHigh, SVILow   string // Stable Video Infinity 2.0 Pro's LoRAs; "" for none
 	Encoder           string // umT5-XXL, fp8 with a scale a tensor
 	VAE               string // the Wan 2.1 VAE
+	// Talk names InfiniteTalk's files, for Pipeline.Talk; empty without it.
+	Talk TalkFiles
 	// Keep leaves the experts' host copies mapped between videos.
 	Keep bool
 }
@@ -54,4 +56,33 @@ func ifThere(path string) string {
 		return ""
 	}
 	return path
+}
+
+// TalkFiles are the files InfiniteTalk reads besides the text encoder and
+// the VAE: Wan 2.1 I2V 480p, InfiniteTalk's single-speaker weights, the
+// wav2vec2 the audio goes through, and lightx2v's step-distill LoRA for Wan
+// 2.1 I2V that makes a few steps without guidance enough.
+type TalkFiles struct {
+	Base, Model, Wav2Vec2, LoRA string
+}
+
+// TalkComfyUI is TalkFiles out of a ComfyUI directory, where Kijai's
+// wrapper workflows keep them.
+func TalkComfyUI(dir string) TalkFiles {
+	m := filepath.Join(dir, "models")
+	wv := filepath.Join(m, "diffusion_models", "WanVideo")
+	return TalkFiles{
+		Base:     filepath.Join(wv, "Wan2_1-I2V-14B-480P_fp8_e4m3fn.safetensors"),
+		Model:    filepath.Join(wv, "InfiniteTalk", "Wan2_1-InfiniteTalk-Single_fp8_e4m3fn_scaled_KJ.safetensors"),
+		Wav2Vec2: filepath.Join(m, "wav2vec2", "wav2vec2-chinese-base_fp16.safetensors"),
+		LoRA:     filepath.Join(m, "loras", "lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors"),
+	}
+}
+
+// files is the files that have to be there, none when t is empty.
+func (t TalkFiles) files() []string {
+	if t == (TalkFiles{}) {
+		return nil
+	}
+	return []string{t.Base, t.Model, t.Wav2Vec2, t.LoRA}
 }
