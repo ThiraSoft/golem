@@ -93,14 +93,37 @@ of its last answer.
 One RX 9070 XT (16 GB), 832 × 480, 81 frames, four steps with the LoRAs,
 from `cmd/wan`:
 
-| stage | time |
-|---|---:|
-| the prompt (umT5, its weights in system memory) | 5.4 s |
-| the conditioning video through the VAE's encoder | 6.7 s |
-| the two experts and their LoRAs read and put on the card | 24.0 s |
-| four steps | 74.0 s (18.5 s each) |
-| 81 frames decoded | 21.1 s |
-| **total** | **131.3 s** |
+| stage | time | before |
+|---|---:|---:|
+| the prompt (umT5, its weights in system memory) | 5.0 s | 5.4 s |
+| the conditioning video through the VAE's encoder | 3.1 s | 6.7 s |
+| the two experts and their LoRAs read and put on the card | 10.3 s | 24.0 s |
+| four steps | 74.8 s (18.7 s each) | 74.0 s |
+| 81 frames decoded | 8.1 s | 21.1 s |
+| **total** | **101.4 s** | **131.3 s** |
+
+A clip going on from another (SVI) takes 98 to 104 s where it took 134.
+
+- **The next expert reads while the card works** (`prefetch.go`): the
+  high-noise one during the start image's encoding, the low-noise one during
+  the high-noise steps, the next clip's high-noise one during the low-noise
+  steps and the decoder, into system memory with O_DIRECT, as much of it as
+  the memory has room for, its pages handed back as they go on the card. The
+  low-noise expert's LoRAs read only once the high-noise one is on the card:
+  both experts' LoRAs as floats beside an expert read ahead swapped, 281 s.
+- **The VAE's convolutions on a kernel of their own**
+  (`vk/shaders/wan_conv.comp`): the shared dimension tap-major, so a step of
+  32 meets one tap of one frame and a thread works out where its pixel is once
+  a step, a causal convolution's three frames one product, and the next step
+  read while the matrix cores work. About 55 TFLOPS where it was 16.
+
+`Request.Preview` makes it at 0.6 of the size each way with the self
+attention in eight bits (`vk.K2.WanAttn8`, SageAttention 2's way: int8
+scores with the keys less their mean, fp8 values and probabilities; 173 ms a
+block where fp16 takes 224, a call 1 to 3% off ComfyUI's): 38 s a clip of
+832 × 480 asked for. One expert alone was quicker and worse (the low-noise
+one zooms in and loses the face, the high-noise one burns the picture), and
+keeping both between clips is past the driver's 16 GB of GTT.
 
 It was 216 s before four things:
 
@@ -128,7 +151,7 @@ the attention over every patch of every frame 224 ms (51%, about 98 TFLOPS,
 FLUX 3's kernel), the feed forward 82 ms, the eight other products 110 ms,
 the norms, the rotary position and the cross attention the rest.
 
-The decoder is the next thing: its convolutions run at about 16 TFLOPS,
-gathering their fp32 input a tap at a time (`TestVAEProfile`).
+The decoder's history copies are the next thing there: 29% of a frame at the
+top two levels (`TestVAEProfile`).
 
 ComfyUI was not timed against it: on this card, with these files, it crashes.
