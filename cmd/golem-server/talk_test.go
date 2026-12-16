@@ -86,6 +86,9 @@ func TestTalkStreamsFramesToTheEncoder(t *testing.T) {
 	var peak int64
 	var got int
 	fake := func(r wan.TalkRequest, frame func(*image.NRGBA) error, progress func(string, int, int)) error {
+		if r.Attention != "fp16" {
+			t.Errorf("attention = %q, want fp16", r.Attention)
+		}
 		got = len(r.Voice)
 		progress("audio", 0, 1)
 		for i := 0; i < frames; i++ {
@@ -105,7 +108,7 @@ func TestTalkStreamsFramesToTheEncoder(t *testing.T) {
 	}
 	s := &Server{talker: &talkMaker{talk: fake}}
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/v1/videos/talk", strings.NewReader(talkBody(t, testWAV(22050, 1, 45), `,"size":"64x64"`)))
+	req := httptest.NewRequest("POST", "/v1/videos/talk", strings.NewReader(talkBody(t, testWAV(22050, 1, 45), `,"size":"64x64","attention":"fp16"`)))
 	s.talks(rec, req)
 	if rec.Code != 200 {
 		t.Fatalf("%d: %s", rec.Code, rec.Body)

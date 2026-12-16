@@ -37,6 +37,7 @@ type talkRequest struct {
 	NegativePrompt string  `json:"negative_prompt"`
 	Size           string  `json:"size"`
 	Seed           *int64  `json:"seed"`
+	Attention      string  `json:"attention"`
 	Steps          int     `json:"steps"`
 	AudioScale     float32 `json:"audio_scale"`
 	Stream         bool    `json:"stream"`
@@ -115,7 +116,7 @@ func (req talkRequest) talkRequest() (wan.TalkRequest, []byte, error) {
 	if len(voice) < 1600 {
 		return r, nil, fmt.Errorf("the voice lasts %.2f s, a talking video wants 0.1 s at least", float64(len(voice))/16000)
 	}
-	r = wan.TalkRequest{Image: img, Voice: voice, Prompt: req.Prompt, Negative: req.NegativePrompt, Steps: req.Steps, AudioScale: req.AudioScale}
+	r = wan.TalkRequest{Image: img, Voice: voice, Prompt: req.Prompt, Negative: req.NegativePrompt, Steps: req.Steps, Attention: req.Attention, AudioScale: req.AudioScale}
 	if req.Size != "" {
 		w, h, ok := strings.Cut(req.Size, "x")
 		wi, e1 := strconv.Atoi(w)

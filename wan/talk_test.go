@@ -411,3 +411,23 @@ func TestTalkAtFullSize(t *testing.T) {
 		t.Fatalf("%d frames, want %d", n, want)
 	}
 }
+
+func TestTalkAttention(t *testing.T) {
+	p := &Pipeline{o: Options{Talk: TalkComfyUI("/nowhere")}}
+	for _, tc := range []struct {
+		mode        string
+		short, long bool
+	}{{"", false, true}, {"auto", false, true}, {"fp16", false, false}, {"fp8", true, true}, {"bad", false, false}} {
+		r := TalkRequest{Image: image.NewNRGBA(image.Rect(0, 0, 16, 16)), Voice: make([]float32, 16000), Attention: tc.mode}
+		err := p.resolveTalk(&r)
+		if tc.mode == "bad" {
+			if err == nil || !strings.Contains(err.Error(), "attention") {
+				t.Fatalf("invalid mode: %v", err)
+			}
+			continue
+		}
+		if err != nil || r.useAttn8(16383) != tc.short || r.useAttn8(16384) != tc.long {
+			t.Errorf("attention %q: %v", tc.mode, err)
+		}
+	}
+}

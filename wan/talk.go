@@ -64,8 +64,13 @@ type TalkRequest struct {
 	// than Window. A voice shorter than a window is made in one window cut
 	// down to the voice.
 	Window, Motion int
-	Steps          int
-	Shift          float32
+	// Attention selects self attention precision. Empty or "auto" uses
+	// eight bits for long sequences. "fp16" always uses half precision.
+	// "fp8" requests eight bits at any length, with the same fallback
+	// as auto on unsupported cards or with GOLEM_WAN_FP16_ATTN set.
+	Attention string
+	Steps     int
+	Shift     float32
 	// AudioScale is how much of the audio attention is added; only 1, its
 	// default, is supported.
 	AudioScale float32
@@ -131,6 +136,10 @@ func talkSigmas(steps int, shift float32) []float32 {
 	return append(out, 0)
 }
 
+func (r TalkRequest) useAttn8(tokens int) bool {
+	return r.Attention == "fp8" || (r.Attention != "fp16" && tokens >= 16384)
+}
+
 // resolveTalk fills in a request's defaults and checks it, the card left
 // alone.
 func (p *Pipeline) resolveTalk(r *TalkRequest) error {
@@ -164,6 +173,8 @@ func (p *Pipeline) resolveTalk(r *TalkRequest) error {
 		// wav2vec2's convolutions want some 400 samples; a tenth of a
 		// second is less than a mouth moves in.
 		return fmt.Errorf("wan: %d samples of voice, want a tenth of a second (%d) or more", len(r.Voice), talkRate/10)
+	case r.Attention != "" && r.Attention != "auto" && r.Attention != "fp16" && r.Attention != "fp8":
+		return fmt.Errorf("wan: attention %q, want auto, fp16 or fp8", r.Attention)
 	case r.AudioScale != 1:
 		return fmt.Errorf("wan: audio scale %g, only 1 is supported", r.AudioScale)
 	case r.Width%16 != 0 || r.Height%16 != 0 || r.Width < 16 || r.Height < 16:
@@ -293,10 +304,7 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 		return err
 	}
 	defer m.Close()
-	// Use eight-bit self attention for long sequences. Keep short
-	// clips in fp16 where attention is cheap. WanAttn8 falls back
-	// to fp16 on unsupported cards or with GOLEM_WAN_FP16_ATTN.
-	m.Attn8 = plane/4 >= 16384
+	m.Attn8 = r.useAttn8(plane / 4)
 	err = m.SetLoRA(l, 1)
 	l = nil
 	runtime.GC()
