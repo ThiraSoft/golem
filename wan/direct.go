@@ -51,9 +51,7 @@ func newDirectReaderFrom(m *tensors.Model, img *fileImage) (*directReader, error
 	if err != nil {
 		return nil, err
 	}
-	if img.wait() == nil {
-		r.img = img
-	}
+	r.img = img
 	return r, nil
 }
 

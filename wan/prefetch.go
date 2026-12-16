@@ -11,7 +11,6 @@ package wan
 
 import (
 	"bufio"
-	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -26,13 +25,20 @@ const prefetchChunk = 8 << 20
 // O_DIRECT: as much of it as the system has room for, the rest left to the
 // disk.
 type fileImage struct {
-	path string
-	buf  []byte
-	size int64 // the file's
-	have int64 // the bytes read ahead, from the start
-	done chan struct{}
-	stop atomic.Bool
-	err  error
+	path   string
+	buf    []byte
+	size   int64 // the file's
+	have   int64 // the bytes read ahead, from the start
+	done   chan struct{}
+	stop   atomic.Bool
+	chunks []prefetchResult
+}
+
+// Each worker publishes a chunk independently. A failed chunk makes the
+// reader fall back to direct I/O for the entire tensor.
+type prefetchResult struct {
+	ready chan struct{}
+	ok    bool
 }
 
 // prefetchMargin is the memory left to everything else past an image: the
@@ -42,6 +48,16 @@ const prefetchMargin = 3 << 30
 
 // prefetchMin is the least worth reading ahead.
 const prefetchMin = 1 << 30
+
+// tryNext requires space for the whole next expert, plus the normal
+// margin for streamed blocks and another 1.5 GiB for the next LightX2V LoRA.
+// Otherwise readLoRAs will start it after the first expert is loaded.
+func (p *Pipeline) tryNext(path string) {
+	st, err := os.Stat(path)
+	if err == nil && int64(memAvailable()) >= st.Size()+prefetchMargin+(1536<<20) {
+		p.readAhead(path)
+	}
+}
 
 // readImage starts reading path, as much of it as the system has room for,
 // or returns nil when the file is not there or the room is too little.
@@ -58,6 +74,10 @@ func readImage(path string) *fileImage {
 	if have < prefetchMin {
 		return nil
 	}
+	return startRead(path, size, have)
+}
+
+func startRead(path string, size, have int64) *fileImage {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECT, 0)
 	if err != nil {
 		return nil
@@ -75,54 +95,45 @@ func readImage(path string) *fileImage {
 		return nil
 	}
 	img := &fileImage{path: path, buf: buf, size: size, have: have, done: make(chan struct{})}
+	img.chunks = make([]prefetchResult, (end+prefetchChunk-1)/prefetchChunk)
+	for i := range img.chunks {
+		img.chunks[i].ready = make(chan struct{})
+	}
 	go func() {
 		defer close(img.done)
 		defer f.Close()
 		var wg sync.WaitGroup
-		var mu sync.Mutex
 		next := make(chan int64)
 		for j := 0; j < directJobs; j++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				for at := range next {
+					chunk := &img.chunks[at/prefetchChunk]
 					if img.stop.Load() {
+						close(chunk.ready)
 						continue
 					}
 					n := min(int64(prefetchChunk), end-at)
-					got, err := f.ReadAt(buf[at:at+n], at)
-					if err != nil && at+int64(got) >= size {
-						err = nil // the file's end is not aligned
-					}
-					if err == nil && at+int64(got) < min(at+n, size) {
-						err = fmt.Errorf("short read")
-					}
-					if err != nil {
-						mu.Lock()
-						if img.err == nil {
-							img.err = fmt.Errorf("wan: reading %s ahead: %w", path, err)
-						}
-						mu.Unlock()
-					}
+					got, _ := f.ReadAt(buf[at:at+n], at)
+					chunk.ok = int64(got) >= min(n, size-at)
+					close(chunk.ready)
 				}
 			}()
 		}
-		for at := int64(0); at < end; at += prefetchChunk {
-			next <- at
+		// The small projections uploaded first live at the end of Wan's
+		// safetensors. Read that tail first, then stream the blocks in file order.
+		tail := 0
+		if have >= size {
+			tail = max(0, len(img.chunks)-(256<<20)/prefetchChunk)
+		}
+		for i := range img.chunks {
+			next <- int64((tail+i)%len(img.chunks)) * prefetchChunk
 		}
 		close(next)
 		wg.Wait()
-		if img.stop.Load() && img.err == nil {
-			img.err = fmt.Errorf("wan: reading %s ahead: stopped", path)
-		}
 	}()
 	return img
-}
-
-// wait waits for the whole file.
-func (img *fileImage) wait() error {
-	<-img.done
-	return img.err
 }
 
 // free stops the reading and gives the memory back.
@@ -141,8 +152,15 @@ func (img *fileImage) free() {
 // bytes is the file's bytes from off, n of them, or nil when they were not
 // read ahead.
 func (img *fileImage) bytes(off, n int64) []byte {
-	if off+n > img.have || off+n > img.size {
+	if off < 0 || n <= 0 || off > min(img.have, img.size)-n {
 		return nil
+	}
+	for i := off / prefetchChunk; i*prefetchChunk < off+n; i++ {
+		c := &img.chunks[i]
+		<-c.ready
+		if !c.ok {
+			return nil
+		}
 	}
 	return img.buf[off : off+n]
 }

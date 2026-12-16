@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -146,12 +147,12 @@ const LightRank = 64
 // OpenDiTLoRA is OpenDiT with room for LoRAs of up to loraRank, all of them
 // together (Combine adds the ranks up).
 func OpenDiTLoRA(d *vk.Device, path string, maxTokens int, reserve uint64, loraRank int) (*DiT, error) {
-	return openDiT(d, path, nil, maxTokens, reserve, loraRank)
+	return openDiT(d, path, nil, maxTokens, reserve, loraRank, nil)
 }
 
 // openDiT is OpenDiTLoRA reading its weights from img, the file read ahead,
 // when it is not nil.
-func openDiT(d *vk.Device, path string, img *fileImage, maxTokens int, reserve uint64, loraRank int) (*DiT, error) {
+func openDiT(d *vk.Device, path string, img *fileImage, maxTokens int, reserve uint64, loraRank int, nearEnd func()) (*DiT, error) {
 	if maxTokens < 1 {
 		return nil, fmt.Errorf("wan: a DiT for %d tokens", maxTokens)
 	}
@@ -316,6 +317,15 @@ func openDiT(d *vk.Device, path string, img *fileImage, maxTokens int, reserve u
 		}
 		m.cardBytes += blockBytes
 	}
+	// Placement and execution follow model order. Only the uploads follow
+	// file offsets, so a pending read does not stall unrelated earlier blocks.
+	type transfer struct {
+		p      *product
+		host   bool
+		slot   int
+		offset int64
+	}
+	var transfers []transfer
 	for i := range m.blocks {
 		host := room < blockBytes
 		if !host {
@@ -325,9 +335,22 @@ func openDiT(d *vk.Device, path string, img *fileImage, maxTokens int, reserve u
 			m.inHost++
 		}
 		for j, p := range m.blocks[i].all() {
-			if err := upload(p, host, slots[j]); err != nil {
+			t, err := ck.get(p.name+".weight", "F8_E4M3", p.rows, p.cols)
+			if err != nil {
 				return fail(err)
 			}
+			transfers = append(transfers, transfer{p, host, slots[j], ck.m.Offset(t)})
+		}
+	}
+	if img != nil {
+		sort.Slice(transfers, func(i, j int) bool { return transfers[i].offset < transfers[j].offset })
+	}
+	for i, tr := range transfers {
+		if nearEnd != nil && i == len(transfers)*9/10 {
+			nearEnd()
+		}
+		if err := upload(tr.p, tr.host, tr.slot); err != nil {
+			return fail(err)
 		}
 	}
 	return m, nil

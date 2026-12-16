@@ -14,10 +14,15 @@ func (*directReader) read(t tensors.Tensor) ([]byte, error) { return t.Raw, nil 
 func (*directReader) close() {}
 
 // Reading ahead is for Linux's direct I/O: elsewhere the checkpoint is mapped.
-type fileImage struct{}
+type fileImage struct {
+	path string
+	have int64
+}
+
+func (*Pipeline) tryNext(string) {}
+func memAvailable() uint64       { return 0 }
 
 func readImage(string) *fileImage            { return nil }
-func (*fileImage) wait() error               { return nil }
 func (*fileImage) free()                     {}
 func (*fileImage) bytes(off, n int64) []byte { return nil }
 func newDirectReaderFrom(m *tensors.Model, _ *fileImage) (*directReader, error) {

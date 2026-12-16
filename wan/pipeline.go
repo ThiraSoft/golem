@@ -711,7 +711,13 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 			loras[expert] = ready
 		}
 		img := p.takeAhead(path)
-		m, err := openDiT(p.d, path, img, plane/4, ditReserve, rank)
+		// Start the low expert while the last high blocks are uploaded.
+		// Leave the usual schedule for large LoRA combinations or tight RAM.
+		var nearEnd func()
+		if expert == 0 && len(experts) > 1 && img != nil && !r.SVI && len(r.LoRAs) == 0 {
+			nearEnd = func() { p.tryNext(p.o.Low) }
+		}
+		m, err := openDiT(p.d, path, img, plane/4, ditReserve, rank, nearEnd)
 		img.free()
 		if err != nil {
 			return tm, err
