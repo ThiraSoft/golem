@@ -78,6 +78,7 @@ __pycache__/
 /testdata/krea2
 /testdata/flux3
 /testdata/yue2
+/testdata/infinitetalk
 
 # Sample images in ref/flux3/workflows
 /ref/flux3/workflows/*.jpg
