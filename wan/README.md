@@ -117,6 +117,15 @@ A clip going on from another (SVI) takes 98 to 104 s where it took 134.
   a step, a causal convolution's three frames one product, and the next step
   read while the matrix cores work. About 55 TFLOPS where it was 16.
 
+The high-noise steps at half size each way, the low-noise ones at full (the
+ramp `krea2.Request.Speed` makes for pictures) was tried and dropped. The
+high-noise steps took 2.6 s where they take 12.6 at 480 × 640, but the
+low-noise expert, read from the disk while they run, was not ready when they
+ended and the card waited 11 s for it: 15 % off a clip in all. And the
+high-noise expert places the motion, which half the size draws worse: the
+clip came out slower, most of all at its end, with artefacts the two
+low-noise steps, from a sigma of 0.83, did not take away.
+
 `Request.Preview` makes it at 0.6 of the size each way with the self
 attention in eight bits (`vk.K2.WanAttn8`, SageAttention 2's way: int8
 scores with the keys less their mean, fp8 values and probabilities; 173 ms a
