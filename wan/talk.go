@@ -180,6 +180,12 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 		return err
 	}
 	files := p.o.Talk
+	// The size was checked for an arena with room for a LoRA of LightRank.
+	if rank, err := loraRankOf(files.LoRA); err != nil {
+		return err
+	} else if rank > LightRank {
+		return fmt.Errorf("wan: InfiniteTalk's LoRA %s has rank %d, at most %d", files.LoRA, rank, LightRank)
+	}
 	frames := talkFrames(len(r.Voice))
 	starts := talkWindows(frames, r.Window, r.Motion)
 
@@ -208,6 +214,9 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 	if err != nil {
 		return err
 	}
+	// The pipeline outlives the video: the VAE's working memory leaves the
+	// card however Talk ends.
+	defer v.Trim()
 	T, h, w := 1+(r.Window-1)/4, r.Height/8, r.Width/8
 	plane := T * h * w
 	start := r.start
@@ -233,7 +242,7 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 	}
 	// The VAE works beside the DiT between windows: its arena and its
 	// histories come out of what the DiT leaves free.
-	m, err := OpenTalkDiT(p.d, files.Base, files.Model, plane/4, ditReserve+v.work+v.work/2, max(LightRank, l.Rank()))
+	m, err := OpenTalkDiT(p.d, files.Base, files.Model, plane/4, ditReserve+v.work+v.work/2, LightRank)
 	if err != nil {
 		return err
 	}
@@ -346,7 +355,6 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 		cond = next
 	}
 	progress("window", len(starts), len(starts))
-	v.Trim()
 	return nil
 }
 

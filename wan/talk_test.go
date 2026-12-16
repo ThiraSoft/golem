@@ -5,9 +5,12 @@ package wan
 // frames going on from the last 5, 2 steps, seed 7, the 3 s voice.
 
 import (
+	"encoding/binary"
 	"fmt"
 	"image"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -82,6 +85,10 @@ func TestTalkWindows(t *testing.T) {
 	}
 	if got := talkWindows(30, 33, 9); len(got) != 1 {
 		t.Fatalf("a voice shorter than a window has windows at %v", got)
+	}
+	// 45 s at the defaults: every 72 frames, the last at 1080 reaching 1161.
+	if got := talkWindows(1125, 81, 9); len(got) != 16 || got[15] != 1080 {
+		t.Fatalf("45 s in windows of 81 from 9: %d windows, the last at %d", len(got), got[len(got)-1])
 	}
 	if got := talkFrames(48000); got != 75 {
 		t.Errorf("3 s is %d frames", got)
@@ -285,5 +292,28 @@ func TestTalkShortVoiceIsOneWindow(t *testing.T) {
 	}
 	if windows != 1 || n != 30 {
 		t.Fatalf("%d windows and %d frames, want 1 and 30", windows, n)
+	}
+}
+
+// A LoRA of a rank past LightRank is refused before anything loads: the
+// window's size was checked for an arena with room for LightRank.
+func TestTalkRefusesALargerLoRA(t *testing.T) {
+	const rank = 128
+	hdr := fmt.Sprintf(`{"blocks.0.self_attn.q.lora_down.weight":{"dtype":"F32","shape":[%d,4],"data_offsets":[0,%d]}}`, rank, rank*4*4)
+	for len(hdr)%8 != 0 {
+		hdr += " "
+	}
+	file := make([]byte, 8, 8+len(hdr)+rank*4*4)
+	binary.LittleEndian.PutUint64(file, uint64(len(hdr)))
+	file = append(append(file, hdr...), make([]byte, rank*4*4)...)
+	path := filepath.Join(t.TempDir(), "lora.safetensors")
+	if err := os.WriteFile(path, file, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p := &Pipeline{o: Options{Talk: TalkFiles{Base: "/nowhere", Model: "/nowhere", Wav2Vec2: "/nowhere", LoRA: path}}}
+	r := TalkRequest{Voice: make([]float32, 16000), Width: 96, Height: 64, start: make([]float32, 3*96*64)}
+	err := p.Talk(r, func(*image.NRGBA) error { return nil }, nil)
+	if err == nil || !strings.Contains(err.Error(), "rank 128") {
+		t.Fatalf("got %v, want a refusal of rank 128", err)
 	}
 }
