@@ -3,7 +3,9 @@ package wan
 // The DiT: one of Wan 2.2's two 14B experts (comfy/ldm/wan/model.py,
 // WanModel with i2v's 36 input channels and t2v's cross attention, which is
 // what the 2.2 checkpoints are), from ComfyUI's fp8 file with a scale a
-// tensor.
+// tensor. Wan 2.1 I2V is the same network with a CLIP image branch beside
+// the prompt's cross attention, which nothing here feeds: it is left out
+// (OpenTalkDiT, for InfiniteTalk, which runs it without CLIP).
 //
 // A call: the video's latent, the mask and the first frame's latent side by
 // side (36 channels), cut in patches of 1 × 2 × 2 and embedded; forty blocks
@@ -63,7 +65,10 @@ var cardBlocks = -1
 // product is one linear layer on the machine.
 type product struct {
 	name string
-	w    int
+	// ck is the file the weights are in, when not the DiT's: InfiniteTalk's
+	// products come from their own.
+	ck *checkpoint
+	w  int
 	// src, for a block that does not fit on the card, is its weights in
 	// system memory, copied into the slot w before the block runs.
 	src        int
@@ -82,12 +87,18 @@ type ditBlock struct {
 	cNormQ, cNormK uint32
 	n3w, n3b       uint32 // norm3, the cross attention's affine LayerNorm
 	mod            uint32 // six vectors of the width
+	// InfiniteTalk's audio cross attention, when the DiT has it (rows of
+	// aq not 0): norm_x, an affine LayerNorm, then from each latent frame's
+	// tokens to that frame's audio tokens.
+	nxw, nxb    uint32
+	aq, akv, ao product
 }
 
 // DiT is one expert on the card.
 type DiT struct {
 	k         *vk.K2
 	ck        *checkpoint
+	talkCk    *checkpoint
 	maxTokens int
 	loraRank  int // the room t has, in rows of a product
 
@@ -104,6 +115,22 @@ type DiT struct {
 	x, nh, q, kb, vb, att, ffY, ffH, table uint32
 	ctx, ctxE, ctxT, tsin, temb, tA, e0    uint32
 	patches, out, loraT                    uint32
+	// aud and akv, in a talking DiT: the audio tokens, and their keys and
+	// values side by side (kv_linear's rows).
+	aud, akv uint32
+
+	// Audio, in a talking DiT (OpenTalkDiT), is InfiniteTalk's audio tokens
+	// for the next calls: talkTokens rows of talkDim for each latent frame,
+	// what AudioProj.Tokens makes. Empty, the call is Wan's.
+	Audio []float32
+	talk  bool
+	// callFrames and callAudio are the call being recorded: its latent
+	// frames, and whether its blocks attend to Audio.
+	callFrames int
+	callAudio  bool
+	// ignore names the checkpoint's tensors nothing here runs (Wan 2.1's
+	// CLIP branch), whose changes a LoRA may carry: they are passed over.
+	ignore []string
 
 	lora *loraState
 	// Attn8 runs the self attention in eight bits (vk.K2.WanAttn8): 22%
@@ -130,6 +157,7 @@ type progKey struct {
 	t, h, w   int
 	loraEpoch int
 	attn8     bool
+	audio     bool
 }
 
 // OpenDiT reads an expert for videos of up to maxTokens patches (a latent
@@ -147,12 +175,26 @@ const LightRank = 64
 // OpenDiTLoRA is OpenDiT with room for LoRAs of up to loraRank, all of them
 // together (Combine adds the ranks up).
 func OpenDiTLoRA(d *vk.Device, path string, maxTokens int, reserve uint64, loraRank int) (*DiT, error) {
-	return openDiT(d, path, nil, maxTokens, reserve, loraRank, nil)
+	return openDiT(d, path, "", nil, maxTokens, reserve, loraRank, nil)
+}
+
+// talkMaxFrames is the most latent frames a talking DiT takes audio for:
+// InfiniteTalk's windows are 81 frames, 21 latent ones.
+const talkMaxFrames = 32
+
+// OpenTalkDiT reads Wan 2.1 I2V 14B (base, the CLIP branch left out) with
+// InfiniteTalk's audio cross attention in every block (talk, the
+// checkpoint whose audio_proj OpenAudioProj reads), for videos of up to
+// maxTokens patches, with room for LoRAs of up to loraRank as
+// OpenDiTLoRA keeps it: they go on with SetLoRA. The calls attend to
+// Audio when it is set.
+func OpenTalkDiT(d *vk.Device, base, talk string, maxTokens int, reserve uint64, loraRank int) (*DiT, error) {
+	return openDiT(d, base, talk, nil, maxTokens, reserve, loraRank, nil)
 }
 
 // openDiT is OpenDiTLoRA reading its weights from img, the file read ahead,
-// when it is not nil.
-func openDiT(d *vk.Device, path string, img *fileImage, maxTokens int, reserve uint64, loraRank int, nearEnd func()) (*DiT, error) {
+// when it is not nil, and InfiniteTalk's from talk when it is not "".
+func openDiT(d *vk.Device, path, talk string, img *fileImage, maxTokens int, reserve uint64, loraRank int, nearEnd func()) (*DiT, error) {
 	if maxTokens < 1 {
 		return nil, fmt.Errorf("wan: a DiT for %d tokens", maxTokens)
 	}
@@ -165,22 +207,40 @@ func openDiT(d *vk.Device, path string, img *fileImage, maxTokens int, reserve u
 		m.Close()
 		return nil, err
 	}
+	var tk *checkpoint
+	if talk != "" {
+		if tk, err = openCheckpoint(talk); err != nil {
+			return fail(err)
+		}
+		m.talkCk, m.talk = tk, true
+	}
+	if _, e := ck.m.Get("img_emb.proj.1.weight"); e == nil {
+		m.ignore = []string{"img_emb.", "cross_attn.k_img.", "cross_attn.v_img.", "cross_attn.norm_k_img."}
+	}
 	var par params
 	m.paramAt = map[string]paramVec{}
+	from := ck
 	vec := func(name string, n int) uint32 {
 		if err != nil {
 			return 0
 		}
 		var v []float32
-		if v, err = ck.floats(name, n); err != nil {
+		if v, err = from.floats(name, n); err != nil {
 			return 0
 		}
 		at := par.add(v)
 		m.paramAt[name] = paramVec{int(at), n}
 		return at
 	}
+	// A product's weights are fp8 with a scale, or fp8 alone (Wan 2.1's
+	// files: a scale of 1). Wan 2.1's time embeddings and head are float32:
+	// the time embeddings go on as fp16 and the head is rounded to fp8, as
+	// Kijai's wrapper keeps the one and rounds the other.
 	prod := func(name string, rows, cols int) product {
 		p := product{name: name, rows: rows, cols: cols, fp8: true, scale: 1}
+		if from != ck {
+			p.ck = from
+		}
 		if err != nil {
 			return p
 		}
@@ -188,7 +248,16 @@ func openDiT(d *vk.Device, path string, img *fileImage, maxTokens int, reserve u
 		if err != nil {
 			return p
 		}
-		p.scale, err = ck.scalar(name + ".scale_weight")
+		var t tensors.Tensor
+		if t, err = from.get(name+".weight", "", rows, cols); err != nil {
+			return p
+		}
+		if t.DType != "F8_E4M3" && strings.HasPrefix(name, "time_") {
+			p.fp8 = false
+		}
+		if _, e := from.m.Get(name + ".scale_weight"); e == nil {
+			p.scale, err = from.scalar(name + ".scale_weight")
+		}
 		return p
 	}
 	for i := range m.blocks {
@@ -211,6 +280,15 @@ func openDiT(d *vk.Device, path string, img *fileImage, maxTokens int, reserve u
 		b.n3w = vec(pre+"norm3.weight", ditWidth)
 		b.n3b = vec(pre+"norm3.bias", ditWidth)
 		b.mod = vec(pre+"modulation", 6*ditWidth)
+		if tk != nil {
+			from = tk
+			b.nxw = vec(pre+"norm_x.weight", ditWidth)
+			b.nxb = vec(pre+"norm_x.bias", ditWidth)
+			b.aq = prod(pre+"audio_cross_attn.q_linear", ditWidth, ditWidth)
+			b.akv = prod(pre+"audio_cross_attn.kv_linear", 2*ditWidth, talkDim)
+			b.ao = prod(pre+"audio_cross_attn.proj", ditWidth, ditWidth)
+			from = ck
+		}
 	}
 	m.text0 = prod("text_embedding.0", ditWidth, ditTextIn)
 	m.text2 = prod("text_embedding.2", ditWidth, ditWidth)
@@ -244,20 +322,38 @@ func openDiT(d *vk.Device, path string, img *fileImage, maxTokens int, reserve u
 	// The small products and the patch embedding first, on the card. A
 	// block that does not fit stays in system memory and is copied into
 	// the slots before it runs.
-	var slots [10]int
+	slots := make([]int, len(m.blocks[0].all()))
 	dr, err := newDirectReaderFrom(ck.m, img)
 	if err != nil {
 		return fail(err)
 	}
 	defer dr.close()
+	readers := map[*checkpoint]*directReader{ck: dr}
+	if tk != nil {
+		tdr, err := newDirectReader(tk.m)
+		if err != nil {
+			return fail(err)
+		}
+		defer tdr.close()
+		readers[tk] = tdr
+	}
 	upload := func(p *product, host bool, slot int) error {
-		t, err := ck.get(p.name+".weight", "F8_E4M3", p.rows, p.cols)
+		pc := ck
+		if p.ck != nil {
+			pc = p.ck
+		}
+		t, err := pc.get(p.name+".weight", "", p.rows, p.cols)
 		if err != nil {
 			return err
 		}
-		raw, err := dr.read(t)
+		raw, err := readers[pc].read(t)
 		if err != nil {
 			return err
+		}
+		if t.DType != "F8_E4M3" {
+			if raw, err = narrow(t, raw, p.fp8); err != nil {
+				return fmt.Errorf("wan: %s: %s: %w", pc.path, p.name, err)
+			}
 		}
 		m.products[p.name] = p
 		if host {
@@ -275,13 +371,19 @@ func openDiT(d *vk.Device, path string, img *fileImage, maxTokens int, reserve u
 			return fail(err)
 		}
 	}
-	pw, err := ck.get("patch_embedding.weight", "F16", ditWidth, ditIn, 1, 2, 2)
+	pw, err := ck.get("patch_embedding.weight", "", ditWidth, ditIn, 1, 2, 2)
 	if err != nil {
 		return fail(err)
 	}
+	praw := pw.Raw
+	if pw.DType != "F16" {
+		if praw, err = narrow(pw, pw.Raw, false); err != nil {
+			return fail(fmt.Errorf("wan: %s: patch_embedding: %w", ck.path, err))
+		}
+	}
 	padded := make([]byte, ditWidth*ditPatchK*2)
 	for r := 0; r < ditWidth; r++ {
-		copy(padded[r*ditPatchK*2:], pw.Raw[r*ditPatchIn*2:(r+1)*ditPatchIn*2])
+		copy(padded[r*ditPatchK*2:], praw[r*ditPatchIn*2:(r+1)*ditPatchIn*2])
 	}
 	if m.patch.w, err = m.k.AddWeights(padded); err != nil {
 		return fail(err)
@@ -335,11 +437,21 @@ func openDiT(d *vk.Device, path string, img *fileImage, maxTokens int, reserve u
 			m.inHost++
 		}
 		for j, p := range m.blocks[i].all() {
-			t, err := ck.get(p.name+".weight", "F8_E4M3", p.rows, p.cols)
+			pc := ck
+			if p.ck != nil {
+				pc = p.ck
+			}
+			t, err := pc.get(p.name+".weight", "F8_E4M3", p.rows, p.cols)
 			if err != nil {
 				return fail(err)
 			}
-			transfers = append(transfers, transfer{p, host, slots[j], ck.m.Offset(t)})
+			// The talk file's tensors after the base's, as it is read
+			// after.
+			off := pc.m.Offset(t)
+			if pc != ck {
+				off += 1 << 62
+			}
+			transfers = append(transfers, transfer{p, host, slots[j], off})
 		}
 	}
 	if img != nil {
@@ -376,7 +488,14 @@ func (m *DiT) layout(a *arena, N int) {
 	m.e0 = a.take(6 * ditWidth)
 	m.patches = a.take(N * ditPatchK)
 	m.out = a.take(N * ditHeadOut)
-	m.loraT = a.take(N * 3 * max(m.loraRank, 32))
+	// t holds a column for each of the prompt's tokens too (the cross
+	// attention's k and v): below TextLen tokens, the prompt's columns ran
+	// past it.
+	m.loraT = a.take(max(N, TextLen) * 3 * max(m.loraRank, 32))
+	if m.talk {
+		m.aud = a.take(talkMaxFrames * talkTokens * talkDim)
+		m.akv = a.take(talkMaxFrames * talkTokens * 2 * ditWidth)
+	}
 }
 
 // loraBytes is what LoRAs of rank r on every product of every block take
@@ -411,7 +530,11 @@ func MaxTokens(loraRank int) int {
 }
 
 func (b *ditBlock) all() []*product {
-	return []*product{&b.sq, &b.sk, &b.sv, &b.so, &b.cq, &b.ck, &b.cv, &b.co, &b.f0, &b.f2}
+	ps := []*product{&b.sq, &b.sk, &b.sv, &b.so, &b.cq, &b.ck, &b.cv, &b.co, &b.f0, &b.f2}
+	if b.aq.rows > 0 {
+		ps = append(ps, &b.aq, &b.akv, &b.ao)
+	}
+	return ps
 }
 
 // Placement says how many blocks are on the card and in system memory, and
@@ -514,6 +637,29 @@ func (m *DiT) recordBlock(r *vk.Recorder, i int, N uint32) {
 	attn(TextLen)
 	m.mm(r, &b.co, N, m.att, W, 0, m.x, W, vk.K2Add, 0, 0)
 
+	// InfiniteTalk's audio cross attention (Kijai's wrapper, model.py's
+	// block and multitalk.py's SingleStreamAttention, one speaker): from
+	// norm_x(x) to the audio tokens, each latent frame's tokens to its own
+	// talkTokens, no norm on q or k and no rotation, added at audio_scale 1.
+	if m.callAudio {
+		frames := uint32(m.callFrames)
+		S := N / frames
+		A := frames * talkTokens
+		m.k.WanNorm(r, vk.K2WanNorm{Src: m.x, SrcStride: W, Dst: nhH, DstStride: W, N: W, Rows: N,
+			Weight: b.nxw, Bias: b.nxb, ScaleA: vk.K2None, Eps: ditEps, Halves: 1})
+		m.timeline.Stamp(r, "norm")
+		m.mm(r, &b.aq, N, nhH, W, 1, m.q, W, vk.K2Store, 0, 0)
+		m.mm(r, &b.akv, A, m.aud, talkDim, 0, m.akv, 2*W, vk.K2Store, 0, 0)
+		m.k.Attn(r, vk.K2Attn{Q: m.q, QStride: W, QSeq: S * W,
+			K: m.akv, KStride: 2 * W, KSeq: talkTokens * 2 * W,
+			V: m.akv + W, VStride: 2 * W, VSeq: talkTokens * 2 * W,
+			O: m.att, OStride: W, OSeq: S * W,
+			Queries: S, Keys: talkTokens, Group: 1, Scale: float32(1 / math.Sqrt(ditHeadDim)),
+			Heads: ditHeads, Seqs: int(frames), HeadDim: ditHeadDim})
+		m.timeline.Stamp(r, "attn audio")
+		m.mm(r, &b.ao, N, m.att, W, 0, m.x, W, vk.K2Add, 0, 0)
+	}
+
 	// Feed forward, ffnChunk tokens at a time.
 	modulated(4, 3)
 	for c0 := uint32(0); c0 < N; c0 += ffnChunk {
@@ -604,10 +750,26 @@ func (m *DiT) run(x []float32, T, H, W int, t float32, last int) error {
 	if err := m.k.Write(int(m.tsin), sinusoid(t)); err != nil {
 		return err
 	}
+	audio := len(m.Audio) > 0
+	if audio {
+		if !m.talk {
+			return fmt.Errorf("wan: audio for a DiT without InfiniteTalk's attention (OpenTalkDiT)")
+		}
+		if T > talkMaxFrames {
+			return fmt.Errorf("wan: audio for %d latent frames, past the %d a talking DiT takes", T, talkMaxFrames)
+		}
+		if len(m.Audio) != T*talkTokens*talkDim {
+			return fmt.Errorf("wan: %d values of audio for %d latent frames, want %d", len(m.Audio), T, T*talkTokens*talkDim)
+		}
+		if err := m.k.Write(int(m.aud), m.Audio); err != nil {
+			return err
+		}
+	}
+	m.callFrames, m.callAudio = T, audio
 	n := uint32(N)
 	epoch := m.loraEpoch()
 	for part := -1; part <= last; part++ {
-		key := progKey{part: part, t: T, h: ph, w: pw, loraEpoch: epoch, attn8: m.Attn8}
+		key := progKey{part: part, t: T, h: ph, w: pw, loraEpoch: epoch, attn8: m.Attn8, audio: audio}
 		p, err := m.program(key, func(r *vk.Recorder) {
 			switch {
 			case part < 0:
@@ -753,6 +915,10 @@ func (m *DiT) Close() {
 	if m.ck != nil {
 		m.ck.close()
 		m.ck = nil
+	}
+	if m.talkCk != nil {
+		m.talkCk.close()
+		m.talkCk = nil
 	}
 }
 

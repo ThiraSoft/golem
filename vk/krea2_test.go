@@ -477,30 +477,39 @@ func TestK2Attention(t *testing.T) {
 		heads, group, hd, seqs, len_ int
 		causal                       uint32
 		amp                          float32
+		keys                         int // 0 for len_
 	}{
-		{"dit", 8, 4, 128, 1, 263, 0, 1},
-		{"encoder", 8, 4, 128, 1, 41, 1, 1},
-		{"fusion", 4, 1, 128, 20, 12, 0, 1},
-		{"vae", 1, 1, 384, 1, 150, 0, 1},
+		{"dit", 8, 4, 128, 1, 263, 0, 1, 0},
+		{"encoder", 8, 4, 128, 1, 41, 1, 1, 0},
+		{"fusion", 4, 1, 128, 20, 12, 0, 1, 0},
+		{"vae", 1, 1, 384, 1, 150, 0, 1, 0},
 		// What shaders/krea2_flash.comp takes: long, with and without
 		// groups, two sequences, ragged ends, and peaked scores, which fp16
 		// keys round to 1.39% of the scale whichever kernel runs.
-		{"long", 4, 1, 128, 1, 2100, 0, 1},
-		{"long gqa", 8, 4, 128, 1, 1100, 0, 1},
-		{"long seqs", 2, 1, 128, 2, 700, 0, 1},
-		{"long peaked", 2, 1, 128, 1, 1500, 0, 3},
+		{"long", 4, 1, 128, 1, 2100, 0, 1, 0},
+		{"long gqa", 8, 4, 128, 1, 1100, 0, 1, 0},
+		{"long seqs", 2, 1, 128, 2, 700, 0, 1, 0},
+		{"long peaked", 2, 1, 128, 1, 1500, 0, 3, 0},
+		// InfiniteTalk's audio attention: each latent frame's tokens
+		// against its own 32 audio tokens, short and long.
+		{"frames", 4, 1, 128, 3, 24, 0, 1, 32},
+		{"long frames", 4, 1, 128, 3, 700, 0, 1, 32},
 	}
 	for _, c := range cases {
+		keys := c.keys
+		if keys == 0 {
+			keys = c.len_
+		}
 		qs := c.heads * c.hd
 		ks := c.heads / c.group * c.hd
-		n := c.len_ * c.seqs
-		q, kAt, vAt, oAt := 0, n*qs, n*qs+n*ks, n*qs+2*n*ks
+		n, nk := c.len_*c.seqs, keys*c.seqs
+		q, kAt, vAt, oAt := 0, n*qs, n*qs+nk*ks, n*qs+2*nk*ks
 		mem := randomFloats(r, oAt+n*qs, c.amp)
 		a := K2Attn{Q: uint32(q), QStride: uint32(qs), QSeq: uint32(c.len_ * qs),
-			K: uint32(kAt), KStride: uint32(ks), KSeq: uint32(c.len_ * ks),
-			V: uint32(vAt), VStride: uint32(ks), VSeq: uint32(c.len_ * ks),
+			K: uint32(kAt), KStride: uint32(ks), KSeq: uint32(keys * ks),
+			V: uint32(vAt), VStride: uint32(ks), VSeq: uint32(keys * ks),
 			O: uint32(oAt), OStride: uint32(qs), OSeq: uint32(c.len_ * qs),
-			Queries: uint32(c.len_), Keys: uint32(c.len_), Group: uint32(c.group), Causal: c.causal,
+			Queries: uint32(c.len_), Keys: uint32(keys), Group: uint32(c.group), Causal: c.causal,
 			Scale: float32(1 / math.Sqrt(float64(c.hd))), Heads: c.heads, Seqs: c.seqs, HeadDim: c.hd}
 		want := attention(a, mem)[oAt:]
 		tol := 5e-3

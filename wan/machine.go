@@ -26,6 +26,65 @@ func e4m3(b byte) float32 {
 	return sign * float32((1+m/8)*math.Exp2(float64(e-7)))
 }
 
+// e4m3Midpoints are the midpoints between neighbouring positive e4m3fn
+// values, which toE4M3 rounds by.
+var e4m3Midpoints = func() (mid [126]float32) {
+	for i := range mid {
+		mid[i] = (e4m3(byte(i)) + e4m3(byte(i+1))) / 2
+	}
+	return
+}()
+
+// toE4M3 rounds to the nearest e4m3fn, ties to even, saturating at 448 as
+// torch's cast does not (it gives NaN), which no weight here reaches.
+func toE4M3(f float32) byte {
+	if math.IsNaN(float64(f)) {
+		return 0x7f
+	}
+	sign := byte(0)
+	if math.Signbit(float64(f)) {
+		sign, f = 0x80, -f
+	}
+	if f >= 448 {
+		return sign | 0x7e
+	}
+	lo, hi := 0, 126
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if f > e4m3Midpoints[mid] || (f == e4m3Midpoints[mid] && mid&1 == 1) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return sign | byte(lo)
+}
+
+// narrow puts the weights of t, read as raw, in what a product reads: fp8
+// e4m3 with a scale of 1, or fp16.
+func narrow(t tensors.Tensor, raw []byte, fp8 bool) ([]byte, error) {
+	t.Raw = raw
+	v, err := floats(t)
+	if err != nil {
+		return nil, err
+	}
+	if fp8 {
+		out := make([]byte, len(v))
+		for i, f := range v {
+			out[i] = toE4M3(f)
+		}
+		return out, nil
+	}
+	out := make([]byte, 2*len(v))
+	for i, f := range v {
+		if math.Abs(float64(f)) > 65504 {
+			return nil, fmt.Errorf("%g is past fp16", f)
+		}
+		binary.LittleEndian.PutUint16(out[2*i:], floatToHalf(f))
+	}
+	return out, nil
+}
+
 // floats reads a tensor of any float type the checkpoints hold as float32.
 func floats(t tensors.Tensor) ([]float32, error) {
 	switch t.DType {

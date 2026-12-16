@@ -209,6 +209,9 @@ func (m *DiT) SetLoRA(l *LoRA, strength float32) error {
 		return err
 	}
 	for name, d := range l.deltas {
+		if m.ignored(name) {
+			continue
+		}
 		p, ok := m.products[name]
 		if !ok {
 			return fmt.Errorf("wan: LoRA %s changes %s, which is not one of the expert's products", l.Name, name)
@@ -242,6 +245,9 @@ func (m *DiT) SetLoRA(l *LoRA, strength float32) error {
 	for i := range m.blocks {
 		b := &m.blocks[i]
 		groups = append(groups, [][]*product{{&b.sq, &b.sk, &b.sv}, {&b.ck, &b.cv}, {&b.so}, {&b.cq}, {&b.co}, {&b.f0}, {&b.f2}}...)
+		if b.aq.rows > 0 {
+			groups = append(groups, [][]*product{{&b.aq}, {&b.akv}, {&b.ao}}...)
+		}
 	}
 	{
 		for _, g := range groups {
@@ -432,6 +438,9 @@ func (m *DiT) setDiffs(l *LoRA, strength float32) error {
 	par := append([]float32(nil), m.base...)
 	if l != nil {
 		for name, d := range l.diffs {
+			if m.ignored(name) {
+				continue
+			}
 			pv, ok := m.paramAt[name]
 			if !ok {
 				return fmt.Errorf("wan: LoRA %s changes %s, which is not one of the expert's tensors", l.Name, name)
@@ -445,4 +454,16 @@ func (m *DiT) setDiffs(l *LoRA, strength float32) error {
 		}
 	}
 	return m.k.SetParams(0, par)
+}
+
+// ignored says whether a LoRA's change to name is to a part of the
+// checkpoint nothing here runs.
+func (m *DiT) ignored(name string) bool {
+	name += "."
+	for _, s := range m.ignore {
+		if strings.HasPrefix(name, s) || strings.Contains(name, "."+s) {
+			return true
+		}
+	}
+	return false
 }
