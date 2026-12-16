@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"image"
+	_ "image/jpeg"
 	"math"
 	"os"
 	"path/filepath"
@@ -315,5 +316,47 @@ func TestTalkRefusesALargerLoRA(t *testing.T) {
 	err := p.Talk(r, func(*image.NRGBA) error { return nil }, nil)
 	if err == nil || !strings.Contains(err.Error(), "rank 128") {
 		t.Fatalf("got %v, want a refusal of rank 128", err)
+	}
+}
+
+// Two windows of 81 at 640 × 640, the size the decoder needs 4.8 GB of the
+// card for beside the talking DiT: with too small a reserve the card was
+// oversubscribed and a decode ran past the ring's timeout. Long (minutes):
+// run with GOLEM_TALK_FULL=1.
+func TestTalkAtFullSize(t *testing.T) {
+	if os.Getenv("GOLEM_TALK_FULL") == "" {
+		t.Skip("GOLEM_TALK_FULL not set")
+	}
+	f := loadTalkFixtures(t)
+	fh, err := os.Open("../assets/krea2-golem.jpg")
+	if err != nil {
+		t.Skip(err)
+	}
+	img, _, err := image.Decode(fh)
+	fh.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := talkPipeline(t)
+	voice := f.read(t, "audio/raw")
+	voice = append(voice, voice...) // 6 s: windows at 0 and 72
+	start := time.Now()
+	last := start
+	n := 0
+	err = p.Talk(TalkRequest{Image: img, Voice: voice, Prompt: talkPrompt, Seed: 7},
+		func(*image.NRGBA) error { n++; return nil },
+		func(stage string, done, total int) {
+			if stage == "sample" && done%DefaultTalkSteps != 0 {
+				return
+			}
+			t.Logf("%8v %s %d/%d (free %d MB)", time.Since(last).Round(time.Millisecond), stage, done, total, p.d.DeviceLocalFree()>>20)
+			last = time.Now()
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("total %v, %d frames", time.Since(start).Round(time.Millisecond), n)
+	if n != 150 {
+		t.Fatalf("%d frames, want 150", n)
 	}
 }

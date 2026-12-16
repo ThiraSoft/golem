@@ -20,8 +20,10 @@ import (
 	"math"
 	"runtime"
 	"runtime/debug"
+	"time"
 
 	"github.com/ThiraSoft/golem/krea2"
+	"github.com/ThiraSoft/golem/vk"
 	"github.com/ThiraSoft/golem/wav2vec2"
 )
 
@@ -70,6 +72,24 @@ type TalkRequest struct {
 	Seed       uint64
 
 	start []float32 // in tests, the start frame already sized
+}
+
+// talkCardSlack is what the talking DiT takes on the card besides its
+// arena, its LoRA's room and the reserve, at the least: the weights outside
+// the blocks and a slot for the blocks streamed from system memory (some
+// 0.45 GB), with room to spare.
+const talkCardSlack = 2 << 30
+
+// settledFree is what the card has free once it has room for need, or
+// after two seconds. The driver frees asynchronously: right after the VAE's
+// trim the card read 3.3 GB short of what it read a second later.
+func settledFree(d *vk.Device, need uint64) uint64 {
+	free := d.DeviceLocalFree()
+	for end := time.Now().Add(2 * time.Second); free != 0 && free < need && time.Now().Before(end); {
+		time.Sleep(50 * time.Millisecond)
+		free = d.DeviceLocalFree()
+	}
+	return free
 }
 
 // talkFrames is the frames a voice of n samples lasts: ceil(n × 25 / 16000).
@@ -242,14 +262,23 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 	latentIn(y)
 	v.Trim()
 
+	// The VAE works beside the DiT between windows: its arena and its
+	// histories (3.7 GB for the decoder at 640 × 640) come out of what the
+	// DiT leaves free, or the card is oversubscribed, the driver pages, and
+	// a decode submission runs past the ring's timeout.
+	reserve := ditReserve + v.Peak()
+	need := reserve + arenaBytes(plane/4, LightRank, true) + loraBytes(LightRank) + talkCardSlack
+	if free := settledFree(p.d, need); free != 0 && need > free {
+		return fmt.Errorf("wan: %d × %d in windows of %d frames wants %d MB of the card beside the talking DiT, %d MB are free",
+			r.Width, r.Height, r.Window, need>>20, free>>20)
+	}
+
 	progress("load", 0, 1)
 	l, err := OpenLoRA(files.LoRA)
 	if err != nil {
 		return err
 	}
-	// The VAE works beside the DiT between windows: its arena and its
-	// histories come out of what the DiT leaves free.
-	m, err := OpenTalkDiT(p.d, files.Base, files.Model, plane/4, ditReserve+v.work+v.work/2, LightRank)
+	m, err := OpenTalkDiT(p.d, files.Base, files.Model, plane/4, reserve, LightRank)
 	if err != nil {
 		return err
 	}
@@ -288,6 +317,8 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 			if motion, err = v.Encode(cond, r.Height, r.Width); err != nil {
 				return err
 			}
+			// The encoder's histories leave before the decoder's come.
+			v.Trim()
 			latentIn(motion)
 		}
 		clear(in[16*plane:])
@@ -356,6 +387,7 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 			}
 			return frame(Frame(out, r.Width, r.Height))
 		})
+		v.Trim()
 		if err != nil {
 			return err
 		}

@@ -302,6 +302,26 @@ func (v *VAE) upload(c *vconv) error {
 	return nil
 }
 
+// sideBytes is what history keeps on the card for convs: two input frames
+// of each causal convolution.
+func sideBytes(convs []*vconv) uint64 {
+	var n uint64
+	for _, c := range convs {
+		if c.depth == 3 {
+			n += 2 * uint64(c.ins) * uint64(c.plane) * 4
+		}
+	}
+	return n
+}
+
+// Peak is the most the VAE takes on the card beside its weights when it is
+// trimmed after each encode and each decode: its arena and the larger of the
+// two networks' histories (which otherwise both stay until Trim). At 640 ×
+// 640 that is 1.1 GB and 3.7 GB, the encoder's 2.2 GB.
+func (v *VAE) Peak() uint64 {
+	return v.work + max(sideBytes(v.encoderConvs()), sideBytes(v.decoderConvs()))
+}
+
 // history makes (or clears) the side buffers of the causal convolutions of
 // a network: a new video starts from zeros.
 func (v *VAE) history(convs ...*vconv) error {
