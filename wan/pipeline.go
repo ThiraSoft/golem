@@ -97,8 +97,22 @@ type Request struct {
 	// leaves it, before decoding: what a clip going on from this one wants.
 	Latent func(*Latent)
 
+	// Preview makes the video quickly and a little worse: at PreviewScale
+	// of the size asked for (a clip going on from another keeps that one's)
+	// and the self attention in eight bits (vk.K2.WanAttn8).
+	//
+	// One expert for every step went quicker still, the other never read,
+	// but the low-noise one alone zooms in and loses the face, and the
+	// high-noise one alone burns the picture; and keeping both between
+	// clips, the high-noise one in pinned memory beside the other on the
+	// card, is past the sixteen gigabytes of GTT the driver gives.
+	Preview bool
+
 	start []float32 // in tests, the start frame already sized
 }
+
+// PreviewScale is the side of a preview against the size asked for.
+const PreviewScale = 0.6
 
 // LoRAUse is a LoRA and how much of it: High and Low name its files for
 // each expert (either may be empty); Name, when they are not given, is one
@@ -219,7 +233,8 @@ func Open(o Options) (*Pipeline, error) {
 func (p *Pipeline) Resolve(r *Request) error {
 	if r.Motion != nil {
 		r.SVI = true
-		if r.Width == 0 && r.Height == 0 {
+		if (r.Width == 0 && r.Height == 0) || r.Preview {
+			// A preview's next clip asks for the size before the scale.
 			r.Width, r.Height = 8*r.Motion.W, 8*r.Motion.H
 		}
 		if r.MotionLatents == 0 {
@@ -231,6 +246,10 @@ func (p *Pipeline) Resolve(r *Request) error {
 	}
 	if r.Height == 0 {
 		r.Height = DefaultHeight
+	}
+	if r.Preview && r.Motion == nil {
+		r.Width = max(16, int(math.Round(float64(r.Width)*PreviewScale/16))*16)
+		r.Height = max(16, int(math.Round(float64(r.Height)*PreviewScale/16))*16)
 	}
 	if r.Frames == 0 {
 		r.Frames = DefaultFrames
@@ -707,6 +726,7 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 				return tm, err
 			}
 		}
+		m.Attn8 = r.Preview
 		tm.Load += time.Since(tl)
 		if os.Getenv("GOLEM_WAN_DEBUG") != "" {
 			c, h, cb, hb := m.Placement()

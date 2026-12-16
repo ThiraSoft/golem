@@ -55,6 +55,8 @@ type videoRequest struct {
 	// expert; absent for golem's choice.
 	Light  []float32 `json:"light"`
 	Stream bool      `json:"stream"`
+	// Preview makes it quickly and a little worse (wan.Request.Preview).
+	Preview bool `json:"preview"`
 }
 
 type videoMaker struct {
@@ -66,7 +68,7 @@ type videoMaker struct {
 func (s *Server) SetWan(p *wan.Pipeline) { s.video = &videoMaker{p: p} }
 
 func (req videoRequest) wanRequest() (wan.Request, int, error) {
-	r := wan.Request{Prompt: req.Prompt, Negative: req.NegativePrompt, Frames: req.Frames, Steps: req.Steps, NoLoRA: req.NoLoRA}
+	r := wan.Request{Prompt: req.Prompt, Negative: req.NegativePrompt, Frames: req.Frames, Steps: req.Steps, NoLoRA: req.NoLoRA, Preview: req.Preview}
 	if strings.TrimSpace(req.Prompt) == "" {
 		return r, 0, fmt.Errorf("a video wants a prompt")
 	}
