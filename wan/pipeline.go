@@ -108,7 +108,8 @@ type Request struct {
 	// card, is past the sixteen gigabytes of GTT the driver gives.
 	Preview bool
 
-	start []float32 // in tests, the start frame already sized
+	start  []float32 // in tests, the start frame already sized
+	shrunk bool      // the preview's scale applied, by an earlier Resolve
 }
 
 // PreviewScale is the side of a preview against the size asked for.
@@ -247,7 +248,8 @@ func (p *Pipeline) Resolve(r *Request) error {
 	if r.Height == 0 {
 		r.Height = DefaultHeight
 	}
-	if r.Preview && r.Motion == nil {
+	if r.Preview && r.Motion == nil && !r.shrunk {
+		r.shrunk = true
 		r.Width = max(16, int(math.Round(float64(r.Width)*PreviewScale/16))*16)
 		r.Height = max(16, int(math.Round(float64(r.Height)*PreviewScale/16))*16)
 	}

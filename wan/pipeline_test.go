@@ -76,3 +76,18 @@ func TestPipelineMatchesComfyUI(t *testing.T) {
 	t.Logf("%+v", tm)
 	compareRMS(t, "frames", got, f.read(t, "i2v/frames"), 0.04)
 }
+
+// TestPreviewShrinksOnce: golem-server resolves a request before Generate
+// resolves it again, and a preview of 832 × 480 is 496 × 288, not 304 × 176.
+func TestPreviewShrinksOnce(t *testing.T) {
+	p := &Pipeline{}
+	r := Request{Width: 832, Height: 480, Preview: true, NoLoRA: true, start: []float32{0}}
+	for i := 0; i < 2; i++ {
+		if err := p.Resolve(&r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r.Width != 496 || r.Height != 288 {
+		t.Fatalf("a preview of 832 × 480 resolved twice is %d × %d, want 496 × 288", r.Width, r.Height)
+	}
+}
