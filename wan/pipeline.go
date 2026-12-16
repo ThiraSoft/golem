@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -150,6 +151,9 @@ type Pipeline struct {
 	vaeHW [2]int
 	conds map[string][]float32
 	order []string
+	// Last single-image conditioning, on the host. The VAE is deterministic.
+	lastStart, lastCondition []float32
+	lastShape                [3]int
 	// probe, in tests, sees the latents along the way.
 	probe func(name string, x []float32)
 
@@ -627,20 +631,27 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 		}
 		sviCond(cond, anchor, motion, r.MotionLatents, T, h, w)
 	} else {
-		grey := make([]float32, len(known[0]))
-		for i := range grey {
-			grey[i] = 0.5
+		shape := [3]int{r.Height, r.Width, r.Frames}
+		img := p.lastCondition
+		if len(known) != 1 || shape != p.lastShape || !slices.Equal(known[0], p.lastStart) {
+			grey := make([]float32, len(known[0]))
+			for i := range grey {
+				grey[i] = 0.5
+			}
+			frames := make([][]float32, r.Frames)
+			copy(frames, known)
+			for i := len(known); i < r.Frames; i++ {
+				frames[i] = grey
+			}
+			img, err = v.Encode(frames, r.Height, r.Width)
+			if err != nil {
+				return tm, err
+			}
+			latentIn(img)
+			if len(known) == 1 {
+				p.lastStart, p.lastCondition, p.lastShape = slices.Clone(known[0]), img, shape
+			}
 		}
-		frames := make([][]float32, r.Frames)
-		copy(frames, known)
-		for i := len(known); i < r.Frames; i++ {
-			frames[i] = grey
-		}
-		img, err := v.Encode(frames, r.Height, r.Width)
-		if err != nil {
-			return tm, err
-		}
-		latentIn(img)
 		// The mask: the latent frames the known frames fill are known
 		// (WanImageToVideo's ((frames - 1) // 4) + 1 of them).
 		knownT := (len(known)-1)/4 + 1

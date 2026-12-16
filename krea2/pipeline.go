@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ThiraSoft/golem/internal/promptcache"
 	"github.com/ThiraSoft/golem/token/bytebpe"
 	"github.com/ThiraSoft/golem/vk"
 )
@@ -103,15 +104,16 @@ type Timings struct {
 // Pipeline holds the device, the tokenizer, the text encoder in system
 // memory, the VAE, and the DiT while it is kept.
 type Pipeline struct {
-	o        Options
-	d        *vk.Device
-	vocab    *bytebpe.Vocab
-	enc      *Encoder
-	dit      *DiT
-	vae      *VAE
-	loras    map[string]*LoRA // the last ones asked for, by file name
-	combo    *LoRA            // the last several combined
-	comboKey string
+	positive, negative promptcache.Entry
+	o                  Options
+	d                  *vk.Device
+	vocab              *bytebpe.Vocab
+	enc                *Encoder
+	dit                *DiT
+	vae                *VAE
+	loras              map[string]*LoRA // the last ones asked for, by file name
+	combo              *LoRA            // the last several combined
+	comboKey           string
 
 	// chroma is the latent shift of each colour asked for so far: finding
 	// one costs seventeen little decodes, and a picture after the first in
@@ -316,14 +318,14 @@ func (p *Pipeline) Generate(r Request, progress Progress) (*image.NRGBA, Timings
 	cfg := r.CFG != 1
 
 	// The text, then the encoder's working memory back.
-	encode := func(text string) ([]float32, int, error) {
-		return p.enc.Encode(Tokenize(p.vocab, text))
+	encode := func(slot *promptcache.Entry, text string) ([]float32, int, error) {
+		return slot.Get(text, func() ([]float32, int, error) { return p.enc.Encode(Tokenize(p.vocab, text)) })
 	}
-	pos, posLen, err := encode(r.Prompt)
+	pos, posLen, err := encode(&p.positive, r.Prompt)
 	var neg []float32
 	var negLen int
 	if err == nil && cfg {
-		neg, negLen, err = encode(r.Negative)
+		neg, negLen, err = encode(&p.negative, r.Negative)
 	}
 	p.enc.Trim()
 	if err != nil {

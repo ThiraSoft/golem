@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ThiraSoft/golem/internal/promptcache"
 	"github.com/ThiraSoft/golem/internal/version"
 	"github.com/ThiraSoft/golem/krea2"
 	"github.com/ThiraSoft/golem/token/bytebpe"
@@ -63,12 +64,13 @@ func (r Request) Parameters(model string) string {
 // Pipeline holds the Vulkan device, tokenizer, text encoder in system memory,
 // the VAE, and the DiT.
 type Pipeline struct {
-	o   Options
-	d   *vk.Device
-	tok *krea2.Tokenizer
-	enc *krea2.Encoder
-	dit *DiT
-	vae *VAE
+	positive, negative promptcache.Entry
+	o                  Options
+	d                  *vk.Device
+	tok                *krea2.Tokenizer
+	enc                *krea2.Encoder
+	dit                *DiT
+	vae                *VAE
 
 	onStep     func(step int, x []float32)
 	lastLatent []float32
@@ -326,7 +328,10 @@ func (p *Pipeline) Generate(r Request, progress krea2.Progress) (*image.NRGBA, k
 		}
 	}
 
-	pos, err := p.enc.EncodeMasked(posIDs, posReal)
+	pos, _, err := p.positive.Get(r.Prompt, func() ([]float32, int, error) {
+		v, err := p.enc.EncodeMasked(posIDs, posReal)
+		return v, len(posIDs), err
+	})
 	if err != nil {
 		return nil, tm, err
 	}
@@ -335,7 +340,10 @@ func (p *Pipeline) Generate(r Request, progress krea2.Progress) (*image.NRGBA, k
 	var neg []float32
 	var negTokens int
 	if cfg {
-		neg, err = p.enc.EncodeMasked(negIDs, negReal)
+		neg, _, err = p.negative.Get(r.Negative, func() ([]float32, int, error) {
+			v, err := p.enc.EncodeMasked(negIDs, negReal)
+			return v, len(negIDs), err
+		})
 		if err != nil {
 			return nil, tm, err
 		}
