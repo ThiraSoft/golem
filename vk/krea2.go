@@ -153,6 +153,8 @@ const (
 	k2WanNorm
 	k2WanGate
 	k2WanT5Attn
+	k2WanConv
+	k2WanConv64
 	k2Kernels
 )
 
@@ -411,6 +413,8 @@ var k2Specs = [k2Kernels]struct {
 	k2WanNorm:         {&wanNormSPIRV, unsafe.Sizeof(K2WanNorm{})},
 	k2WanGate:         {&wanGateSPIRV, unsafe.Sizeof(K2WanGate{})},
 	k2WanT5Attn:       {&wanT5AttnSPIRV, unsafe.Sizeof(K2WanT5Attn{})},
+	k2WanConv:         {&wanConvSPIRV, unsafe.Sizeof(K2WanConv{})},
+	k2WanConv64:       {&wanConv64SPIRV, unsafe.Sizeof(K2WanConv{})},
 }
 
 // NewK2 makes the pipelines, an arena of arenaFloats and a parameter buffer

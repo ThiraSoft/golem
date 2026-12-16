@@ -1,0 +1,213 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+// The Wan VAE's convolutions as krea2_conv.comp makes them, with the shared
+// dimension in another order: tap-major, every input channel of one tap of
+// one frame, then the next tap. A step of thirty-two then meets one tap of
+// one frame, so the pixel a thread gathers for, its offset and whether it
+// falls in the picture are worked out once a step and not once an element,
+// and a causal convolution's three frames are one product over the three
+// (x0 the oldest, x2 the frame it is at) instead of three that each write
+// the answer. The inputs must be a multiple of thirty-two.
+//
+// The next step's operands are read from memory while the matrix cores work
+// on this one.
+//
+// The weights are fp16, a row of Depth·Taps·Inputs halves, padded with zeros
+// to KStride.
+
+#define THREADS 256
+#ifndef BM
+#define BM 128
+#endif
+#define BN 128
+#define BK 32
+#define SA (BK + 8)
+#define ST 20
+// Four waves of 64: two by two over 128 rows and 128 pixels, or side by side
+// over 64 rows (BM 64, for the layers of 96 and 192 outputs).
+
+layout(local_size_x = THREADS) in;
+
+layout(std430, binding = 0) readonly buffer W { uvec4 w[]; };
+layout(std430, binding = 1) buffer A { float a[]; };
+layout(std430, binding = 2) readonly buffer P { float par[]; };
+
+layout(push_constant) uniform Push {
+    uint outputs, inputs;
+    uint h, w;
+    uint taps, depth;
+    uint wAt, kStride;
+    uint x0, x1, x2, y;
+    uint bias;
+    uint residual;
+    uint up;
+    uint down;
+} p;
+
+shared float16_t sa[BM * SA];
+shared float16_t sb[BN * SA];
+shared float stage[4 * 16 * ST];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint pixels = p.h * p.w;
+    uint tiles = (p.outputs + uint(BM) - 1u) / uint(BM);
+    uint tile = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint row0 = (tile % tiles) * uint(BM);
+    uint col0 = (tile / tiles) * uint(BN);
+    if (col0 >= pixels) return;
+    uint wave = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+#if BM == 128
+    uint wr = (wave & 1u) * 64u, wc = (wave >> 1) * 64u;
+#else
+    uint wr = 0u, wc = wave * 32u;
+#endif
+    uint K = p.inputs * p.taps * p.depth;
+
+    // The pixel this thread gathers for, the same at every step.
+    uint c = t & 127u, kb = t >> 7;
+    uint pix = col0 + c;
+    bool inside = pix < pixels;
+    int py = int(pix / p.w), px = int(pix % p.w);
+    uint iw = p.w, ih = p.h;
+    if (p.down != 0u) {
+        iw = p.w << 1u; ih = p.h << 1u;
+    } else if (p.up != 0u) {
+        iw = p.w >> 1u; ih = p.h >> 1u;
+    }
+    uint iplane = iw * ih;
+
+#if BM == 128
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4][4];
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        }
+    }
+#else
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4][2];
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        [[unroll]] for (uint j = 0u; j < 2u; j++) {
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        }
+    }
+#endif
+
+    // The operands of a step, read into registers.
+    const uint AL = (BM * BK / 8) / THREADS; // uvec4s of weights a thread
+    uvec4 ra[AL > 0 ? AL : 1];
+    float rb[16];
+
+    // read fetches step k0's operands.
+#define READ(k0)                                                                \
+    {                                                                           \
+        [[unroll]] for (uint i = 0u; i < AL; i++) {                             \
+            uint e = t + i * uint(THREADS);                                     \
+            uint r = e >> 2, q = (e & 3u) * 8u;                                 \
+            uint srow = row0 + r;                                               \
+            ra[i] = uvec4(0u);                                                  \
+            if (srow < p.outputs) ra[i] = w[(p.wAt + (srow * p.kStride + (k0) + q) * 2u) >> 4]; \
+        }                                                                       \
+        uint seg = (k0) / p.inputs, ci0 = (k0) - seg * p.inputs;                \
+        uint d = seg / p.taps, tap = seg - d * p.taps;                          \
+        uint src = d == 0u ? p.x0 : (d == 1u ? p.x1 : p.x2);                    \
+        bool ok = inside;                                                       \
+        uint off = 0u;                                                          \
+        if (p.down != 0u) {                                                     \
+            uint in_y = (uint(py) << 1u) + tap / 3u;                            \
+            uint in_x = (uint(px) << 1u) + tap % 3u;                            \
+            ok = ok && in_y < ih && in_x < iw;                                  \
+            off = in_y * iw + in_x;                                             \
+        } else {                                                                \
+            int yy = py, xx = px;                                               \
+            if (p.taps == 9u) {                                                 \
+                yy += int(tap / 3u) - 1;                                        \
+                xx += int(tap % 3u) - 1;                                        \
+            }                                                                   \
+            ok = ok && yy >= 0 && yy < int(p.h) && xx >= 0 && xx < int(p.w);    \
+            off = (uint(max(yy, 0)) >> p.up) * iw + (uint(max(xx, 0)) >> p.up); \
+        }                                                                       \
+        uint base = src + (ci0 + kb) * iplane + off;                            \
+        [[unroll]] for (uint i = 0u; i < 16u; i++) {                            \
+            rb[i] = ok ? a[base + 2u * i * iplane] : 0.0;                       \
+        }                                                                       \
+    }
+
+    READ(0u)
+    for (uint k0 = 0u; k0 < K; k0 += uint(BK)) {
+        [[unroll]] for (uint i = 0u; i < AL; i++) {
+            uint e = t + i * uint(THREADS);
+            uint r = e >> 2, q = (e & 3u) * 8u;
+            f16vec2 c0 = unpackFloat2x16(ra[i].x), c1 = unpackFloat2x16(ra[i].y);
+            f16vec2 c2 = unpackFloat2x16(ra[i].z), c3 = unpackFloat2x16(ra[i].w);
+            uint at = r * uint(SA) + q;
+            sa[at]      = c0.x; sa[at + 1u] = c0.y; sa[at + 2u] = c1.x; sa[at + 3u] = c1.y;
+            sa[at + 4u] = c2.x; sa[at + 5u] = c2.y; sa[at + 6u] = c3.x; sa[at + 7u] = c3.y;
+        }
+        [[unroll]] for (uint i = 0u; i < 16u; i++) {
+            sb[c * uint(SA) + kb + 2u * i] = float16_t(clamp(rb[i], -65504.0, 65504.0));
+        }
+        barrier();
+        if (k0 + uint(BK) < K) READ(k0 + uint(BK))
+
+        [[unroll]] for (uint kk = 0u; kk < uint(BK); kk += 16u) {
+#if BM == 128
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[4];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb[4];
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                coopMatLoad(ma[i], sa, (wr + i * 16u) * uint(SA) + kk, uint(SA), gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mb[i], sb, (wc + i * 16u) * uint(SA) + kk, uint(SA), gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                [[unroll]] for (uint j = 0u; j < 4u; j++) acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+            }
+#else
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[4];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb[2];
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                coopMatLoad(ma[i], sa, (wr + i * 16u) * uint(SA) + kk, uint(SA), gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint j = 0u; j < 2u; j++) {
+                coopMatLoad(mb[j], sb, (wc + j * 16u) * uint(SA) + kk, uint(SA), gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                [[unroll]] for (uint j = 0u; j < 2u; j++) acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+            }
+#endif
+        }
+        barrier();
+    }
+
+    uint mine = wave * 16u * uint(ST);
+#if BM == 128
+    const uint NJ = 4u;
+#else
+    const uint NJ = 2u;
+#endif
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        [[unroll]] for (uint j = 0u; j < NJ; j++) {
+            coopMatStore(acc[i][j], stage, mine, uint(ST), gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                uint cc = lane & 15u, r = (lane >> 4) + u * 4u;
+                uint row = row0 + wr + i * 16u + r;
+                uint px2 = col0 + wc + j * 16u + cc;
+                if (row < p.outputs && px2 < pixels) {
+                    float v = stage[mine + r * uint(ST) + cc];
+                    if (p.bias != ~0u) v += par[p.bias + row];
+                    uint to = row * pixels + px2;
+                    if (p.residual != ~0u) v += a[p.residual + to];
+                    a[p.y + to] = v;
+                }
+            }
+            subgroupBarrier();
+        }
+    }
+}

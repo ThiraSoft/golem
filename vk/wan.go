@@ -12,6 +12,8 @@ import (
 //go:generate glslc -O --target-env=vulkan1.1 -fshader-stage=compute shaders/wan_norm.comp -o shaders/wan_norm.spv
 //go:generate glslc -O --target-env=vulkan1.1 -fshader-stage=compute shaders/wan_gate.comp -o shaders/wan_gate.spv
 //go:generate glslc -O --target-env=vulkan1.1 -fshader-stage=compute shaders/wan_t5attn.comp -o shaders/wan_t5attn.spv
+//go:generate glslc -O --target-env=vulkan1.1 -fshader-stage=compute shaders/wan_conv.comp -o shaders/wan_conv.spv
+//go:generate glslc -O --target-env=vulkan1.1 -fshader-stage=compute -DBM=64 shaders/wan_conv.comp -o shaders/wan_conv64.spv
 
 //go:embed shaders/wan_norm.spv
 var wanNormSPIRV []byte
@@ -21,6 +23,42 @@ var wanGateSPIRV []byte
 
 //go:embed shaders/wan_t5attn.spv
 var wanT5AttnSPIRV []byte
+
+//go:embed shaders/wan_conv.spv
+var wanConvSPIRV []byte
+
+//go:embed shaders/wan_conv64.spv
+var wanConv64SPIRV []byte
+
+// K2WanConv is the video VAE's convolution with its shared dimension
+// tap-major (shaders/wan_conv.comp): Depth frames (X0 the oldest, X2 the
+// one it is at; X0 alone when Depth is 1) of Taps taps of Inputs channels,
+// Inputs a multiple of 32.
+type K2WanConv struct {
+	Outputs, Inputs uint32
+	H, W            uint32
+	Taps, Depth     uint32
+	WAt, KStride    uint32
+	X0, X1, X2, Y   uint32
+	Bias            uint32
+	Residual        uint32
+	Up              uint32
+	Down            uint32
+}
+
+// WanConv records the convolution; tiles of 64 rows for 64·k outputs that
+// tiles of 128 would leave a third or a quarter idle.
+func (k *K2) WanConv(r *Recorder, w int, c K2WanConv) {
+	if c.Depth == 1 {
+		c.X1, c.X2 = c.X0, c.X0
+	}
+	kern, bm := k2WanConv, uint32(128)
+	if c.Outputs%128 != 0 {
+		kern, bm = k2WanConv64, 64
+	}
+	tiles := int((c.Outputs+bm-1)/bm) * int((c.H*c.W+127)/128)
+	k.dispatch(r, kern, w, tiles, unsafe.Pointer(&c))
+}
 
 // K2GeGLU is gelu(x)·y in K2Act, the tanh form: umT5's gated feed forward.
 const K2GeGLU = 6

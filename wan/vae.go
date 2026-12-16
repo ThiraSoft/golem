@@ -26,6 +26,7 @@ package wan
 import (
 	"fmt"
 	"math"
+	"os"
 	"strings"
 	"time"
 
@@ -43,7 +44,13 @@ type vconv struct {
 	bias            uint32
 	side            *vk.Buffer // the history of a causal one: two frames of its input
 	plane           uint32     // pixels of its input frame
+	// fast is for inputs of a multiple of 32: one set of weights, every
+	// frame's taps tap-major (vk.K2WanConv), in w[0].
+	fast bool
 }
+
+// oldConv keeps every convolution on krea2_conv.comp, to compare.
+var oldConv = os.Getenv("GOLEM_WAN_OLDCONV") != ""
 
 type vres struct {
 	g0, g3    uint32
@@ -126,7 +133,10 @@ func OpenVAE(d *vk.Device, path string, height, width int) (*VAE, error) {
 	// conv declares a convolution whose input frames are plane pixels.
 	conv := func(name string, outs, ins, taps, depth, plane int) *vconv {
 		c := &vconv{name: name, outs: uint32(outs), ins: uint32(ins), taps: uint32(taps), depth: depth,
-			row: uint32((ins*taps + 31) / 32 * 32), plane: uint32(plane)}
+			row: uint32((ins*taps + 31) / 32 * 32), plane: uint32(plane), fast: ins%32 == 0 && !oldConv}
+		if c.fast {
+			c.row = uint32(depth * taps * ins)
+		}
 		if err != nil {
 			return c
 		}
@@ -252,6 +262,23 @@ func (v *VAE) upload(c *vconv) error {
 		return err
 	}
 	outs, ins, taps, row := int(c.outs), int(c.ins), int(c.taps), int(c.row)
+	if c.fast {
+		half := make([]byte, 2*outs*row)
+		for o := 0; o < outs; o++ {
+			for i := 0; i < ins; i++ {
+				for d := 0; d < c.depth; d++ {
+					for tap := 0; tap < taps; tap++ {
+						h := floatToHalf(w[((o*ins+i)*c.depth+d)*taps+tap])
+						at := o*row + (d*taps+tap)*ins + i
+						half[2*at] = byte(h)
+						half[2*at+1] = byte(h >> 8)
+					}
+				}
+			}
+		}
+		c.w[0], err = v.k.AddWeights(half)
+		return err
+	}
 	for d := 0; d < c.depth; d++ {
 		half := make([]byte, 2*outs*row)
 		for o := 0; o < outs; o++ {
@@ -308,6 +335,15 @@ func (v *VAE) conv2d(r *vk.Recorder, c *vconv, w int, h, wd, x, y, residual, bia
 	if down {
 		dn = 1
 	}
+	if c.fast {
+		if w != 0 || c.depth != 1 {
+			panic("wan: a fast convolution is run whole")
+		}
+		v.k.WanConv(r, c.w[0], vk.K2WanConv{Outputs: c.outs, Inputs: c.ins, H: h, W: wd, Taps: c.taps, Depth: 1, KStride: c.row,
+			X0: x, Y: y, Bias: bias, Residual: residual, Up: u, Down: dn})
+		v.timeline.Stamp(r, fmt.Sprintf("conv %d>%d %dx%d", c.ins, c.outs, h, wd))
+		return
+	}
 	v.k.Conv(r, c.w[w], vk.K2Conv{Outputs: c.outs, Inputs: c.ins, H: h, W: wd, Taps: c.taps, KStride: c.row,
 		X: x, Y: y, Bias: bias, Residual: residual, Up: u, Down: dn})
 	v.timeline.Stamp(r, fmt.Sprintf("conv %d>%d %dx%d", c.ins, c.outs, h, wd))
@@ -327,6 +363,12 @@ func (v *VAE) causal(r *vk.Recorder, c *vconv, h, w, in, out, skip uint32) {
 	v.k.SideToSide(r, c.side, 0, c.side, n, n)
 	v.k.ToSide(r, c.side, n, in, n)
 	v.timeline.Stamp(r, "history copies")
+	if c.fast {
+		v.k.WanConv(r, c.w[0], vk.K2WanConv{Outputs: c.outs, Inputs: c.ins, H: h, W: w, Taps: c.taps, Depth: 3, KStride: c.row,
+			X0: v.stage[0], X1: v.stage[1], X2: in, Y: out, Bias: c.bias, Residual: skip})
+		v.timeline.Stamp(r, fmt.Sprintf("conv %d>%d %dx%d", c.ins, c.outs, h, w))
+		return
+	}
 	v.conv2d(r, c, 0, h, w, v.stage[0], out, skip, vk.K2None, false, false)
 	v.conv2d(r, c, 1, h, w, v.stage[1], out, out, vk.K2None, false, false)
 	v.conv2d(r, c, 2, h, w, in, out, out, c.bias, false, false)
