@@ -283,12 +283,13 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 	v.Trim()
 	tick("vae open, y")
 
-	// The VAE works beside the DiT between windows: its arena and its
-	// histories (3.7 GB for the decoder at 640 × 640) come out of what the
-	// DiT leaves free, or the card is oversubscribed, the driver pages, and
-	// a decode submission runs past the ring's timeout.
-	reserve := ditReserve + v.Peak()
-	need := reserve + arenaBytes(plane/4, LightRank, true) + loraBytes(LightRank) + talkCardSlack
+	// The DiT and VAE alternate. Keep their weights, but only one set
+	// of working buffers. Count only the DiT arena as reusable space:
+	// the attention scratch buffer is additional headroom at decode.
+	arena := arenaBytes(plane/4, LightRank, true)
+	peak := v.Peak()
+	reserve := ditReserve + max(peak, arena) - arena
+	need := reserve + arena + loraBytes(LightRank) + talkCardSlack
 	if free := settledFree(p.d, need); free != 0 && need > free {
 		return fmt.Errorf("wan: %d × %d in windows of %d frames wants %d MB of the card beside the talking DiT, %d MB are free",
 			r.Width, r.Height, r.Window, need>>20, free>>20)
@@ -312,8 +313,14 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 	if err != nil {
 		return err
 	}
-	if err := m.SetText(conds[0]); err != nil {
-		return err
+	// A trim releases memory asynchronously. Never start the next
+	// allocation if the driver has not returned the previous one.
+	room := func(stage string, bytes uint64) error {
+		want := bytes + ditReserve
+		if free := settledFree(p.d, want); free != 0 && free < want {
+			return fmt.Errorf("wan: %s needs %d MiB free, have %d MiB", stage, want>>20, free>>20)
+		}
+		return nil
 	}
 	tick("load")
 	if p.talkTimes != nil {
@@ -346,6 +353,9 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 				copy(motion[c*h*w:(c+1)*h*w], y[c*plane:c*plane+h*w])
 			}
 		} else {
+			if err := room("motion", peak); err != nil {
+				return err
+			}
 			if motion, err = v.Encode(cond, r.Height, r.Width); err != nil {
 				return err
 			}
@@ -353,6 +363,13 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 			v.Trim()
 			latentIn(motion)
 			tick("motion encode")
+		}
+		if err := room("DiT", arena+uint64(m.k.KVBytes())); err != nil {
+			return err
+		}
+		// Trim discards the embedded prompt and the rotary table.
+		if err := m.SetText(conds[0]); err != nil {
+			return err
 		}
 		clear(in[16*plane:])
 		markKnown(in, 1, false, T, h, w)
@@ -393,6 +410,10 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 			put()
 		}
 		m.Audio = nil
+		m.Trim()
+		if err := room("VAE", peak); err != nil {
+			return err
+		}
 		if p.probe != nil {
 			p.probe(fmt.Sprintf("latent_w%d", wi), x)
 		}
