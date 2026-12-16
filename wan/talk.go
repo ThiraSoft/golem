@@ -39,6 +39,13 @@ const (
 	talkLUFS = -23
 )
 
+// RequestError is a request Talk refuses for what it asks, as opposed to a
+// failure of the files or the card.
+type RequestError struct{ Err error }
+
+func (e *RequestError) Error() string { return e.Err.Error() }
+func (e *RequestError) Unwrap() error { return e.Err }
+
 // TalkRequest is one talking video.
 type TalkRequest struct {
 	Image image.Image
@@ -177,7 +184,7 @@ func (p *Pipeline) Talk(r TalkRequest, frame func(*image.NRGBA) error, progress 
 		progress = func(string, int, int) {}
 	}
 	if err := p.resolveTalk(&r); err != nil {
-		return err
+		return &RequestError{err}
 	}
 	files := p.o.Talk
 	// The size was checked for an arena with room for a LoRA of LightRank.

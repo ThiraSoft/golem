@@ -10,9 +10,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"math"
@@ -240,7 +242,7 @@ func decodeVoice(b []byte) ([]float32, error) {
 }
 
 // make makes the video and returns the MP4 with the voice in it.
-func (v *talkMaker) make(r wan.TalkRequest, voiceFile []byte, progress func(string, int, int)) ([]byte, error) {
+func (v *talkMaker) make(ctx context.Context, r wan.TalkRequest, voiceFile []byte, progress func(string, int, int)) ([]byte, error) {
 	defer v.lock()()
 	dir, err := os.MkdirTemp("", "golem-talk-*")
 	if err != nil {
@@ -252,24 +254,39 @@ func (v *talkMaker) make(r wan.TalkRequest, voiceFile []byte, progress func(stri
 		return nil, err
 	}
 	var mp4 *wan.MP4
+	// The encoder is closed however this ends, a panic in Talk included:
+	// closing its input makes ffmpeg finish and be waited for.
+	closeMP4 := func() error {
+		if mp4 == nil {
+			return nil
+		}
+		m := mp4
+		mp4 = nil
+		return m.Close()
+	}
+	defer closeMP4()
+	var frames int
 	err = v.talk(r, func(fr *image.NRGBA) error {
+		// A client that has gone stops the render between frames.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if mp4 == nil {
 			var err error
 			if mp4, err = wan.NewMP4(silent, fr.Rect.Dx(), fr.Rect.Dy(), wan.TalkFPS); err != nil {
 				return err
 			}
 		}
+		frames++
 		return mp4.Write(fr)
 	}, progress)
-	if mp4 != nil {
-		if cerr := mp4.Close(); err == nil {
-			err = cerr
-		}
+	if cerr := closeMP4(); err == nil {
+		err = cerr
 	}
 	if err != nil {
 		return nil, err
 	}
-	if mp4 == nil {
+	if frames == 0 {
 		return nil, fmt.Errorf("talk made no frame")
 	}
 	out, err := exec.Command("ffmpeg", "-loglevel", "error", "-y", "-i", silent, "-i", voice,
@@ -317,8 +334,9 @@ func (s *Server) talks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Talk checks the request before it does anything else, so an error
-	// that comes before its first progress is the request's fault.
+	// Talk checks the request before it does anything else and reports what
+	// is wrong with it as a wan.RequestError; that, before the first progress,
+	// is a 400. Streaming headers wait for the first progress for that.
 	var started bool
 	var send func(kind string, body map[string]any)
 	var progress func(stage string, step, steps int)
@@ -349,11 +367,13 @@ func (s *Server) talks(w http.ResponseWriter, r *http.Request) {
 	} else {
 		progress = func(string, int, int) { started = true }
 	}
-	data, err := s.talker.make(tr, raw, progress)
+	data, err := s.talker.make(r.Context(), tr, raw, progress)
 	note()
 	switch {
-	case err != nil && !started:
+	case err != nil && !started && errors.As(err, new(*wan.RequestError)):
 		refuse(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+	case err != nil && !started:
+		refuse(w, http.StatusInternalServerError, "server_error", err.Error())
 	case err != nil && req.Stream:
 		send("error", map[string]any{"error": map[string]any{"type": "server_error", "message": err.Error()}})
 	case err != nil:

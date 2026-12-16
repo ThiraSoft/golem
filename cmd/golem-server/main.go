@@ -73,10 +73,10 @@ func main() {
 	}
 
 	if *model == "" && *sttDir == "" && *embedPath == "" && *krea2Dir == "" && *flux3Dir == "" && *layaDir == "" && *yue2Dir == "" && *wanDir == "" && *talkDir == "" {
-		fail(fmt.Errorf("no model: pass -model, -stt, -embed, -krea2, -flux3, -laya, -yue2 or -wan, or set GOLEM_MODEL, GOLEM_STT, GOLEM_EMBED, GOLEM_KREA2, GOLEM_FLUX3, GOLEM_LAYA, GOLEM_YUE2 or GOLEM_WAN"))
+		fail(fmt.Errorf("no model: pass -model, -stt, -embed, -krea2, -flux3, -laya, -yue2, -wan or -talk, or set GOLEM_MODEL, GOLEM_STT, GOLEM_EMBED, GOLEM_KREA2, GOLEM_FLUX3, GOLEM_LAYA, GOLEM_YUE2, GOLEM_WAN or GOLEM_TALK"))
 	}
 	if (*wanDir != "" || *talkDir != "") && (*model != "" || *krea2Dir != "" || *flux3Dir != "" || *yue2Dir != "") {
-		fail(fmt.Errorf("cannot combine -wan with -model, -krea2, -flux3 or -yue2 on the card"))
+		fail(fmt.Errorf("cannot combine -wan or -talk with -model, -krea2, -flux3 or -yue2 on the card"))
 	}
 	wanSource, talkSource = *wanDir, *talkDir
 	if *krea2Dir != "" && *flux3Dir != "" {
@@ -385,7 +385,12 @@ func serveWithoutConversation(dir, embedPath, krea2Dir string, krea2Keep bool, f
 			name = "wan"
 		}
 		carries = append(carries, "videos")
-		fmt.Fprintf(os.Stderr, "wan from %q, talk from %q, every network read when a video wants it\n", wanSource, talkSource)
+		if wanSource != "" {
+			fmt.Fprintf(os.Stderr, "wan from %s, every network read when a video wants it\n", wanSource)
+		}
+		if talkSource != "" {
+			fmt.Fprintf(os.Stderr, "talk from %s, every network read when a video wants it\n", talkSource)
+		}
 	}
 	server.name = name
 

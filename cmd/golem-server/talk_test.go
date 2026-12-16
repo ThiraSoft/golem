@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -144,7 +145,7 @@ func TestTalkRefusals(t *testing.T) {
 	called := false
 	s := &Server{talker: &talkMaker{talk: func(wan.TalkRequest, func(*image.NRGBA) error, func(string, int, int)) error {
 		called = true
-		return fmt.Errorf("wan: 4096 × 4096 is past 1280 × 720")
+		return &wan.RequestError{Err: fmt.Errorf("wan: 4096 × 4096 is past 1280 × 720")}
 	}}}
 	for name, body := range map[string]string{
 		"short voice": talkBody(t, testWAV(16000, 1, 0.05), ""),
@@ -162,5 +163,74 @@ func TestTalkRefusals(t *testing.T) {
 	}
 	if !called {
 		t.Error("Talk's own check of the size was never reached")
+	}
+}
+
+func TestTalkServerFailuresAre500(t *testing.T) {
+	post := func(s *Server, stream string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		body := strings.TrimSuffix(talkBody(t, testWAV(16000, 1, 1), ""), "}") + stream + "}"
+		s.talks(rec, httptest.NewRequest("POST", "/v1/videos/talk", strings.NewReader(body)))
+		return rec
+	}
+	// A failure in the middle of the render.
+	mid := &Server{talker: &talkMaker{talk: func(r wan.TalkRequest, frame func(*image.NRGBA) error, progress func(string, int, int)) error {
+		progress("window", 0, 1)
+		if err := frame(image.NewNRGBA(image.Rect(0, 0, 64, 64))); err != nil {
+			return err
+		}
+		return fmt.Errorf("the card is gone")
+	}}}
+	if rec := post(mid, ""); rec.Code != http.StatusInternalServerError {
+		t.Errorf("mid-render failure: %d, want 500", rec.Code)
+	}
+	// A failure of the server's own, before Talk ever reports.
+	good := t.TempDir()
+	t.Setenv("TMPDIR", "/nonexistent/dir")
+	called := false
+	pre := &Server{talker: &talkMaker{talk: func(wan.TalkRequest, func(*image.NRGBA) error, func(string, int, int)) error {
+		called = true
+		return nil
+	}}}
+	for _, stream := range []string{"", `,"stream":true`} {
+		if rec := post(pre, stream); rec.Code != http.StatusInternalServerError {
+			t.Errorf("setup failure%s: %d, want 500", stream, rec.Code)
+		}
+	}
+	// A failure of Talk before its first progress that is not the request's.
+	t.Setenv("TMPDIR", good)
+	files := &Server{talker: &talkMaker{talk: func(wan.TalkRequest, func(*image.NRGBA) error, func(string, int, int)) error {
+		return fmt.Errorf("wan: bad LoRA file")
+	}}}
+	if rec := post(files, ""); rec.Code != http.StatusInternalServerError {
+		t.Errorf("file failure: %d, want 500", rec.Code)
+	}
+	_ = called
+}
+
+func TestTalkStopsWhenTheClientGoes(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("no ffmpeg")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	sent := 0
+	s := &Server{talker: &talkMaker{talk: func(r wan.TalkRequest, frame func(*image.NRGBA) error, progress func(string, int, int)) error {
+		progress("window", 0, 1)
+		for i := 0; i < 100; i++ {
+			if i == 5 {
+				cancel()
+			}
+			if err := frame(image.NewNRGBA(image.Rect(0, 0, 64, 64))); err != nil {
+				return err
+			}
+			sent++
+		}
+		return nil
+	}}}
+	req := httptest.NewRequest("POST", "/v1/videos/talk", strings.NewReader(talkBody(t, testWAV(16000, 1, 1), ""))).WithContext(ctx)
+	rec := httptest.NewRecorder()
+	s.talks(rec, req)
+	if sent != 5 || rec.Code != http.StatusInternalServerError {
+		t.Fatalf("%d frames sent, status %d", sent, rec.Code)
 	}
 }
