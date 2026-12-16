@@ -37,10 +37,29 @@ type talkRequest struct {
 	NegativePrompt string  `json:"negative_prompt"`
 	Size           string  `json:"size"`
 	Seed           *int64  `json:"seed"`
+	Window         int     `json:"window"`
+	Motion         int     `json:"motion"`
+	Shift          float32 `json:"shift"`
 	Attention      string  `json:"attention"`
 	Steps          int     `json:"steps"`
 	AudioScale     float32 `json:"audio_scale"`
 	Stream         bool    `json:"stream"`
+}
+
+// talkOptions lets the client populate controls without loading a model.
+func talkOptions(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"required": []string{"image", "audio"},
+		"defaults": map[string]any{
+			"size":  fmt.Sprintf("%dx%d", wan.DefaultWidth, wan.DefaultHeight),
+			"steps": wan.DefaultTalkSteps, "window": wan.DefaultTalkWindow,
+			"motion": wan.DefaultTalkMotion, "shift": wan.DefaultTalkShift,
+			"attention": "auto", "stream": false, "audio_scale": 1,
+			"prompt": "", "seed": -1,
+		},
+		"attention": []string{"auto", "fp16", "fp8"}, "fps": wan.TalkFPS,
+		"size_multiple": 16, "max_pixels": 1280 * 720,
+	})
 }
 
 // talkFunc is wan.Pipeline.Talk, which tests replace.
@@ -116,7 +135,8 @@ func (req talkRequest) talkRequest() (wan.TalkRequest, []byte, error) {
 	if len(voice) < 1600 {
 		return r, nil, fmt.Errorf("the voice lasts %.2f s, a talking video wants 0.1 s at least", float64(len(voice))/16000)
 	}
-	r = wan.TalkRequest{Image: img, Voice: voice, Prompt: req.Prompt, Negative: req.NegativePrompt, Steps: req.Steps, Attention: req.Attention, AudioScale: req.AudioScale}
+	r = wan.TalkRequest{Image: img, Voice: voice, Prompt: req.Prompt, Negative: req.NegativePrompt,
+		Window: req.Window, Motion: req.Motion, Shift: req.Shift, Steps: req.Steps, Attention: req.Attention, AudioScale: req.AudioScale}
 	if req.Size != "" {
 		w, h, ok := strings.Cut(req.Size, "x")
 		wi, e1 := strconv.Atoi(w)

@@ -148,6 +148,7 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("POST /v1/videos/generations", s.videos)
 	}
 	if s.talker != nil {
+		mux.HandleFunc("GET /v1/videos/talk", talkOptions)
 		mux.HandleFunc("POST /v1/videos/talk", s.talks)
 	}
 	// Laya when there is one; the chat model otherwise.

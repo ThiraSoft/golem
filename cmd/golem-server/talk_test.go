@@ -237,3 +237,24 @@ func TestTalkStopsWhenTheClientGoes(t *testing.T) {
 		t.Fatalf("%d frames sent, status %d", sent, rec.Code)
 	}
 }
+
+func TestTalkOptions(t *testing.T) {
+	s := &Server{talker: &talkMaker{}}
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/v1/videos/talk", nil))
+	var opts struct{ Defaults talkRequest }
+	if err := json.Unmarshal(rec.Body.Bytes(), &opts); err != nil || rec.Code != 200 {
+		t.Fatal(rec.Code, err)
+	}
+	r := opts.Defaults
+	if r.Window != 81 || r.Motion != 9 || r.Steps != 4 || r.Shift != 11 || r.Attention != "auto" {
+		t.Fatal(r)
+	}
+	r.Image = pngBase64(t)
+	r.Audio = base64.StdEncoding.EncodeToString(testWAV(16000, 1, 1))
+	r.Window, r.Motion, r.Shift = 49, 5, 7
+	tr, _, err := r.talkRequest()
+	if err != nil || tr.Window != 49 || tr.Motion != 5 || tr.Shift != 7 {
+		t.Fatal(err, tr.Window, tr.Motion, tr.Shift)
+	}
+}
