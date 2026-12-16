@@ -1,0 +1,166 @@
+package main
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"image"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ThiraSoft/golem/wan"
+)
+
+// testWAV is a 16-bit PCM WAV of a sine, channels interleaved.
+func testWAV(rate, channels int, seconds float64) []byte {
+	n := int(float64(rate) * seconds)
+	var data bytes.Buffer
+	for i := 0; i < n; i++ {
+		v := int16(8000 * math.Sin(2*math.Pi*440*float64(i)/float64(rate)))
+		for c := 0; c < channels; c++ {
+			binary.Write(&data, binary.LittleEndian, v)
+		}
+	}
+	var b bytes.Buffer
+	b.WriteString("RIFF")
+	binary.Write(&b, binary.LittleEndian, uint32(36+data.Len()))
+	b.WriteString("WAVEfmt ")
+	binary.Write(&b, binary.LittleEndian, uint32(16))
+	binary.Write(&b, binary.LittleEndian, uint16(1))
+	binary.Write(&b, binary.LittleEndian, uint16(channels))
+	binary.Write(&b, binary.LittleEndian, uint32(rate))
+	binary.Write(&b, binary.LittleEndian, uint32(rate*channels*2))
+	binary.Write(&b, binary.LittleEndian, uint16(channels*2))
+	binary.Write(&b, binary.LittleEndian, uint16(16))
+	b.WriteString("data")
+	binary.Write(&b, binary.LittleEndian, uint32(data.Len()))
+	b.Write(data.Bytes())
+	return b.Bytes()
+}
+
+func TestTalkRequestResamplesTheVoice(t *testing.T) {
+	voice, err := decodeVoice(testWAV(24000, 2, 1.5))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(voice) != 24000 {
+		t.Fatalf("%d samples, want 24000 (1.5 s at 16 kHz)", len(voice))
+	}
+	// The tone is still there: a 440 Hz sine at 16 kHz crosses zero about
+	// 880 times a second.
+	cross := 0
+	for i := 1; i < len(voice); i++ {
+		if (voice[i-1] < 0) != (voice[i] < 0) {
+			cross++
+		}
+	}
+	if want := 1320; cross < want-20 || cross > want+20 {
+		t.Fatalf("%d zero crossings, want about %d", cross, want)
+	}
+	if _, err := decodeVoice([]byte("not a wav")); err == nil {
+		t.Fatal("garbage went through")
+	}
+}
+
+func talkBody(t *testing.T, audio []byte, extra string) string {
+	t.Helper()
+	return fmt.Sprintf(`{"image":%q,"audio":%q,"prompt":"she speaks"%s}`, pngBase64(t), base64.StdEncoding.EncodeToString(audio), extra)
+}
+
+func TestTalkStreamsFramesToTheEncoder(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("no ffmpeg")
+	}
+	const frames, window = 1125, 81
+	var made, freed atomic.Int64
+	var peak int64
+	var got int
+	fake := func(r wan.TalkRequest, frame func(*image.NRGBA) error, progress func(string, int, int)) error {
+		got = len(r.Voice)
+		progress("audio", 0, 1)
+		for i := 0; i < frames; i++ {
+			f := image.NewNRGBA(image.Rect(0, 0, 64, 64))
+			made.Add(1)
+			runtime.SetFinalizer(f, func(*image.NRGBA) { freed.Add(1) })
+			if err := frame(f); err != nil {
+				return err
+			}
+			if i%50 == 49 {
+				runtime.GC()
+				time.Sleep(5 * time.Millisecond)
+				peak = max(peak, made.Load()-freed.Load())
+			}
+		}
+		return nil
+	}
+	s := &Server{talker: &talkMaker{talk: fake}}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/v1/videos/talk", strings.NewReader(talkBody(t, testWAV(22050, 1, 45), `,"size":"64x64"`)))
+	s.talks(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("%d: %s", rec.Code, rec.Body)
+	}
+	if got != 45*16000 {
+		t.Fatalf("Talk got %d samples of voice", got)
+	}
+	if peak > window {
+		t.Fatalf("%d frames alive at once, a window is %d", peak, window)
+	}
+	var ans struct {
+		MP4    string `json:"b64_mp4"`
+		Frames int    `json:"frames"`
+		FPS    int    `json:"fps"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &ans); err != nil {
+		t.Fatal(err)
+	}
+	mp4, err := base64.StdEncoding.DecodeString(ans.MP4)
+	if err != nil || len(mp4) < 8 || string(mp4[4:8]) != "ftyp" {
+		t.Fatalf("not an MP4 (%v)", err)
+	}
+	if ans.Frames != frames || ans.FPS != 25 {
+		t.Fatalf("frames %d at %d i/s", ans.Frames, ans.FPS)
+	}
+	if _, err := exec.LookPath("ffprobe"); err == nil {
+		cmd := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", "-")
+		cmd.Stdin = bytes.NewReader(mp4)
+		out, _ := cmd.Output()
+		if !strings.Contains(string(out), "audio") || !strings.Contains(string(out), "video") {
+			t.Fatalf("streams %q, want video and audio", out)
+		}
+	}
+}
+
+func TestTalkRefusals(t *testing.T) {
+	called := false
+	s := &Server{talker: &talkMaker{talk: func(wan.TalkRequest, func(*image.NRGBA) error, func(string, int, int)) error {
+		called = true
+		return fmt.Errorf("wan: 4096 × 4096 is past 1280 × 720")
+	}}}
+	for name, body := range map[string]string{
+		"short voice": talkBody(t, testWAV(16000, 1, 0.05), ""),
+		"no image":    `{"audio":"AAAA"}`,
+		"bad size":    talkBody(t, testWAV(16000, 1, 1), `,"size":"big"`),
+		"too large":   talkBody(t, testWAV(16000, 1, 1), `,"size":"4096x4096"`),
+	} {
+		for _, stream := range []string{"", `,"stream":true`} {
+			rec := httptest.NewRecorder()
+			s.talks(rec, httptest.NewRequest("POST", "/v1/videos/talk", strings.NewReader(strings.TrimSuffix(body, "}")+stream+"}")))
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("%s%s: %d, want 400: %s", name, stream, rec.Code, rec.Body)
+			}
+		}
+	}
+	if !called {
+		t.Error("Talk's own check of the size was never reached")
+	}
+}
