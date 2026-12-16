@@ -64,6 +64,12 @@ type Request struct {
 	// (more are cut to that). The model sees them as known and goes on
 	// moving the way they move; the answer begins with them, remade.
 	Context []image.Image
+	// End, when set, is the frame the video ends on, known to the model
+	// like the start image, the way ComfyUI's WanFirstLastFrameToVideo
+	// gives it: the last frame of the frames encoded, and the last of the
+	// mask's four in the last latent frame. A clip that leaves a pose and
+	// comes back to it. Not with SVI.
+	End image.Image
 	// HoldColour pulls every frame's brightness, contrast and colour that
 	// part of the way, from 0 to 1, towards those of Reference (colour.go),
 	// against the drift a clip has and a clip going on from another adds
@@ -288,6 +294,10 @@ func (p *Pipeline) Resolve(r *Request) error {
 		return fmt.Errorf("wan: no start image")
 	case r.SVI && len(r.Context) > 0:
 		return fmt.Errorf("wan: SVI goes on from a latent, not from frames")
+	case r.End != nil && (r.SVI || r.Motion != nil):
+		return fmt.Errorf("wan: an end frame is not for SVI")
+	case r.End != nil && r.Frames < 5:
+		return fmt.Errorf("wan: an end frame wants 5 frames or more, not %d", r.Frames)
 	case r.SVI && (p.o.SVIHigh == "" || p.o.SVILow == ""):
 		return fmt.Errorf("wan: SVI's LoRAs are not there")
 	case r.Motion != nil && (r.Motion.H != r.Height/8 || r.Motion.W != r.Width/8):
@@ -632,34 +642,27 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 		sviCond(cond, anchor, motion, r.MotionLatents, T, h, w)
 	} else {
 		shape := [3]int{r.Height, r.Width, r.Frames}
+		var end []float32
+		if r.End != nil {
+			end = StartFrame(r.End, r.Width, r.Height)
+		}
 		img := p.lastCondition
-		if len(known) != 1 || shape != p.lastShape || !slices.Equal(known[0], p.lastStart) {
-			grey := make([]float32, len(known[0]))
-			for i := range grey {
-				grey[i] = 0.5
-			}
-			frames := make([][]float32, r.Frames)
-			copy(frames, known)
-			for i := len(known); i < r.Frames; i++ {
-				frames[i] = grey
-			}
-			img, err = v.Encode(frames, r.Height, r.Width)
+		// Only a start image alone is kept for the next clip: with an end
+		// frame the condition is another.
+		cacheable := len(known) == 1 && end == nil
+		if !cacheable || shape != p.lastShape || !slices.Equal(known[0], p.lastStart) {
+			img, err = v.Encode(conditionFrames(known, end, r.Frames), r.Height, r.Width)
 			if err != nil {
 				return tm, err
 			}
 			latentIn(img)
-			if len(known) == 1 {
+			if cacheable {
 				p.lastStart, p.lastCondition, p.lastShape = slices.Clone(known[0]), img, shape
+			} else {
+				p.lastStart = nil
 			}
 		}
-		// The mask: the latent frames the known frames fill are known
-		// (WanImageToVideo's ((frames - 1) // 4) + 1 of them).
-		knownT := (len(known)-1)/4 + 1
-		for c := 0; c < 4; c++ {
-			for i := 0; i < knownT*h*w; i++ {
-				cond[(16+c)*plane+i] = 1
-			}
-		}
+		markKnown(cond, len(known), end != nil, T, h, w)
 		copy(cond[20*plane:], img)
 		if len(r.Context) == 0 {
 			// Latent frame 0 of each channel.

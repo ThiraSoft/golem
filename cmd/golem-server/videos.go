@@ -39,6 +39,8 @@ type videoRequest struct {
 	// Context is the frames to go on from (base64 pictures), the last of a
 	// video this one continues; Image is then not needed.
 	Context []string `json:"context"`
+	// End (base64) is the frame the video ends on (wan.Request.End).
+	End string `json:"end"`
 	// HoldColour, from 0 to 1, pulls every frame's levels towards those of
 	// Reference (base64), or of the first frame when there is none.
 	HoldColour float32 `json:"hold_colour"`
@@ -110,6 +112,13 @@ func (req videoRequest) wanRequest() (wan.Request, int, error) {
 		r.Light = [2]float32{req.Light[0], req.Light[1]}
 	default:
 		return r, 0, fmt.Errorf("light is two strengths, high and low")
+	}
+	if req.End != "" {
+		img, err := decodeImageBase64(req.End)
+		if err != nil {
+			return r, 0, fmt.Errorf("end: %w", err)
+		}
+		r.End = img
 	}
 	if req.Reference != "" {
 		img, err := decodeImageBase64(req.Reference)

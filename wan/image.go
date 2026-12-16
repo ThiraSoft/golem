@@ -25,3 +25,43 @@ func Frame(rgb []float32, width, height int) *image.NRGBA {
 	}
 	return img
 }
+
+// conditionFrames is the video WanImageToVideo encodes as the condition: the
+// known frames first, grey (0.5) after them, and with an end frame,
+// WanFirstLastFrameToVideo's way, that frame last.
+func conditionFrames(known [][]float32, end []float32, frames int) [][]float32 {
+	grey := make([]float32, len(known[0]))
+	for i := range grey {
+		grey[i] = 0.5
+	}
+	out := make([][]float32, frames)
+	copy(out, known)
+	for i := len(known); i < frames; i++ {
+		out[i] = grey
+	}
+	if end != nil {
+		out[frames-1] = end
+	}
+	return out
+}
+
+// markKnown sets the condition's mask (channels 16 to 19, a latent frame's
+// four frames each) to 1 where the frames are known. ComfyUI marks frames 0
+// to known + 3, which with 1 + 4k known frames is the k + 1 first latent
+// frames whole; an end frame is mask frame 4T - 1 alone, the last of the
+// four of the last latent frame.
+func markKnown(cond []float32, known int, end bool, T, h, w int) {
+	plane := T * h * w
+	knownT := (known-1)/4 + 1
+	for c := 0; c < 4; c++ {
+		for i := 0; i < knownT*h*w; i++ {
+			cond[(16+c)*plane+i] = 1
+		}
+	}
+	if end {
+		last := (16+3)*plane + (T-1)*h*w
+		for i := 0; i < h*w; i++ {
+			cond[last+i] = 1
+		}
+	}
+}
