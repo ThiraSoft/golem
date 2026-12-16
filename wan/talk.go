@@ -31,7 +31,7 @@ import (
 const (
 	DefaultTalkWindow = 81
 	DefaultTalkMotion = 9
-	DefaultTalkSteps  = 6
+	DefaultTalkSteps  = 4
 	DefaultTalkShift  = 11.0
 	// TalkFPS is the frame rate of the video and of the audio features.
 	TalkFPS = 25

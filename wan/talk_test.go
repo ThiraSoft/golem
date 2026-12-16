@@ -130,7 +130,7 @@ func TestTalkRefusesTooLarge(t *testing.T) {
 	}
 	// The defaults, 640 × 640 in windows of 81, fit.
 	d := TalkRequest{Image: img, Voice: voice}
-	if err := p.resolveTalk(&d); err != nil || d.Width != 640 || d.Window != 81 || d.Motion != 9 || d.Steps != 6 || d.Shift != 11 {
+	if err := p.resolveTalk(&d); err != nil || d.Width != 640 || d.Window != 81 || d.Motion != 9 || d.Steps != 4 || d.Shift != 11 {
 		t.Fatalf("the defaults resolve to %+v: %v", d, err)
 	}
 	t.Logf("a talking DiT holds %d tokens (Wan's %d); 640 × 640 × 81 takes %d", TalkMaxTokens(LightRank), MaxTokens(LightRank), 21*40*40)
