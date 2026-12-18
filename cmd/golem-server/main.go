@@ -445,6 +445,9 @@ func openLaya(dir string, vulkan bool) *laya.Model {
 func openKrea2(dir string, keep bool) *krea2.Pipeline {
 	o := krea2.ComfyUI(dir)
 	o.Keep = keep
+	if keep {
+		go prefetchDiT(o.DiT)
+	}
 	p, err := krea2.Open(o)
 	if err != nil {
 		fail(fmt.Errorf("krea2: %w", err))
@@ -462,6 +465,9 @@ func openKrea2(dir string, keep bool) *krea2.Pipeline {
 func openFlux3(dir string, keep bool) *flux3.Pipeline {
 	o := flux3.ComfyUI(dir)
 	o.Keep = keep
+	if keep {
+		go prefetchDiT(o.DiT)
+	}
 	p, err := flux3.Open(o)
 	if err != nil {
 		fail(fmt.Errorf("flux3: %w", err))
