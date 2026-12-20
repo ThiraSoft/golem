@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -199,5 +200,31 @@ func TestListenState(t *testing.T) {
 		if resp.StatusCode != want {
 			t.Errorf("%s: %d", path, resp.StatusCode)
 		}
+	}
+}
+
+// A piece the child takes long to read does not count as silence: the idle
+// clock stops while it is written.
+func TestListenIdleDoesNotCountASlowWrite(t *testing.T) {
+	l := &Listen{idle: 100 * time.Millisecond}
+	pr, pw := io.Pipe()
+	s := &listenSession{id: "s", pw: pw, more: make(chan struct{})}
+	s.timer = time.AfterFunc(l.idle, s.finish)
+	l.sess = s
+	go func() {
+		time.Sleep(300 * time.Millisecond) // the child is busy with what came before
+		io.Copy(io.Discard, pr)
+	}()
+	mux := http.NewServeMux()
+	l.Mount(mux)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/studio/api/listen/s/audio", strings.NewReader("abcd")))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("slow piece: %d %s", rec.Code, rec.Body)
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/studio/api/listen/s/audio", strings.NewReader("efgh")))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("the next piece, right after: %d %s (the session was ended during the slow write)", rec.Code, rec.Body)
 	}
 }

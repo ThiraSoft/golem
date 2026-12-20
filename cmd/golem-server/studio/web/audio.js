@@ -49,6 +49,19 @@ export async function clipFrom(blob) {
   return { seconds: mono.length / RATE, dataURL: url };
 }
 
+// pieces joins runs of samples and cuts them into pieces of at most n: a
+// backlog (what was said while a model loaded) must not go as one post the
+// bridge would refuse.
+export function pieces(runs, n) {
+  const total = runs.reduce((a, r) => a + r.length, 0);
+  const all = new Float32Array(total);
+  let o = 0;
+  for (const r of runs) { all.set(r, o); o += r.length; }
+  const out = [];
+  for (let i = 0; i < total; i += n) out.push(all.subarray(i, Math.min(i + n, total)));
+  return out;
+}
+
 // Player schedules PCM pieces back to back as they arrive.
 export class Player {
   constructor() { this.ctx = new AudioContext(); this.at = 0; this.carry = null; }
@@ -66,5 +79,7 @@ export class Player {
     src.start(this.at);
     this.at += buf.duration;
   }
-  close() { this.ctx.close(); }
+  // remaining is how long what is scheduled still plays, in seconds.
+  remaining() { return Math.max(0, this.at - this.ctx.currentTime); }
+  close() { if (this.ctx.state !== "closed") this.ctx.close(); }
 }

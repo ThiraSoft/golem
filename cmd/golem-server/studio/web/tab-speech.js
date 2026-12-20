@@ -91,7 +91,10 @@ function mount(work) {
   });
 
   let abort = null;
-  stop.addEventListener("click", () => abort && abort.abort());
+  let player = null;
+  // Stop ends the request and silences what was already scheduled: the
+  // model runs ahead of the voice, by seconds.
+  stop.addEventListener("click", () => { if (abort) abort.abort(); if (player) player.close(); });
 
   speak.addEventListener("click", async () => {
     const input = text.value.trim();
@@ -108,7 +111,8 @@ function mount(work) {
     abort = new AbortController();
     speak.disabled = true; stop.hidden = false;
     out.replaceChildren(el("p", { class: "empty" }, `Waiting for ${entry.name}…`));
-    const player = new Player();
+    player = new Player();
+    const mine = player;
     const chunks = [];
     let bytes = 0;
     const start = performance.now();
@@ -127,7 +131,7 @@ function mount(work) {
         if (!first) { first = performance.now(); out.replaceChildren(el("p", { class: "empty" }, "Speaking…")); }
         chunks.push(value);
         bytes += value.length;
-        player.push(value);
+        mine.push(value);
       }
       const end = performance.now();
       const audio = bytes / 2 / RATE;
@@ -146,7 +150,8 @@ function mount(work) {
     } catch (err) {
       out.replaceChildren(el("p", { class: "error" }, err.name === "AbortError" ? "Stopped." : err.message));
     }
-    setTimeout(() => player.close(), 60000);
+    // The context goes once what is scheduled has played.
+    setTimeout(() => mine.close(), mine.remaining() * 1000 + 1000);
     speak.disabled = false; stop.hidden = true; abort = null;
   });
 

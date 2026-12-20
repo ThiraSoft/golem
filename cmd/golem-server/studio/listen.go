@@ -199,8 +199,12 @@ func (l *Listen) audio(w http.ResponseWriter, req *http.Request) {
 		refuse(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// The idle clock stops while the piece is written: a child still
+	// working through what came before is not silence.
+	s.timer.Stop()
+	_, err = s.pw.Write(b)
 	s.timer.Reset(l.idle)
-	if _, err := s.pw.Write(b); err != nil {
+	if err != nil {
 		refuse(w, http.StatusGone, "the transcription has ended")
 		return
 	}

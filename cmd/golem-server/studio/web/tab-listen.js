@@ -1,5 +1,5 @@
 import { registerTab, chosenModel, api, downloadBlob, el } from "./studio.js";
-import { RATE, toInt16 } from "./audio.js";
+import { RATE, toInt16, pieces } from "./audio.js";
 
 // The microphone goes to the studio in pieces of 200 ms: a browser cannot
 // stream a request body over HTTP/1.1, so the studio holds the one stream
@@ -99,14 +99,15 @@ function mount(work) {
     let chain = Promise.resolve();
     s.flush = () => {
       if (!s.pending.length) return chain;
-      const n = s.pending.reduce((a, f) => a + f.length, 0);
-      const all = new Float32Array(n);
-      let o = 0;
-      for (const f of s.pending) { all.set(f, o); o += f.length; }
+      // A second at most a post: the backlog of a model change goes in
+      // several, one after the other.
+      for (const piece of pieces(s.pending, RATE)) {
+        const pcm = toInt16(piece);
+        s.sent += pcm.length;
+        chain = chain.then(() => send(s, pcm));
+      }
       s.pending = [];
-      const pcm = toInt16(all);
-      s.sent += pcm.length;
-      chain = chain.then(() => send(s, pcm)).catch((err) => finish(err.message));
+      chain = chain.catch((err) => finish(err.message));
       return chain;
     };
     s.timer = setInterval(() => {
