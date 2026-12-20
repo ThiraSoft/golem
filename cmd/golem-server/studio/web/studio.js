@@ -10,7 +10,7 @@ const families = [
 
 const state = {
   entries: [], downloadsAllowed: false, root: "",
-  child: { state: "stopped" }, downloads: {}, family: null, tabs: {},
+  child: { state: "stopped" }, busy: { why: "" }, downloads: {}, family: null, tabs: {},
   chosen: JSON.parse(localStorage.getItem("golem.chosen") || "{}"),
 };
 const listeners = {};
@@ -225,11 +225,38 @@ function renderCard() {
   }
 }
 
+// renderBusy shows a change of model waiting for the child to end work no
+// request holds, such as a song, and offers to give that work up.
+function renderBusy() {
+  const b = state.busy, p = $("busy");
+  p.hidden = !b.why;
+  if (!b.why) { p.replaceChildren(); return; }
+  let text, act;
+  if (/running/.test(b.why)) {
+    text = ["Waiting for ", el("strong", {}, nameOf(b.id)), /^1 /.test(b.why) ? " to finish a song." : ` to finish its songs (${b.why}).`];
+    act = "Cancel it";
+  } else if (/not fetched/.test(b.why)) {
+    text = [/^1 /.test(b.why) ? "A finished song has not been fetched." : `Finished songs have not been fetched (${b.why}).`];
+    act = "Drop it";
+  } else {
+    text = ["Waiting for ", el("strong", {}, nameOf(b.id)), `: ${b.why}.`];
+    act = "Cancel it";
+  }
+  const btn = el("button", { class: "quiet" }, act);
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    try { await api("/studio/api/busy/cancel", { body: {} }); }
+    catch (err) { p.append(el("span", { class: "error" }, ` ${err.message}`)); btn.disabled = false; }
+  });
+  p.replaceChildren(...text, " ", btn);
+}
+
 function listen() {
   const es = new EventSource("/studio/api/events");
   es.onmessage = (m) => {
     const ev = JSON.parse(m.data);
     if (ev.kind === "child") { state.child = ev.data; renderCard(); renderFamilies(); renderShelf(); }
+    if (ev.kind === "busy") { state.busy = ev.data; renderBusy(); }
     if (ev.kind === "download") { state.downloads[ev.data.id] = ev.data; renderShelf(); }
     if (ev.kind === "catalog") loadCatalog();
     for (const fn of listeners[ev.kind] || []) fn(ev.data);

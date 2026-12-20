@@ -31,6 +31,9 @@ a { color: var(--seam); }
 }
 .card { margin: 0 0 0 auto; color: var(--dim); text-align: right; }
 .card strong { color: var(--mist); font-weight: 600; }
+.busy { margin: 0; color: var(--dim); }
+.busy strong { color: var(--mist); font-weight: 600; }
+.busy button { margin-left: .4rem; }
 
 /* The seam: lit while a model holds the card, pulsing while one loads. */
 .seam { height: 3px; background: var(--stone); }
