@@ -54,6 +54,16 @@ func (l *Listen) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("POST /studio/api/listen/{id}/audio", l.audio)
 	mux.HandleFunc("GET /studio/api/listen/{id}/events", l.events)
 	mux.HandleFunc("POST /studio/api/listen/{id}/end", l.end)
+	mux.HandleFunc("GET /studio/api/listen/{id}", l.state)
+}
+
+// state says whether a session still runs, for a page coming back to one.
+func (l *Listen) state(w http.ResponseWriter, req *http.Request) {
+	if l.session(req.PathValue("id")) == nil {
+		refuse(w, http.StatusNotFound, "no such transcription")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": req.PathValue("id"), "running": true})
 }
 
 var liveClient = &http.Client{}

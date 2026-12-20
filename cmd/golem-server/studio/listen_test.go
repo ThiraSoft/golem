@@ -186,3 +186,18 @@ func TestSameSiteLetsAudioChunksThrough(t *testing.T) {
 		t.Fatalf("text/plain chunk: %d", rec.Code)
 	}
 }
+
+func TestListenState(t *testing.T) {
+	_, srv, _ := listenServer(t)
+	id := openSession(t, srv.URL)
+	for path, want := range map[string]int{id: 200, "nope": 404} {
+		resp, err := http.Get(srv.URL + "/studio/api/listen/" + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("%s: %d", path, resp.StatusCode)
+		}
+	}
+}

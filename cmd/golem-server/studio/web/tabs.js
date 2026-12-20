@@ -2,3 +2,4 @@
 import "./tab-chat.js";
 import "./tab-image.js";
 import "./tab-speech.js";
+import "./tab-listen.js";
