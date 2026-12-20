@@ -51,7 +51,9 @@ func newAPIFixture(t *testing.T, downloads bool) *apiFixture {
 func do(t *testing.T, h http.Handler, method, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(rec, req)
 	return rec
 }
 
@@ -127,5 +129,37 @@ func TestModelRoutesGoThroughRouter(t *testing.T) {
 	}
 	if rec := do(t, a.h, "GET", "/v1/models", ""); !strings.Contains(rec.Body.String(), `"loaded":true`) {
 		t.Fatalf("%s", rec.Body)
+	}
+}
+
+// A page of another site must not start downloads or swap models: a POST
+// from it carries its own Origin, or comes as text/plain to dodge the
+// preflight.
+func TestStudioAPIRefusesOtherOrigin(t *testing.T) {
+	a := newAPIFixture(t, true)
+	req := httptest.NewRequest("POST", "/studio/api/download", strings.NewReader(`{"id":"c"}`))
+	req.Host = "127.0.0.1:8080"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://evil.example")
+	rec := httptest.NewRecorder()
+	a.h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("other origin: %d", rec.Code)
+	}
+	req = httptest.NewRequest("POST", "/studio/api/stop", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "text/plain")
+	rec = httptest.NewRecorder()
+	a.h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("text/plain: %d", rec.Code)
+	}
+	req = httptest.NewRequest("POST", "/studio/api/stop", strings.NewReader(`{}`))
+	req.Host = "127.0.0.1:8080"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://127.0.0.1:8080")
+	rec = httptest.NewRecorder()
+	a.h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("same origin: %d %s", rec.Code, rec.Body)
 	}
 }

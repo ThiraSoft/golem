@@ -7,10 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -157,7 +160,32 @@ func Handler(cfg Config, c *Catalog, d *Downloads, s *Supervisor, r *Router, h *
 	for _, p := range []string{"/v1/", "/api/embed", "/api/embeddings", "/synth", "/job", "/health", "/props"} {
 		mux.Handle(p, r)
 	}
-	return mux
+	return sameSite(mux)
+}
+
+// sameSite keeps other sites' pages from acting on the studio: a change
+// (POST, DELETE) to /studio/api/ must come from this server's own page,
+// as JSON, which a cross-site form or a text/plain fetch cannot send
+// without a preflight this server never grants.
+func sameSite(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/studio/api/") && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if o := r.Header.Get("Origin"); o != "" {
+				u, err := url.Parse(o)
+				if err != nil || u.Host != r.Host {
+					refuse(w, http.StatusForbidden, "the studio's actions are taken from its own page")
+					return
+				}
+			}
+			if r.Method == http.MethodPost {
+				if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/json" {
+					refuse(w, http.StatusUnsupportedMediaType, "the studio's actions take JSON")
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Run serves models on demand from cfg.Root until SIGINT or SIGTERM, and

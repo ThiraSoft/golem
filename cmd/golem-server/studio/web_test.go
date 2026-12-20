@@ -32,6 +32,7 @@ func TestPageCallsOnlyExistingRoutes(t *testing.T) {
 			for _, method := range []string{"GET", "POST", "DELETE"} {
 				rec := httptest.NewRecorder()
 				req := httptest.NewRequest(method, path, strings.NewReader("{}"))
+				req.Header.Set("Content-Type", "application/json")
 				if method == "GET" && strings.HasSuffix(path, "/events") {
 					continue // a stream that does not end
 				}
