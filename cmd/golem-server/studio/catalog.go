@@ -1,0 +1,183 @@
+// Package studio is golem-server's -studio mode: a page from which every
+// model golem runs can be downloaded, loaded in a child golem-server and
+// tried. The parent never opens a model or a device; it owns the models
+// directory, the downloads and at most one child.
+package studio
+
+import (
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// Licence is what the user accepts by downloading an entry. Gated files
+// need the licence accepted on Hugging Face and HF_TOKEN set.
+type Licence struct {
+	Name  string `json:"name"`
+	URL   string `json:"url"`
+	Gated bool   `json:"gated"`
+}
+
+// File is one file of an entry, pinned to a commit so that its size and
+// hash stay true.
+type File struct {
+	URL    string `json:"url"`
+	Dest   string `json:"dest"` // relative to the models root
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+// Entry is a model the studio offers.
+type Entry struct {
+	ID      string  `json:"id"`
+	Family  string  `json:"family"`
+	Name    string  `json:"name"`
+	Notes   string  `json:"notes,omitempty"`
+	Licence Licence `json:"licence"`
+	CardGB  float64 `json:"card_gb"`
+	// Args are the child's flags: "{root}" becomes the models root and
+	// "{dest:<path>}" the root joined with path.
+	Args []string `json:"args"`
+	// Options are the parent's flags passed through: "context", "parallel".
+	Options []string `json:"options,omitempty"`
+	Files   []File   `json:"files"`
+}
+
+// Catalog is the list of entries.
+type Catalog struct {
+	Entries []Entry `json:"entries"`
+}
+
+// Overrides are the parent's flags a child may inherit. Zero means not given.
+type Overrides struct {
+	NoVulkan          bool
+	Context, Parallel int
+}
+
+// Families are the tabs of the page.
+var Families = []string{"chat", "image", "video", "talk", "music", "speech", "listen", "embed", "decide"}
+
+var (
+	pinnedURL = regexp.MustCompile(`^https://(huggingface\.co/[^/]+/[^/]+/resolve/[0-9a-f]{40}/|raw\.githubusercontent\.com/[^/]+/[^/]+/[0-9a-f]{40}/)[^?#]+$`)
+	sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+//go:embed catalog.json
+var catalogJSON []byte
+
+// Embedded is the catalogue built into the binary. An invalid one is a bug
+// the tests catch, so it panics.
+func Embedded() *Catalog {
+	c, err := Load(catalogJSON)
+	if err != nil {
+		panic(err)
+	}
+	return c
+}
+
+// Load parses and validates a catalogue.
+func Load(data []byte) (*Catalog, error) {
+	var c Catalog
+	if err := json.Unmarshal(data, &c); err != nil {
+		return nil, fmt.Errorf("studio catalogue: %w", err)
+	}
+	seen := map[string]bool{}
+	for _, e := range c.Entries {
+		if err := e.check(); err != nil {
+			return nil, fmt.Errorf("studio catalogue, entry %q: %w", e.ID, err)
+		}
+		if seen[e.ID] {
+			return nil, fmt.Errorf("studio catalogue, entry %q: listed twice", e.ID)
+		}
+		seen[e.ID] = true
+	}
+	return &c, nil
+}
+
+func (e Entry) check() error {
+	if e.ID == "" || e.Name == "" {
+		return fmt.Errorf("id and name are required")
+	}
+	known := false
+	for _, f := range Families {
+		known = known || f == e.Family
+	}
+	if !known {
+		return fmt.Errorf("family %q: one of %s", e.Family, strings.Join(Families, ", "))
+	}
+	if len(e.Args) == 0 {
+		return fmt.Errorf("no arguments for the child")
+	}
+	for _, o := range e.Options {
+		if o != "context" && o != "parallel" {
+			return fmt.Errorf("option %q: context or parallel", o)
+		}
+	}
+	if len(e.Files) == 0 {
+		return fmt.Errorf("no files")
+	}
+	for _, f := range e.Files {
+		if !SafeDest(f.Dest) {
+			return fmt.Errorf("dest %q: relative, inside the models root", f.Dest)
+		}
+		if !pinnedURL.MatchString(f.URL) {
+			return fmt.Errorf("%s: URL %q is not pinned to a commit", f.Dest, f.URL)
+		}
+		if f.Size <= 0 {
+			return fmt.Errorf("%s: size %d", f.Dest, f.Size)
+		}
+		if !sha256Hex.MatchString(f.SHA256) {
+			return fmt.Errorf("%s: sha256 %q is not 64 hex digits", f.Dest, f.SHA256)
+		}
+	}
+	return nil
+}
+
+// SafeDest says dest stays inside a root it is joined to.
+func SafeDest(dest string) bool {
+	if dest == "" || strings.Contains(dest, `\`) || path.IsAbs(dest) || filepath.IsAbs(dest) {
+		return false
+	}
+	clean := path.Clean(dest)
+	return clean == dest && clean != "." && clean != ".." && !strings.HasPrefix(clean, "../")
+}
+
+// Find returns the entry with id.
+func (c *Catalog) Find(id string) (Entry, bool) {
+	for _, e := range c.Entries {
+		if e.ID == id {
+			return e, true
+		}
+	}
+	return Entry{}, false
+}
+
+// Command is the child's arguments, without -addr.
+func (e Entry) Command(root string, o Overrides) []string {
+	var out []string
+	for _, a := range e.Args {
+		switch {
+		case a == "-vulkan" && o.NoVulkan:
+			continue
+		case a == "{root}":
+			a = root
+		case strings.HasPrefix(a, "{dest:") && strings.HasSuffix(a, "}"):
+			a = filepath.Join(root, filepath.FromSlash(a[len("{dest:"):len(a)-1]))
+		}
+		out = append(out, a)
+	}
+	for _, opt := range e.Options {
+		switch {
+		case opt == "context" && o.Context > 0:
+			out = append(out, "-context", strconv.Itoa(o.Context))
+		case opt == "parallel" && o.Parallel > 0:
+			out = append(out, "-parallel", strconv.Itoa(o.Parallel))
+		}
+	}
+	return out
+}
