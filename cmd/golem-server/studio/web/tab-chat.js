@@ -2,6 +2,7 @@ import { registerTab, withModel, chosenModel, api, sse, downloadBlob, el } from 
 
 const messages = [];
 let busy = false;
+let pending = null; // the picture of a turn taken back, sent with its retry
 
 function mount(work) {
   const log = el("div", { class: "chat" });
@@ -28,7 +29,9 @@ function mount(work) {
     const prompt = text.value.trim();
     if (!prompt || busy || !chosenModel("chat")) return;
     const file = sees() && picture.files[0];
-    const image = file ? await new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(file); }) : null;
+    const image = file ? await new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(file); })
+      : sees() ? pending : null;
+    pending = null;
     messages.push({ role: "user", text: prompt, image });
     const answer = { role: "assistant", text: "", reasoning: "" };
     messages.push(answer);
@@ -45,9 +48,13 @@ function mount(work) {
     let first = 0, tokens = 0;
     try {
       const resp = await api("/v1/chat/completions", { body });
+      let ended = false;
       for await (const { data } of sse(resp)) {
-        if (data === "[DONE]") break;
+        if (data === "[DONE]") { ended = true; break; }
         const chunk = JSON.parse(data);
+        // The server reports what fails after the answer began (a prompt
+        // longer than the context) as an event of the stream.
+        if (chunk.error) throw new Error(chunk.error.message);
         if (chunk.usage) tokens = chunk.usage.completion_tokens;
         const d = chunk.choices && chunk.choices[0] && chunk.choices[0].delta;
         if (!d) continue;
@@ -56,6 +63,7 @@ function mount(work) {
         answer.reasoning += d.reasoning_content || "";
         draw();
       }
+      if (!ended) throw new Error("The answer stopped before its end: the model may have stopped.");
       const end = performance.now();
       const rate = tokens > 1 && end > first ? (tokens - 1) / ((end - first) / 1000) : 0;
       figures.replaceChildren(
@@ -67,6 +75,7 @@ function mount(work) {
       if (!answer.text) {
         messages.splice(-2, 2);
         text.value = prompt;
+        pending = image;
       }
       figures.replaceChildren(el("span", { class: "error" }, err.message));
     }
