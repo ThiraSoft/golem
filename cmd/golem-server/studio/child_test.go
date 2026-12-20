@@ -98,14 +98,19 @@ func TestHelperChild(t *testing.T) {
 		}()
 	}
 	var busyMu sync.Mutex
+	var liveCancel context.CancelFunc
+	liveRunning := false
 	busyUntil := time.Now().Add(busyFor)
 	busy := func(w http.ResponseWriter) {
 		busyMu.Lock()
 		b := time.Now().Before(busyUntil)
+		live := liveRunning
 		busyMu.Unlock()
 		why := ""
 		if b {
 			why = "1 song running"
+		} else if live {
+			b, why = true, "transcribing"
 		}
 		fmt.Fprintf(w, `{"busy":%t,"why":%q}`, b, why)
 	}
@@ -120,8 +125,61 @@ func TestHelperChild(t *testing.T) {
 	mux.HandleFunc("POST /busy/cancel", func(w http.ResponseWriter, r *http.Request) {
 		busyMu.Lock()
 		busyUntil = time.Time{}
+		if liveCancel != nil {
+			liveCancel()
+		}
 		busyMu.Unlock()
 		busy(w)
+	})
+	// A live transcription: full duplex, a line per read of the body, busy
+	// ("transcribing") while it runs, ended by /busy/cancel.
+	mux.HandleFunc("POST /v1/audio/transcriptions/stream", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		busyMu.Lock()
+		liveCancel = cancel
+		liveRunning = true
+		busyMu.Unlock()
+		defer func() {
+			busyMu.Lock()
+			liveRunning = false
+			busyMu.Unlock()
+		}()
+		rc := http.NewResponseController(w)
+		rc.EnableFullDuplex()
+		w.Header().Set("X-Fake-Entry", entry)
+		w.WriteHeader(http.StatusOK)
+		rc.Flush()
+		read := make(chan []byte)
+		go func() {
+			defer close(read)
+			buf := make([]byte, 4096)
+			for {
+				n, err := r.Body.Read(buf)
+				if n > 0 {
+					read <- append([]byte(nil), buf[:n]...)
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+		total := 0
+		for {
+			select {
+			case b, ok := <-read:
+				if !ok {
+					fmt.Fprintf(w, "{\"final\":\"%d bytes\"}\n", total)
+					return
+				}
+				total += len(b)
+				fmt.Fprintf(w, "{\"text\":%q}\n", b)
+				rc.Flush()
+			case <-ctx.Done():
+				fmt.Fprintln(w, `{"error":"cancelled"}`)
+				return
+			}
+		}
 	})
 	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
 		ms, _ := strconv.Atoi(r.URL.Query().Get("ms"))

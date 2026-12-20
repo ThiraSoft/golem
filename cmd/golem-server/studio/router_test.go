@@ -671,3 +671,136 @@ func TestProbeBeforeLoadDoesNotFailChange(t *testing.T) {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
 }
+
+func TestFamilyOfSpeech(t *testing.T) {
+	for _, p := range []string{"/v1/audio/speech", "/v1/audio/voices"} {
+		if got := FamilyOf(p); got != "speech" {
+			t.Errorf("%s: %q", p, got)
+		}
+	}
+}
+
+// speechFixture has a listen entry l and two speech entries s1 and s2.
+func speechFixture(t *testing.T) *routerFixture {
+	t.Helper()
+	s := newFakeSupervisor(t)
+	l, s1, s2 := fakeEntry(t, "l"), fakeEntry(t, "s1"), fakeEntry(t, "s2")
+	l.Family, s1.Family, s2.Family = "listen", "speech", "speech"
+	for _, e := range []*Entry{&l, &s1, &s2} {
+		e.Files = []File{{Dest: "files/" + e.ID, Size: 1}}
+		writeSized(t, filepath.Join(s.root, e.Files[0].Dest), 1)
+	}
+	r := NewRouter(s.root, catalogOf(l, s1, s2), s, NewHub(), time.Minute)
+	r.busyEvery = 50 * time.Millisecond
+	return &routerFixture{r: r, s: s, a: l, b: s1, c: s2}
+}
+
+// A GET has no body: its model comes from the query string.
+func TestModelFromTheQuery(t *testing.T) {
+	f := speechFixture(t)
+	rec := httptest.NewRecorder()
+	f.r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/audio/voices?model=s2", nil))
+	if got := rec.Header().Get("X-Fake-Entry"); got != "s2" {
+		t.Fatalf("%d %s, served by %q", rec.Code, rec.Body, got)
+	}
+}
+
+// The live route's body is passed on as it comes: the child answers the
+// first piece before the client has sent the rest.
+func TestLiveStreamBodyNotBuffered(t *testing.T) {
+	f := speechFixture(t)
+	srv := httptest.NewServer(f.r)
+	defer srv.Close()
+	pr, pw := io.Pipe()
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/audio/transcriptions/stream?model=l", pr)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	got := make(chan *http.Response, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			got <- nil
+			return
+		}
+		got <- resp
+	}()
+	pw.Write([]byte("abcd"))
+	var resp *http.Response
+	select {
+	case resp = <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no answer while the body is still open: the router waits for it")
+	}
+	if resp == nil || resp.Header.Get("X-Fake-Entry") != "l" {
+		t.Fatalf("resp %v", resp)
+	}
+	defer resp.Body.Close()
+	r := bufio.NewReader(resp.Body)
+	if l, err := r.ReadString('\n'); err != nil || l != `{"text":"abcd"}`+"\n" {
+		t.Fatalf("%q %v", l, err)
+	}
+	pw.Write([]byte("ef"))
+	if l, _ := r.ReadString('\n'); l != `{"text":"ef"}`+"\n" {
+		t.Fatalf("%q", l)
+	}
+	pw.Close()
+	if l, _ := r.ReadString('\n'); l != `{"final":"6 bytes"}`+"\n" {
+		t.Fatalf("%q", l)
+	}
+}
+
+// A change waiting for a child busy with a live stream says so, and the
+// cancel ends the stream: in-flight work that lasts minutes is shown, not
+// waited on in silence.
+func TestBusyShownWhileLiveStreamInFlight(t *testing.T) {
+	f := speechFixture(t)
+	srv := httptest.NewServer(f.r)
+	defer srv.Close()
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/audio/transcriptions/stream?model=l", pr)
+	respc := make(chan *http.Response, 1)
+	go func() {
+		resp, _ := http.DefaultClient.Do(req)
+		respc <- resp
+	}()
+	pw.Write([]byte("x"))
+	resp := <-respc
+	if resp == nil {
+		t.Fatal("no stream")
+	}
+	defer resp.Body.Close()
+	r := bufio.NewReader(resp.Body)
+	r.ReadString('\n')
+
+	got := postAsync(srv.URL+"/v1/audio/speech", `{"model":"s1"}`)
+	st := waitWaiting(t, f.r)
+	if st.ID != "l" || st.Next != "s1" || st.Why != "transcribing" {
+		t.Fatalf("busy state %+v", st)
+	}
+	if err := f.r.CancelBusy(); err != nil {
+		t.Fatal(err)
+	}
+	if l, _ := r.ReadString('\n'); l != `{"error":"cancelled"}`+"\n" {
+		t.Fatalf("%q", l)
+	}
+	select {
+	case resp := <-got:
+		if resp == nil || resp.Header.Get("X-Fake-Entry") != "s1" {
+			t.Fatalf("s1: %v", resp)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the change still waits after the cancel")
+	}
+}
+
+func TestSpeechFieldsOnlyOnSpeech(t *testing.T) {
+	e := Entry{ID: "x", Family: "chat", Name: "x", Args: []string{"-model"}, Voices: []string{"a"},
+		Files: []File{{URL: "https://huggingface.co/a/b/resolve/0123456789012345678901234567890123456789/f", Dest: "f", Size: 1, SHA256: strings.Repeat("a", 64)}}}
+	if err := e.check(); err == nil || !strings.Contains(err.Error(), "speech") {
+		t.Errorf("err = %v", err)
+	}
+	e.Family = "speech"
+	if err := e.check(); err != nil {
+		t.Errorf("speech entry refused: %v", err)
+	}
+}

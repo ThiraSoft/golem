@@ -20,6 +20,10 @@ import (
 // maxBody is the most a request may carry: pictures and clips in base64.
 const maxBody = 256 << 20
 
+// liveRoute is live transcription: its body is the speaker's voice as it
+// comes, passed on as it comes rather than held until it ends.
+const liveRoute = "/v1/audio/transcriptions/stream"
+
 // ErrNotPresent is a request for an entry whose files are not on disk.
 type ErrNotPresent struct{ ID string }
 
@@ -52,8 +56,10 @@ func FamilyOf(path string) string {
 		return "video"
 	case "/v1/videos/talk":
 		return "talk"
-	case "/v1/audio/transcriptions", "/v1/audio/transcriptions/stream":
+	case "/v1/audio/transcriptions", liveRoute:
 		return "listen"
+	case "/v1/audio/speech", "/v1/audio/voices":
+		return "speech"
 	case "/v1/embeddings", "/api/embed", "/api/embeddings":
 		return "embed"
 	case "/v1/systemone":
@@ -176,6 +182,31 @@ func (r *Router) setBusy(st BusyState) {
 	r.mu.Unlock()
 	if changed && r.hub != nil {
 		r.hub.Publish(Event{Kind: "busy", Data: st})
+	}
+}
+
+// waitIdle waits for the requests in flight to end. While they run it asks
+// the child whether one of them is work that lasts (a live transcription, a
+// synthesis) and shows it as the busy state, so that the change waiting
+// behind it can be seen and the work ended, rather than waited on in
+// silence.
+func (r *Router) waitIdle(w *want) {
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), r.busyEvery)
+		err := r.sup.WaitIdle(ctx)
+		cancel()
+		if err == nil {
+			return
+		}
+		st := r.sup.State()
+		if st.State != "ready" || st.ID == w.entry.ID {
+			continue
+		}
+		if why := childBusy(st.Addr); why != "" {
+			r.setBusy(BusyState{ID: st.ID, Next: w.entry.ID, Why: why})
+		} else {
+			r.setBusy(BusyState{})
+		}
 	}
 }
 
@@ -341,6 +372,10 @@ func refuse(w http.ResponseWriter, status int, msg string) {
 }
 
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if req.URL.Path == liveRoute {
+		r.serveLive(w, req)
+		return
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, maxBody))
 	if err != nil {
 		var tooBig *http.MaxBytesError
@@ -367,7 +402,11 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.forward(w, req, addr, body, st.ID)
 		return
 	}
-	e, err := r.resolve(req.URL.Path, requestModel(req.Header.Get("Content-Type"), body))
+	model := req.URL.Query().Get("model")
+	if model == "" {
+		model = requestModel(req.Header.Get("Content-Type"), body)
+	}
+	e, err := r.resolve(req.URL.Path, model)
 	var wrong *ErrWrongFamily
 	if errors.As(err, &wrong) {
 		refuse(w, http.StatusBadRequest, err.Error())
@@ -388,15 +427,66 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.forward(w, req, addr, body, e.ID)
 }
 
+// serveLive passes a live transcription on: the model from the query
+// string, the body as it comes, the answer as it comes, both ways at once.
+func (r *Router) serveLive(w http.ResponseWriter, req *http.Request) {
+	e, err := r.resolve(req.URL.Path, req.URL.Query().Get("model"))
+	var wrong *ErrWrongFamily
+	if errors.As(err, &wrong) {
+		refuse(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		refuse(w, http.StatusNotFound, err.Error())
+		return
+	}
+	addr, release, status, err := r.ensure(req.Context(), e)
+	if err != nil {
+		if status != 0 {
+			refuse(w, status, err.Error())
+		}
+		return
+	}
+	defer release()
+	// HTTP/1: without it, the first byte of the answer would end reading
+	// the body.
+	_ = http.NewResponseController(w).EnableFullDuplex()
+	// The body goes through a pipe: once the child has answered, the client
+	// may still hold its body open, and the proxy closing the body itself
+	// would wait on a read only the client can end, holding the card. A
+	// pipe's reader closes at once; the copy ends at the client's next
+	// write or hang-up.
+	pr, pw := io.Pipe()
+	go func() {
+		_, err := io.Copy(pw, req.Body)
+		pw.CloseWithError(err)
+	}()
+	// The proxy closes the request's body when it is done: it must be the
+	// pipe's, not the client's.
+	out := req.WithContext(req.Context())
+	out.Body = pr
+	r.forwardStream(w, out, addr, pr, e.ID)
+	pr.Close()
+}
+
 // forward hands the request, its body held, to the child at addr.
 func (r *Router) forward(w http.ResponseWriter, req *http.Request, addr string, body []byte, id string) {
+	r.forwardStream(w, req, addr, bytes.NewReader(body), id)
+}
+
+// forwardStream hands the request to the child at addr with body, sent as
+// it is read; its length is known when body is a *bytes.Reader.
+func (r *Router) forwardStream(w http.ResponseWriter, req *http.Request, addr string, body io.Reader, id string) {
 	target := &url.URL{Scheme: "http", Host: addr}
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			pr.Out.Host = addr
-			pr.Out.Body = io.NopCloser(bytes.NewReader(body))
-			pr.Out.ContentLength = int64(len(body))
+			pr.Out.Body = io.NopCloser(body)
+			pr.Out.ContentLength = -1
+			if b, ok := body.(*bytes.Reader); ok {
+				pr.Out.ContentLength = int64(b.Len())
+			}
 		},
 		FlushInterval: -1,
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
@@ -513,7 +603,7 @@ func (r *Router) drive() {
 		w := r.queue[0]
 		r.mu.Unlock()
 
-		r.sup.WaitIdle(context.Background())
+		r.waitIdle(w)
 		free := r.waitBusy(w)
 		r.at("busy-waited")
 		// A probe may have reached the child meanwhile.

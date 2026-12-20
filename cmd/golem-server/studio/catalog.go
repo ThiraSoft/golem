@@ -46,6 +46,16 @@ type Entry struct {
 	// Options are the parent's flags passed through: "context", "parallel".
 	Options []string `json:"options,omitempty"`
 	Files   []File   `json:"files"`
+
+	// What the speech tab draws its controls from, without loading the
+	// model: the voices the checkpoint ships, whether it clones and from
+	// clips of how long, whether it needs the clip's words, its languages.
+	Voices         []string `json:"voices,omitempty"`
+	DefaultVoice   string   `json:"default_voice,omitempty"`
+	Clone          bool     `json:"clone,omitempty"`
+	ClipSeconds    [2]int   `json:"clip_seconds,omitempty"`
+	NeedsVoiceText bool     `json:"needs_voice_text,omitempty"`
+	Languages      []string `json:"languages,omitempty"`
 }
 
 // Catalog is the list of entries.
@@ -112,6 +122,9 @@ func (e Entry) check() error {
 	}
 	if len(e.Args) == 0 {
 		return fmt.Errorf("no arguments for the child")
+	}
+	if e.Family != "speech" && (len(e.Voices) > 0 || e.DefaultVoice != "" || e.Clone || e.ClipSeconds != [2]int{} || e.NeedsVoiceText || len(e.Languages) > 0) {
+		return fmt.Errorf("voices, clone, clip_seconds, needs_voice_text and languages belong to speech entries")
 	}
 	for _, o := range e.Options {
 		if o != "context" && o != "parallel" {
