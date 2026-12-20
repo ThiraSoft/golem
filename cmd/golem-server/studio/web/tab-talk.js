@@ -29,7 +29,7 @@ function mount({ output, bar, settings }) {
   const face = dropZone({ kind: "image", label: "The face", hint: "A picture of who speaks: a file, or one from the history." });
   const voice = dropZone({ kind: "audio", label: "The voice", hint: "A recording (WAV, MP3, …), or speech or a song from the history." });
   const made = el("div", { class: "made" }, empty("No video yet", "Give a face and a voice, then Make. The video lasts as long as the voice."));
-  const prompt = el("textarea", { id: "talk-prompt", rows: 1, placeholder: "Optional: a woman speaks warmly to the camera", "aria-label": "What the video shows" });
+  const prompt = el("textarea", { id: "talk-prompt", rows: 1, placeholder: "What it shows (optional)", "aria-label": "What the video shows" });
   const go = el("button", { class: "act" }, "Make");
   const progress = el("progress", { max: 1, value: 0, hidden: true });
   const negative = el("textarea", { id: "talk-negative", rows: 2, placeholder: "InfiniteTalk's own when empty" });

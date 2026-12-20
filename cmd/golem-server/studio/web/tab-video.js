@@ -26,7 +26,7 @@ let busy = false;
 function mount({ output, bar, settings }) {
   const start = dropZone({ kind: "image", label: "The start picture", hint: "The video begins on it. Choose one, drop one, or use a picture from the history." });
   const made = el("div", { class: "made" });
-  const prompt = el("textarea", { id: "vid-prompt", rows: 1, placeholder: "What happens: she turns to the window and smiles", "aria-label": "What happens" });
+  const prompt = el("textarea", { id: "vid-prompt", rows: 1, placeholder: "What happens", "aria-label": "What happens" });
   const go = el("button", { class: "act" }, "Make");
   const progress = el("progress", { max: 1, value: 0, hidden: true });
   const negative = el("textarea", { id: "vid-negative", rows: 2, placeholder: "Wan's own when empty" });

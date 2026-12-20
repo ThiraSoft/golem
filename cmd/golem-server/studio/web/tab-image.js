@@ -50,7 +50,7 @@ const sizes = [
 ];
 
 function mount({ output, bar: barSlot, settings }) {
-  const prompt = el("textarea", { id: "img-prompt", rows: 1, placeholder: "Describe what to draw: a red fox in the snow, photo", "aria-label": "What to draw" });
+  const prompt = el("textarea", { id: "img-prompt", rows: 1, placeholder: "Describe a picture", "aria-label": "What to draw" });
   const sizeGrid = choiceGrid(sizes, "768x1024");
   const size = { get value() { return sizeGrid.get(); }, set value(v) { sizeGrid.set(v); } };
   const steps = el("input", { id: "img-steps", type: "number", min: 1, max: 50, value: 8 });

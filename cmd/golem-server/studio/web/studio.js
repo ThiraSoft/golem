@@ -104,8 +104,40 @@ function renderFamilies() {
       return el("button", {
         "aria-current": f === state.family ? "page" : null,
         onclick: () => { state.family = f; location.hash = f; render(); },
-      }, label, live ? el("span", { class: "live", title: "In the card" }, "●") : null);
+      }, label, live ? el("span", { class: "live", title: "In the card", "aria-label": "in the card" }) : null);
     }));
+  // On a phone the tabs scroll sideways: keep the current one in sight.
+  const cur = nav.querySelector('[aria-current="page"]');
+  if (cur && nav.scrollWidth > nav.clientWidth) cur.scrollIntoView({ block: "nearest", inline: "nearest" });
+  edges();
+}
+
+// edges says which ends of the scrolling tab row hide more tabs.
+function edges() {
+  const nav = $("families");
+  nav.classList.toggle("at-start", nav.scrollLeft <= 1);
+  nav.classList.toggle("at-end", nav.scrollLeft + nav.clientWidth >= nav.scrollWidth - 1);
+}
+
+// Icons: drawn, one stroke, the text's colour.
+const ICONS = {
+  chevron: "M6 9l6 6 6-6",
+  close: "M6 6l12 12M18 6L6 18",
+  audio: "M9 18V6l10-2v12M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM19 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0z",
+  chat: "M4 5h16v11H9l-5 4z",
+  text: "M5 6h14M5 11h14M5 16h9",
+  json: "M9 4c-2 0-3 1-3 3v2c0 1.5-1 3-2 3 1 0 2 1.5 2 3v2c0 2 1 3 3 3M15 4c2 0 3 1 3 3v2c0 1.5 1 3 2 3-1 0-2 1.5-2 3v2c0 2-1 3-3 3",
+};
+export function icon(name, cls = "icon") {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", cls);
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", ICONS[name]);
+  svg.append(path);
+  return svg;
 }
 
 // The families whose model card lists other families' entries too: a
@@ -265,7 +297,7 @@ function thumb(rec) {
     thumbs.push(u);
     return o.type === "image" ? el("img", { src: u, alt: "" }) : el("video", { src: u, muted: true, preload: "metadata" });
   }
-  return el("span", { class: "glyph" }, { audio: "♪", chat: "…", json: "{}" }[o.type] || "¶");
+  return icon({ audio: "audio", chat: "chat", json: "json" }[o.type] || "text", "glyph");
 }
 
 function recordRow(rec) {
@@ -316,7 +348,7 @@ function useIn(family, type, blob) {
 
 // card is a card of the settings column; folded starts closed.
 export function card(title, ...kids) {
-  return el("details", { class: "card", open: true }, el("summary", {}, el("span", { class: "card-title" }, title)), el("div", { class: "card-body" }, ...kids));
+  return el("details", { class: "card", open: true }, el("summary", {}, el("span", { class: "card-title" }, title), icon("chevron", "icon fold")), el("div", { class: "card-body" }, ...kids));
 }
 export function folded(title, ...kids) {
   const c = card(title, ...kids);
@@ -394,7 +426,7 @@ export function loraCard({ max = 4, maxStrength = 2, pairs = false } = {}) {
       sel.value = pick;
     }
     const str = el("input", { type: "number", min: 0, max: maxStrength, step: 0.05, value: strength, "aria-label": "Strength" });
-    const r = el("div", { class: "lora" }, sel, str, el("button", { type: "button", class: "quiet", title: "Remove", onclick: () => { r.remove(); sync(); } }, "×"));
+    const r = el("div", { class: "lora" }, sel, str, el("button", { type: "button", class: "quiet", title: "Remove", "aria-label": "Remove this LoRA", onclick: () => { r.remove(); sync(); } }, icon("close")));
     rows.append(r);
     sync();
   };
@@ -537,6 +569,8 @@ addEventListener("hashchange", () => {
   if (f !== state.family && families.some(([g]) => g === f)) { state.family = f; render(); }
 });
 
+$("families").addEventListener("scroll", edges, { passive: true });
+addEventListener("resize", edges);
 $("stop").addEventListener("click", () => api("/studio/api/stop", { body: {} }));
 listen();
 loadCatalog().catch((err) => { $("shelf").replaceChildren(el("p", { class: "error" }, `The server did not answer: ${err.message}`)); });

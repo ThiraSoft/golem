@@ -5,7 +5,7 @@ import { RATE, wavBlob, clipFrom, Player } from "./audio.js";
 const CLONE = "\u0000clip";
 
 function mount({ output, bar, settings }) {
-  const text = el("textarea", { id: "sp-text", rows: 1, placeholder: "What to say: Bonjour, je suis golem.", "aria-label": "What to say" });
+  const text = el("textarea", { id: "sp-text", rows: 1, placeholder: "What to say", "aria-label": "What to say" });
   const voice = el("select", { id: "sp-voice" });
   const lang = el("select", { id: "sp-lang" });
   const speed = el("input", { id: "sp-speed", type: "range", min: 0.5, max: 3, step: 0.05, value: 1 });

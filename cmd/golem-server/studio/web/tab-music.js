@@ -69,7 +69,7 @@ const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
 function mount({ output, bar, settings }) {
   const made = el("div", { class: "made" }, empty("No song yet", "Give the style in the bar and the lyrics in their card, then Make. A song takes a while: the page says how long."));
-  const style = el("textarea", { id: "mus-style", rows: 1, placeholder: "Style tags: indie pop, female vocals, warm, 110 BPM", "aria-label": "Style" });
+  const style = el("textarea", { id: "mus-style", rows: 1, placeholder: "Style: indie pop, female vocals", "aria-label": "Style" });
   const go = el("button", { class: "act" }, "Make");
   const cancel = el("button", { class: "quiet", hidden: true }, "Cancel");
   const lyrics = el("textarea", { id: "mus-lyrics", rows: 10, placeholder: LYRICS });

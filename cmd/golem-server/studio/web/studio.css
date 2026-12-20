@@ -23,7 +23,18 @@ body { margin: 0; min-height: 100vh; }
 button, input, select, textarea { font: inherit; color: inherit; }
 /* Below 16 px iOS zooms into a field when it gets the focus. */
 @media (pointer: coarse) { input, select, textarea { font-size: max(16px, 1em) !important; } }
-a { color: var(--seam); }
+a { color: var(--seam); text-underline-offset: .18em; }
+::selection { background: rgb(127 227 212 / .28); color: #fff; }
+input, textarea { caret-color: var(--seam); }
+::placeholder { color: #7c8797; opacity: 1; }
+* { scrollbar-color: var(--slate) transparent; scrollbar-width: thin; }
+input[type=file] { font-size: .9rem; color: var(--dim); }
+input[type=file]::file-selector-button {
+  font: inherit; color: var(--mist); background: none; border: 1px solid var(--slate); border-radius: 8px;
+  padding: .35rem .8rem; margin-right: .75rem; cursor: pointer;
+}
+input[type=file]::file-selector-button:hover { border-color: var(--mist); }
+.lora button { display: grid; place-items: center; padding: 0 .55rem; }
 :focus-visible { outline: 2px solid var(--seam); outline-offset: 2px; }
 
 /* The header: the brand, what holds the card. */
@@ -67,8 +78,8 @@ a { color: var(--seam); }
 }
 .families button:hover { color: var(--mist); }
 .families button[aria-current="page"] { color: var(--ink); background: var(--mist); font-weight: 600; }
-.families button .live { color: var(--seam); margin-left: .35rem; }
-.families button[aria-current="page"] .live { color: var(--seam-deep); }
+.families button .live { display: inline-block; width: .45rem; height: .45rem; border-radius: 50%; background: var(--seam); margin-left: .45rem; vertical-align: middle; }
+.families button[aria-current="page"] .live { background: var(--seam-deep); }
 
 /* The stage: the output in the centre, the bar under it. */
 .stage { display: flex; flex-direction: column; min-width: 0; padding: 1rem clamp(.75rem, 2vw, 1.5rem) 0; }
@@ -103,14 +114,20 @@ a { color: var(--seam); }
   list-style: none; cursor: pointer; padding: .8rem 1rem; display: flex; gap: .6rem; align-items: baseline;
 }
 .card > summary::-webkit-details-marker { display: none; }
-.card > summary::after { content: "⌄"; margin-left: auto; color: var(--dim); }
-.card[open] > summary::after { content: "⌃"; }
+.card > summary { align-items: center; }
+.card > summary:hover .fold { color: var(--mist); }
+.icon { width: 1.1em; height: 1.1em; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.fold { margin-left: auto; color: var(--dim); transition: transform .2s cubic-bezier(.2, .8, .2, 1); }
+.card[open] > summary .fold { transform: rotate(180deg); }
+@media (prefers-reduced-motion: reduce) { .fold { transition: none; } }
 .card-title { font-weight: 650; color: #fff; }
 .card .chosen { color: var(--mist); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card .chosen small { color: var(--dim); }
 .card .chosen .absent { color: var(--warn); }
 .card-body, .card > .shelf { padding: 0 1rem 1rem; }
 .card-body > * + * { margin-top: .75rem; }
+.card-body p { margin: 0; }
+.card-body > p.empty { font-size: .88rem; line-height: 1.5; }
 .field label { display: block; color: var(--dim); font-size: .85rem; margin-bottom: .25rem; }
 .fields { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; }
 .choices { display: grid; grid-template-columns: repeat(auto-fill, minmax(6.2rem, 1fr)); gap: .4rem; }
@@ -154,8 +171,13 @@ button.quiet:hover { border-color: var(--mist); }
 /* The work area a tab fills. */
 .work label { display: block; color: var(--dim); font-size: .9rem; margin-bottom: .25rem; }
 .work textarea, .work input, .work select {
-  background: var(--stone); border: 1px solid var(--slate); border-radius: 6px; padding: .5rem .65rem; width: 100%;
+  background: var(--stone); border: 1px solid var(--slate); border-radius: 10px; padding: .55rem .7rem; width: 100%;
+  transition: border-color .15s;
 }
+.work textarea:focus, .work input:focus, .work select:focus { border-color: var(--seam-deep); outline: none; }
+.work textarea:focus-visible, .work input:focus-visible, .work select:focus-visible { outline: 2px solid rgb(127 227 212 / .35); outline-offset: 1px; }
+.work input[type=file] { background: none; border: 0; padding: 0; }
+.work input[type=range], .work input[type=radio] { border: 0; padding: 0; background: none; }
 .work textarea { resize: vertical; min-height: 4.5rem; }
 .row { display: flex; flex-wrap: wrap; gap: .75rem 1rem; align-items: end; margin: .75rem 0; }
 .row > div { flex: 1 1 8rem; }
@@ -176,6 +198,12 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
     margin: .5rem .75rem 0; padding: .3rem; background: #171c24; scrollbar-width: none;
   }
   .families button { white-space: nowrap; border-radius: 10px; }
+  /* The row scrolls: its edges fade to say so. */
+  .families { --fl: 1.25rem; --fr: 1.25rem; scroll-padding-inline: 1.5rem;
+              -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%);
+              mask-image: linear-gradient(90deg, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%); }
+  .families.at-start { --fl: 0px; }
+  .families.at-end { --fr: 0px; }
   .holder { font-size: .85rem; }
   .stage { padding: .75rem .75rem 0; }
   .output { min-height: 45vh; }
@@ -184,7 +212,6 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
   .bar textarea { height: 3rem; min-height: 3rem; }
   .top { padding: calc(.6rem + env(safe-area-inset-top)) 1rem .6rem; }
   .bar { position: fixed; left: 0; right: 0; bottom: 0; padding: .6rem max(.75rem, env(safe-area-inset-left)) calc(.9rem + env(safe-area-inset-bottom)) max(.75rem, env(safe-area-inset-right)); z-index: 5; border-top: 1px solid var(--stone); }
-  .fields { grid-template-columns: 1fr; }
 }
 
 /* Chat. */
@@ -235,7 +262,7 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
 .record { display: grid; grid-template-columns: 3.5rem minmax(0, 1fr); gap: .6rem; padding-top: .6rem; border-top: 1px solid var(--stone); }
 .record .thumb { width: 3.5rem; height: 3.5rem; border-radius: 8px; overflow: hidden; background: var(--stone); display: grid; place-items: center; }
 .record .thumb img, .record .thumb video { width: 100%; height: 100%; object-fit: cover; }
-.record .glyph { color: var(--dim); font-size: 1.3rem; }
+.record .glyph { width: 1.4rem; height: 1.4rem; fill: none; stroke: var(--dim); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .record small { color: var(--dim); }
 .record .figs { color: var(--mist); font-size: .85rem; font-variant-numeric: tabular-nums; }
 .record details { font-size: .85rem; color: var(--dim); }
@@ -257,6 +284,7 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
 .drop-empty { display: grid; gap: .25rem; text-align: center; color: var(--dim); }
 .drop-empty strong { color: var(--mist); }
 .inputs { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: .75rem; }
+.made .placeholder { min-height: 9rem; }
 .made { display: flex; flex-direction: column; align-items: center; gap: .6rem; margin-top: 1rem; text-align: center; }
 .made video { max-width: 100%; max-height: 60vh; border-radius: 10px; }
 .made audio { width: min(100%, 32rem); }
@@ -283,3 +311,4 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
 .loras { display: grid; gap: .4rem; }
 .lora { display: grid; grid-template-columns: minmax(0, 1fr) 4.5rem auto; gap: .4rem; }
 .lora select, .lora input { background: var(--stone); border: 1px solid var(--slate); border-radius: 8px; padding: .35rem .5rem; min-width: 0; }
+.figures { margin-top: 1rem; }
