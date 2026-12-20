@@ -26,3 +26,18 @@ func TestModelsDirFromEnvYieldsToFamilyFlag(t *testing.T) {
 		t.Errorf("-models given: %q (the conflict is reported later)", got)
 	}
 }
+
+// A flag -models does not pass on is refused rather than ignored: a
+// -krea2-keep or -n given in good faith would otherwise do nothing.
+func TestModelsRefusesIgnoredFlag(t *testing.T) {
+	for _, f := range []string{"krea2-keep", "flux3-keep", "n", "stt-parallel", "cache-ttl"} {
+		if err := modelsConflict(map[string]bool{"models": true, f: true}); err == nil {
+			t.Errorf("-models with -%s accepted", f)
+		}
+	}
+	for _, f := range []string{"addr", "downloads", "switch-timeout", "vulkan", "context", "parallel"} {
+		if err := modelsConflict(map[string]bool{"models": true, f: true}); err != nil {
+			t.Errorf("-models with -%s refused: %v", f, err)
+		}
+	}
+}

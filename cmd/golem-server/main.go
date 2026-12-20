@@ -549,13 +549,20 @@ func vulkanLine(m *engine.Model) string {
 	return "all on cpu"
 }
 
-// modelsConflict refuses a family flag given with -models: on demand, the
-// request names the model. Families set by environment only are ignored
-// there, and kept from the children.
+// modelsConflict refuses, with -models, a flag it would not use: a family
+// flag (on demand, the request names the model) or one the children do not
+// get, which would otherwise be ignored without a word.
 func modelsConflict(set map[string]bool) error {
 	for _, f := range []string{"model", "stt", "embed", "mmproj", "assistant", "krea2", "flux3", "laya", "yue2", "wan", "talk"} {
 		if set[f] {
 			return fmt.Errorf("-models serves the models of its directory on demand: drop -%s", f)
+		}
+	}
+	used := map[string]bool{"models": true, "addr": true, "downloads": true, "switch-timeout": true,
+		"vulkan": true, "context": true, "parallel": true}
+	for f := range set {
+		if !used[f] {
+			return fmt.Errorf("-%s has no effect with -models, which passes on -vulkan, -context and -parallel only", f)
 		}
 	}
 	return nil
