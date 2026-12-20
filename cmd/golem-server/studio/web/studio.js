@@ -189,20 +189,36 @@ function eta(d) {
 // runs), and the settings column, whose first card is the model's.
 function renderWork() {
   const tab = state.tabs[state.family];
-  const output = $("output");
+  const output = $("output"), bar = $("bar"), settings = $("settings");
   if (output.dataset.family === state.family && output.dataset.mounted === String(!!tab)) return;
+  // A tab is mounted once and kept: one left during a two-minute video is
+  // found as it was, its work still showing, when it is opened again.
+  const was = output.dataset.family;
+  if (was && output.dataset.mounted === "true") {
+    kept[was] = {
+      output: [...output.childNodes], bar: [...bar.childNodes],
+      settings: [...settings.children].filter((n) => n.id !== "model-card" && n !== history.card),
+    };
+  }
   output.dataset.family = state.family;
   output.dataset.mounted = String(!!tab);
-  const settings = $("settings");
   for (const n of [...settings.children]) if (n.id !== "model-card") n.remove();
   output.replaceChildren();
-  $("bar").replaceChildren();
-  if (tab) tab.mount({ output, bar: $("bar"), settings });
-  else output.append(el("p", { class: "empty" }, "This family has no tab yet; its models are served by the API."));
+  bar.replaceChildren();
+  if (tab && kept[state.family]) {
+    const k = kept[state.family];
+    output.append(...k.output); bar.append(...k.bar); settings.append(...k.settings);
+  } else if (tab) {
+    tab.mount({ output, bar, settings });
+  } else {
+    output.append(el("p", { class: "empty" }, "This family has no tab yet; its models are served by the API."));
+  }
   history.family = state.family;
+  history.filter = null;
   settings.append(history.card);
   renderHistory();
 }
+const kept = {};
 
 // The history card: the outputs kept in this browser, filtered by family.
 const history = { family: null, filter: null, card: null, list: null, chips: null };

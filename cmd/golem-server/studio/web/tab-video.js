@@ -12,6 +12,14 @@ const sizes = [
 // Wan's defaults (wan.DefaultFrames, DefaultFPS, DefaultSteps, DefaultCFG).
 const DEFAULTS = { frames: 81, fps: 16, steps: 4, cfg: 1 };
 
+// shownURL gives the URL of the output on show, the one before it given back.
+let shown = null;
+function shownURL(blob) {
+  if (shown) URL.revokeObjectURL(shown);
+  shown = URL.createObjectURL(blob);
+  return shown;
+}
+
 let filler = () => {}, taker = () => {};
 let busy = false;
 
@@ -68,7 +76,7 @@ function mount({ output, bar, settings }) {
           const total = tm.total_ms ? secs(tm.total_ms) : secs(performance.now() - t0);
           const figures = [["", total], ["a step", tm.step_ms ? secs(tm.step_ms) : "?"]];
           made.replaceChildren(
-            el("video", { src: URL.createObjectURL(blob), controls: true, loop: true, autoplay: true, muted: true, playsinline: true }),
+            el("video", { src: shownURL(blob), controls: true, loop: true, autoplay: true, muted: true, playsinline: true }),
             el("p", { class: "figure" }, total, el("small", {}, `${tm.step_ms ? `${secs(tm.step_ms)} a sampling step, ` : ""}${d.frames} frames at ${d.fps} a second, ${d.size}, seed ${d.seed}`)),
             el("button", { class: "quiet", onclick: () => downloadBlob(blob, name) }, "Download MP4"));
           addRecord({ family: "video", model: body.model, params: { ...params, seed: d.seed }, inputs: { image: picture },

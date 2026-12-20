@@ -14,6 +14,14 @@ const sizes = [
 // (wan.DefaultTalkSteps, DefaultTalkWindow, DefaultTalkMotion).
 const DEFAULTS = { steps: 4, window: 81, motion: 9, audio_scale: 1 };
 
+// shownURL gives the URL of the output on show, the one before it given back.
+let shown = null;
+function shownURL(blob) {
+  if (shown) URL.revokeObjectURL(shown);
+  shown = URL.createObjectURL(blob);
+  return shown;
+}
+
 let filler = () => {}, taker = () => {};
 let busy = false;
 
@@ -71,7 +79,7 @@ function mount({ output, bar, settings }) {
           const name = `golem-talk-${d.seed}.mp4`;
           const total = tm.total_ms ? secs(tm.total_ms) : secs(performance.now() - t0);
           made.replaceChildren(
-            el("video", { src: URL.createObjectURL(blob), controls: true, playsinline: true }),
+            el("video", { src: shownURL(blob), controls: true, playsinline: true }),
             el("p", { class: "figure" }, total, el("small", {}, `${tm.step_ms ? `${secs(tm.step_ms)} a sampling step, ` : ""}${(d.frames / d.fps).toFixed(1)} s of video, ${d.size}, seed ${d.seed}`)),
             el("button", { class: "quiet", onclick: () => downloadBlob(blob, name) }, "Download MP4"));
           addRecord({ family: "talk", model: body.model, params: { ...params, seed: d.seed }, inputs: { image: picture, audio: sound },

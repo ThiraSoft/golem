@@ -12,6 +12,14 @@ const cots = [
 
 const LYRICS = "[Verse]\nUnder the neon the city hums low\nEvery window a story I'll never know\n\n[Chorus]\nAnd we run, and we run, till the morning comes";
 
+// shownURL gives the URL of the output on show, the one before it given back.
+let shown = null;
+function shownURL(blob) {
+  if (shown) URL.revokeObjectURL(shown);
+  shown = URL.createObjectURL(blob);
+  return shown;
+}
+
 let filler = () => {};
 let job = null; // { id, cancelled }
 
@@ -116,7 +124,7 @@ function mount({ output, bar, settings }) {
       const name = `golem-song-${Date.now()}.wav`;
       const rtf = seconds ? `${(seconds / wall).toFixed(2)}× real time` : "";
       made.replaceChildren(
-        el("audio", { controls: true, src: URL.createObjectURL(blob) }),
+        el("audio", { controls: true, src: shownURL(blob) }),
         el("p", { class: "figure" }, secs(wall * 1000), el("small", {}, `${seconds.toFixed(1)} s of song${rtf ? `, ${rtf}` : ""}; seed ${used.seed ?? "?"}, lm_seed ${used.lm_seed ?? "?"}`)),
         el("button", { class: "quiet", onclick: () => downloadBlob(blob, name) }, "Download WAV"));
       addRecord({ family: "music", model: body.model, params: { ...params, seed: used.seed ?? params.seed, lm_seed: used.lm_seed ?? params.lm_seed },

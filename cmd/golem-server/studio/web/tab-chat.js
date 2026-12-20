@@ -14,9 +14,11 @@ function mount({ output, bar, settings }) {
   const pictureRow = field("A picture to look at", picture);
   const send = el("button", { class: "act" }, "Send");
   const figures = el("p", { class: "empty figures" });
+  // Not while an answer streams: the conversation it belongs to would be
+  // saved empty.
+  const fresh = el("button", { class: "quiet", onclick: () => { if (busy) return; messages.length = 0; recordId = null; draw(); figures.textContent = ""; } }, "New conversation");
   const actions = el("div", { class: "row" },
-    el("button", { class: "quiet", onclick: saveMarkdown }, "Download as Markdown"),
-    el("button", { class: "quiet", onclick: () => { messages.length = 0; recordId = null; draw(); figures.textContent = ""; } }, "New conversation"));
+    el("button", { class: "quiet", onclick: saveMarkdown }, "Download as Markdown"), fresh);
 
   const sees = () => { const e = chosenModel("chat"); return e && e.args.includes("-mmproj"); };
   const draw = () => {
@@ -26,6 +28,7 @@ function mount({ output, bar, settings }) {
       m.image ? el("img", { src: m.image, alt: "The picture sent" }) : null,
       el("p", {}, m.text || (m.role === "assistant" && busy ? "…" : "")))));
     pictureRow.hidden = !sees();
+    fresh.disabled = busy;
     output.scrollTop = output.scrollHeight;
   };
 
