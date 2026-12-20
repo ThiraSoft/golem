@@ -12,7 +12,7 @@ _LLMs, vision, speech, images and decisions. No Python, no cgo. CPU, or GPU with
 
 <img src="assets/demo.gif" alt="golem-cli running Gemma 4 26B on the GPU at 129 tokens a second, then Laya answering three questions about an email in 17 ms" width="820">
 
-<img src="assets/studio.gif" alt="The golem studio, recorded at real speed with the model loads cut out: Gemma 4 26B answering at 118 tokens a second, Krea 2 drawing a fox in 7.2 s of sampling, Pocket TTS speaking at 7 times real time, and Kyutai STT transcribing that speech" width="820">
+<img src="assets/studio.gif" alt="The golem studio, recorded at real speed with the model loads cut out: Gemma 4 26B answering at 118 tokens a second, Krea 2 drawing a fox in 7.2 s of sampling, Pocket TTS speaking at 7.5 times real time, and Kyutai STT transcribing that speech at 2.2 times real time" width="820">
 
 </div>
 
