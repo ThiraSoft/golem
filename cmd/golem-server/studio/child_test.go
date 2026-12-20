@@ -26,9 +26,11 @@ import (
 //	-fake-fail           print "cannot open the model" and exit 1
 //	-fake-exit-after D   print "boom" and exit D after listening
 //	-fake-pidfile PATH   write the pid there
+//	-fake-busy D         report "1 song running" on /busy for D after
+//	                     listening, or until POST /busy/cancel
 //	-addr ADDR           as golem-server's
 //
-// It serves /v1/models, /health, /slow?ms=N (answers after N ms) and
+// It serves /busy, /busy/cancel, /v1/models, /health, /slow?ms=N (answers after N ms) and
 // /stream (five chunks 100 ms apart).
 func TestHelperChild(t *testing.T) {
 	if os.Getenv("GOLEM_STUDIO_FAKE_CHILD") == "" {
@@ -42,7 +44,7 @@ func TestHelperChild(t *testing.T) {
 		}
 	}
 	var entry, pidfile, addr string
-	var delay, exitAfter time.Duration
+	var delay, exitAfter, busyFor time.Duration
 	ignoreTerm := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -60,6 +62,9 @@ func TestHelperChild(t *testing.T) {
 		case "-fake-exit-after":
 			i++
 			exitAfter, _ = time.ParseDuration(args[i])
+		case "-fake-busy":
+			i++
+			busyFor, _ = time.ParseDuration(args[i])
 		case "-fake-pidfile":
 			i++
 			pidfile = args[i]
@@ -89,7 +94,26 @@ func TestHelperChild(t *testing.T) {
 			os.Exit(3)
 		}()
 	}
+	var busyMu sync.Mutex
+	busyUntil := time.Now().Add(busyFor)
+	busy := func(w http.ResponseWriter) {
+		busyMu.Lock()
+		b := time.Now().Before(busyUntil)
+		busyMu.Unlock()
+		why := ""
+		if b {
+			why = "1 song running"
+		}
+		fmt.Fprintf(w, `{"busy":%t,"why":%q}`, b, why)
+	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /busy", func(w http.ResponseWriter, r *http.Request) { busy(w) })
+	mux.HandleFunc("POST /busy/cancel", func(w http.ResponseWriter, r *http.Request) {
+		busyMu.Lock()
+		busyUntil = time.Time{}
+		busyMu.Unlock()
+		busy(w)
+	})
 	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
 		ms, _ := strconv.Atoi(r.URL.Query().Get("ms"))
 		time.Sleep(time.Duration(ms) * time.Millisecond)

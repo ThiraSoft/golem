@@ -25,9 +25,14 @@ type routerFixture struct {
 
 func newRouterFixture(t *testing.T, timeout time.Duration, bArgs ...string) *routerFixture {
 	t.Helper()
+	return newRouterFixtureArgs(t, timeout, nil, bArgs)
+}
+
+func newRouterFixtureArgs(t *testing.T, timeout time.Duration, aArgs, bArgs []string) *routerFixture {
+	t.Helper()
 	s := newFakeSupervisor(t)
 	root := s.root
-	a := fakeEntry(t, "a")
+	a := fakeEntry(t, "a", aArgs...)
 	b := fakeEntry(t, "b", bArgs...)
 	b.Family = "image"
 	c := fakeEntry(t, "c")
@@ -38,6 +43,7 @@ func newRouterFixture(t *testing.T, timeout time.Duration, bArgs ...string) *rou
 	writeSized(t, filepath.Join(root, "files/a"), 1)
 	writeSized(t, filepath.Join(root, "files/b"), 1)
 	r := NewRouter(root, catalogOf(a, b, c), s, NewHub(), timeout)
+	r.busyEvery = 50 * time.Millisecond
 	return &routerFixture{r: r, s: s, a: a, b: b, c: c}
 }
 
@@ -271,7 +277,7 @@ func TestRouterBodyTooLarge(t *testing.T) {
 }
 
 // A probe of /health or a poll of /job must not swap the card's model for
-// YuE2: only /synth and POST /job load it.
+// YuE2: only /synth loads it.
 func TestMusicProbesDoNotLoad(t *testing.T) {
 	f := newRouterFixture(t, time.Minute)
 	m := fakeEntry(t, "m")
@@ -456,5 +462,147 @@ func TestRescanDuringScanWins(t *testing.T) {
 func TestContentRangeWithoutTotal(t *testing.T) {
 	if !rangeStarts("bytes 100-199/*", 100) || rangeStarts("bytes 0-199/200", 100) || rangeStarts("", 100) {
 		t.Fatal("rangeStarts")
+	}
+}
+
+// postAsync posts body to path and sends the answer's status (0 on error)
+// and body.
+func postAsync(url, body string) chan *http.Response {
+	got := make(chan *http.Response, 1)
+	go func() {
+		resp, err := http.Post(url, "application/json", strings.NewReader(body))
+		if err != nil {
+			got <- nil
+			return
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		resp.Body = io.NopCloser(bytes.NewReader(b))
+		got <- resp
+	}()
+	return got
+}
+
+func waitWaiting(t *testing.T, r *Router) BusyState {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := r.Busy(); st.Why != "" {
+			return st
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("no change waits for a busy child")
+	return BusyState{}
+}
+
+// A child busy with work no request holds (a song) is not replaced until
+// it says it is done.
+func TestRouterWaitsForBusyChild(t *testing.T) {
+	f := newRouterFixtureArgs(t, time.Minute, []string{"-fake-busy", "800ms"}, nil)
+	srv := httptest.NewServer(f.r)
+	defer srv.Close()
+	call(t, f.r, "/v1/chat/completions", `{"model":"a"}`)
+	start := time.Now()
+	got := postAsync(srv.URL+"/v1/images/generations", `{"model":"b"}`)
+	st := waitWaiting(t, f.r)
+	if st.ID != "a" || st.Next != "b" || st.Why != "1 song running" {
+		t.Fatalf("busy state %+v", st)
+	}
+	resp := <-got
+	if resp == nil || resp.Header.Get("X-Fake-Entry") != "b" {
+		t.Fatalf("b: %v", resp)
+	}
+	if d := time.Since(start); d < 600*time.Millisecond {
+		t.Fatalf("a was replaced %v in, while busy", d)
+	}
+	if st := f.r.Busy(); st.Why != "" {
+		t.Fatalf("still waiting after the change: %+v", st)
+	}
+}
+
+// A request that waits past -switch-timeout for a busy child is told why.
+func TestRouterBusyTimeoutSaysWhy(t *testing.T) {
+	f := newRouterFixtureArgs(t, 300*time.Millisecond, []string{"-fake-busy", "1m"}, nil)
+	call(t, f.r, "/v1/chat/completions", `{"model":"a"}`)
+	rec := call(t, f.r, "/v1/images/generations", `{"model":"b"}`)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "1 song running") {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if st := f.s.State(); st.ID != "a" || st.State != "ready" {
+		t.Fatalf("a busy child was replaced: %+v", st)
+	}
+}
+
+// Freeing the card does not wait for a busy child.
+func TestStopOverridesBusy(t *testing.T) {
+	f := newRouterFixtureArgs(t, time.Minute, []string{"-fake-busy", "1m"}, nil)
+	srv := httptest.NewServer(f.r)
+	defer srv.Close()
+	call(t, f.r, "/v1/chat/completions", `{"model":"a"}`)
+	got := postAsync(srv.URL+"/v1/images/generations", `{"model":"b"}`)
+	waitWaiting(t, f.r)
+	f.r.Stop()
+	select {
+	case resp := <-got:
+		if resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("queued request: %v", resp)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the queued request still waits after Stop")
+	}
+	time.Sleep(200 * time.Millisecond)
+	if st := f.s.State(); st.State != "stopped" || pidOf(t, f.b) != 0 {
+		t.Fatalf("after Stop: %+v", st)
+	}
+}
+
+// Cancelling what keeps the child busy lets the waiting change go on.
+func TestCancelBusyResumesQueue(t *testing.T) {
+	f := newRouterFixtureArgs(t, time.Minute, []string{"-fake-busy", "1m"}, nil)
+	srv := httptest.NewServer(f.r)
+	defer srv.Close()
+	call(t, f.r, "/v1/chat/completions", `{"model":"a"}`)
+	got := postAsync(srv.URL+"/v1/images/generations", `{"model":"b"}`)
+	waitWaiting(t, f.r)
+	if err := f.r.CancelBusy(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case resp := <-got:
+		if resp == nil || resp.Header.Get("X-Fake-Entry") != "b" {
+			t.Fatalf("b: %v", resp)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the change still waits after the cancel")
+	}
+}
+
+// While a change waits for a song, cancelling that song (POST /job) goes
+// straight to the child: queued behind the change, it would wait for
+// the very song it cancels.
+func TestJobCancelPassesQueue(t *testing.T) {
+	f := newRouterFixture(t, time.Minute)
+	m := fakeEntry(t, "m", "-fake-busy", "1m")
+	m.Family = "music"
+	m.Files = []File{{Dest: "files/m", Size: 1}}
+	writeSized(t, filepath.Join(f.s.root, "files/m"), 1)
+	f.r.cat = catalogOf(f.a, f.b, f.c, m)
+	f.r.Rescan()
+	srv := httptest.NewServer(f.r)
+	defer srv.Close()
+	defer f.r.Stop() // the change still waits for the song
+	call(t, f.r, "/synth", `{}`)
+	postAsync(srv.URL+"/v1/chat/completions", `{"model":"a"}`)
+	waitWaiting(t, f.r)
+	got := postAsync(srv.URL+"/job?id=1&cancel", ``)
+	select {
+	case resp := <-got:
+		if resp == nil || resp.Header.Get("X-Fake-Entry") != "m" {
+			t.Fatalf("POST /job: %v", resp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("POST /job waits behind the change")
 	}
 }

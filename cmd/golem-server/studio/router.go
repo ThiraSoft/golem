@@ -91,10 +91,115 @@ type Router struct {
 	scanned time.Time
 	present []Entry
 	rescans int // Rescans so far: a scan begun before one is stale
+
+	busyEvery time.Duration // how often a busy child is asked again
+	busy      BusyState
+	poke      chan struct{} // wakes a wait on a busy child: a cancel, a Stop
+}
+
+// BusyState is a change of model waiting for the child to finish work no
+// request holds, such as a song generating; Why is "" when none waits.
+type BusyState struct {
+	ID   string `json:"id"`   // the child's entry
+	Next string `json:"next"` // the entry waiting for the card
+	Why  string `json:"why"`  // the child's words, "1 song running"
+}
+
+// Busy is the change waiting for a busy child, if any.
+func (r *Router) Busy() BusyState {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.busy
+}
+
+// CancelBusy asks the child to give up what keeps it busy: the songs
+// generating, or, when none is, the results nobody fetched.
+func (r *Router) CancelBusy() error {
+	st := r.sup.State()
+	if st.State != "ready" {
+		return nil
+	}
+	resp, err := busyClient.Post("http://"+st.Addr+"/busy/cancel", "application/json", nil)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: the cancel answered %s", st.ID, resp.Status)
+	}
+	r.wake()
+	return nil
+}
+
+var busyClient = &http.Client{Timeout: 5 * time.Second}
+
+func (r *Router) wake() {
+	select {
+	case r.poke <- struct{}{}:
+	default:
+	}
+}
+
+// childBusy is what keeps the child at addr busy, "" for nothing. A child
+// that cannot say (an error, an older golem-server) is taken as free.
+func childBusy(addr string) string {
+	resp, err := busyClient.Get("http://" + addr + "/busy")
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	var v struct {
+		Busy bool   `json:"busy"`
+		Why  string `json:"why"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&v) != nil || !v.Busy {
+		return ""
+	}
+	if v.Why == "" {
+		return "busy"
+	}
+	return v.Why
+}
+
+func (r *Router) setBusy(st BusyState) {
+	r.mu.Lock()
+	changed := r.busy != st
+	r.busy = st
+	r.mu.Unlock()
+	if changed && r.hub != nil {
+		r.hub.Publish(Event{Kind: "busy", Data: st})
+	}
+}
+
+// waitBusy holds w until the child no longer reports work of its own, or
+// nobody wants w any more. It never ends that work.
+func (r *Router) waitBusy(w *want) {
+	defer r.setBusy(BusyState{})
+	for {
+		st := r.sup.State()
+		if st.State != "ready" || st.ID == w.entry.ID {
+			return
+		}
+		why := childBusy(st.Addr)
+		if why == "" {
+			return
+		}
+		r.setBusy(BusyState{ID: st.ID, Next: w.entry.ID, Why: why})
+		select {
+		case <-r.poke:
+		case <-time.After(r.busyEvery):
+		}
+		r.mu.Lock()
+		gone := w.waiters == 0 || w.cancelled
+		r.mu.Unlock()
+		if gone {
+			return
+		}
+	}
 }
 
 func NewRouter(root string, c *Catalog, s *Supervisor, hub *Hub, timeout time.Duration) *Router {
-	return &Router{root: root, cat: c, sup: s, hub: hub, timeout: timeout}
+	return &Router{root: root, cat: c, sup: s, hub: hub, timeout: timeout, busyEvery: time.Second, poke: make(chan struct{}, 1)}
 }
 
 // Present are the entries whose files are on disk, the catalogue's then the
@@ -362,6 +467,10 @@ func (r *Router) ensure(ctx context.Context, e Entry) (addr string, release func
 	if loaded == "" {
 		loaded = "none"
 	}
+	if r.busy.Why != "" && r.busy.Next == e.ID {
+		return "", nil, http.StatusServiceUnavailable, fmt.Errorf("waited %s for %s: %s is busy (%s); cancel that work from the studio, or free the card",
+			r.timeout, e.ID, r.busy.ID, r.busy.Why)
+	}
 	return "", nil, http.StatusServiceUnavailable, fmt.Errorf("waited %s for %s: loaded %s, waiting %s",
 		r.timeout, e.ID, loaded, strings.Join(ids, ", "))
 }
@@ -389,6 +498,9 @@ func (r *Router) drive() {
 		w := r.queue[0]
 		r.mu.Unlock()
 
+		r.sup.WaitIdle(context.Background())
+		r.waitBusy(w)
+		// A probe may have reached the child meanwhile.
 		r.sup.WaitIdle(context.Background())
 		r.mu.Lock()
 		if w.waiters == 0 || w.cancelled {
@@ -454,15 +566,16 @@ func (r *Router) Warm(ctx context.Context, e Entry) (status int, err error) {
 	return http.StatusOK, nil
 }
 
-// probesMusic is a request of YuE2's routes that only reads: a health
-// check, the server's properties, a job's state. It never loads YuE2.
+// probesMusic is a request of YuE2's routes about the YuE2 in the card: a
+// health check, the server's properties, a job's state or its cancel. It
+// never loads YuE2, whose jobs die with it, and never queues: a cancel
+// queued behind a change would wait for the song it cancels.
 func probesMusic(req *http.Request) bool {
-	if req.Method != http.MethodGet && req.Method != http.MethodHead {
-		return false
-	}
 	switch req.URL.Path {
-	case "/health", "/props", "/job":
+	case "/job":
 		return true
+	case "/health", "/props":
+		return req.Method == http.MethodGet || req.Method == http.MethodHead
 	}
 	return false
 }
@@ -494,5 +607,6 @@ func (r *Router) Stop() {
 		r.queue = nil
 	}
 	r.mu.Unlock()
+	r.wake()
 	r.sup.Stop()
 }
