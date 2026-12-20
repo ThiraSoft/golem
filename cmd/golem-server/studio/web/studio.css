@@ -218,3 +218,20 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
 .work input[type=range] { width: 100%; padding: 0; accent-color: var(--seam); }
 .transcript { font-size: 1.15rem; line-height: 1.5; color: #fff; min-height: 3rem; }
 .transcript .partial { color: var(--dim); }
+
+/* History */
+.chips { display: flex; flex-wrap: wrap; gap: .3rem; }
+.chip { background: none; border: 1px solid var(--stone); border-radius: 999px; padding: .15rem .65rem; color: var(--dim); cursor: pointer; font-size: .85rem; }
+.chip[aria-pressed="true"] { background: var(--mist); color: var(--ink); border-color: var(--mist); }
+.records { display: grid; gap: .6rem; max-height: 60vh; overflow-y: auto; }
+.record { display: grid; grid-template-columns: 3.5rem minmax(0, 1fr); gap: .6rem; padding-top: .6rem; border-top: 1px solid var(--stone); }
+.record .thumb { width: 3.5rem; height: 3.5rem; border-radius: 8px; overflow: hidden; background: var(--stone); display: grid; place-items: center; }
+.record .thumb img, .record .thumb video { width: 100%; height: 100%; object-fit: cover; }
+.record .glyph { color: var(--dim); font-size: 1.3rem; }
+.record small { color: var(--dim); }
+.record .figs { color: var(--seam); font-size: .85rem; font-variant-numeric: tabular-nums; }
+.record details { font-size: .85rem; color: var(--dim); }
+.record dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 .6rem; margin: .3rem 0; }
+.record dd { margin: 0; color: var(--mist); overflow-wrap: anywhere; }
+.record .acts { display: flex; flex-wrap: wrap; gap: .3rem; margin-top: .3rem; }
+.record .acts button { padding: .15rem .55rem; font-size: .85rem; }

@@ -1,3 +1,4 @@
+import { addRecord } from "./history.js";
 import { registerTab, chosenModel, api, downloadBlob, el, card, field, empty } from "./studio.js";
 import { RATE, wavBlob, clipFrom, Player } from "./audio.js";
 
@@ -136,12 +137,24 @@ function mount({ output, bar, settings }) {
       const wall = (end - first) / 1000;
       const blob = format.value === "pcm" ? new Blob(chunks, { type: "application/octet-stream" }) : wavBlob(chunks);
       const name = `golem-speech-${Date.now()}.${format.value === "pcm" ? "pcm" : "wav"}`;
-      const replay = el("audio", { controls: true, src: URL.createObjectURL(wavBlob(chunks)) });
+      const wav = wavBlob(chunks);
+      const replay = el("audio", { controls: true, src: URL.createObjectURL(wav) });
+      const rtf = `${(audio * body.speed / wall).toFixed(1)}× real time`;
+      const params = { input, voice: voice.value === CLONE ? "a cloned clip" : voice.value, lang_code: body.lang_code, speed: body.speed, format: format.value };
+      const inputs = {};
+      if (voice.value === CLONE) {
+        inputs.clip = await (await fetch(clip.dataURL)).blob();
+        params.clip_seconds = clip.seconds;
+        if (body.voice_text) params.voice_text = body.voice_text;
+      }
+      addRecord({ family: "speech", model: entry.id, params, inputs,
+        figures: [["", rtf], ["first sound", `${((first - start) / 1000).toFixed(2)} s`]],
+        output: { type: "audio", name: name.replace(/\.pcm$/, ".wav"), blob: wav } });
       out.replaceChildren(
         el("div", {},
           // At another speed the audio is stretched after the model: its
           // speed is the speech it made, before the stretch.
-          el("p", { class: "figure" }, `${(audio * body.speed / wall).toFixed(1)}× real time`,
+          el("p", { class: "figure" }, rtf,
             el("small", {}, `${audio.toFixed(2)} s of speech, made in ${wall.toFixed(2)} s after the first sound, which came ${((first - start) / 1000).toFixed(2)} s after the request; voice ${resp.headers.get("X-Voice-Used") || "?"}`)),
           replay,
           el("div", { class: "row" }, el("button", { class: "quiet", onclick: () => downloadBlob(blob, name) }, format.value === "pcm" ? "Download PCM" : "Download WAV"))));
@@ -159,9 +172,27 @@ function mount({ output, bar, settings }) {
     el("div", { class: "field" }, el("label", { for: "sp-speed" }, "Speed ", speedShown), speed), field("Download as", format)), cloneBox);
   refresh();
   refreshChosen = refresh;
+  filler = async (params, inputs) => {
+    text.value = params.input || "";
+    if (inputs.clip) {
+      const dataURL = await new Promise((ok) => { const f = new FileReader(); f.onload = () => ok(f.result); f.readAsDataURL(inputs.clip); });
+      clip = { seconds: params.clip_seconds || 0, dataURL };
+      if ([...voice.options].some((o) => o.value === CLONE)) voice.value = CLONE;
+      if (params.voice_text) clipText.value = params.voice_text;
+    } else if ([...voice.options].some((o) => o.value === params.voice)) {
+      voice.value = params.voice;
+    }
+    if (params.lang_code && [...lang.options].some((o) => o.value === params.lang_code)) lang.value = params.lang_code;
+    if (params.speed) { speed.value = params.speed; speedShown.textContent = `${(+speed.value).toFixed(2)}×`; }
+    if (params.format) format.value = params.format;
+    cloneBox.hidden = voice.value !== CLONE;
+    showClip();
+  };
 }
+
+let filler = () => {};
 
 let refreshChosen = () => {};
 document.addEventListener("change", (ev) => { if (ev.target.name === "model") setTimeout(() => refreshChosen()); });
 
-registerTab({ id: "speech", family: "speech", mount });
+registerTab({ id: "speech", family: "speech", mount, fill: (p, i) => filler(p, i) });

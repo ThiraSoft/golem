@@ -1,8 +1,11 @@
+import { putRecord } from "./history.js";
 import { registerTab, withModel, chosenModel, api, sse, downloadBlob, el, card, field, empty } from "./studio.js";
 
 const messages = [];
 let busy = false;
 let pending = null; // the picture of a turn taken back, sent with its retry
+let recordId = null; // the conversation's record in the history
+let redraw = () => {};
 
 function mount({ output, bar, settings }) {
   const log = el("div", { class: "chat" });
@@ -13,7 +16,7 @@ function mount({ output, bar, settings }) {
   const figures = el("p", { class: "empty figures" });
   const actions = el("div", { class: "row" },
     el("button", { class: "quiet", onclick: saveMarkdown }, "Download as Markdown"),
-    el("button", { class: "quiet", onclick: () => { messages.length = 0; draw(); figures.textContent = ""; } }, "New conversation"));
+    el("button", { class: "quiet", onclick: () => { messages.length = 0; recordId = null; draw(); figures.textContent = ""; } }, "New conversation"));
 
   const sees = () => { const e = chosenModel("chat"); return e && e.args.includes("-mmproj"); };
   const draw = () => {
@@ -67,8 +70,16 @@ function mount({ output, bar, settings }) {
       if (!ended) throw new Error("The answer stopped before its end: the model may have stopped.");
       const end = performance.now();
       const rate = tokens > 1 && end > first ? (tokens - 1) / ((end - first) / 1000) : 0;
+      const said = rate ? `${rate.toFixed(1)} tokens a second` : `${tokens} tokens`;
+      const firstAfter = `${((first - start) / 1000).toFixed(2)} s`;
+      recordId = await putRecord(recordId, {
+        family: "chat", model: body.model,
+        params: { messages: messages.map((m) => ({ role: m.role, text: m.text, image: m.image || null, reasoning: m.reasoning || "" })) },
+        figures: [["", said], ["first token", firstAfter]],
+        output: { type: "chat", name: "conversation.md", text: markdown() },
+      });
       figures.replaceChildren(
-        el("span", { class: "figure" }, rate ? `${rate.toFixed(1)} tokens a second` : `${tokens} tokens`),
+        el("span", { class: "figure" }, said),
         ` First token after ${((first - start) / 1000).toFixed(2)} s, model loading and prompt included; measured by this page.`);
     } catch (err) {
       // A turn that got no answer is taken back, so that the next one does
@@ -88,12 +99,23 @@ function mount({ output, bar, settings }) {
   output.append(log, figures);
   bar.append(text, send);
   settings.append(card("Conversation", pictureRow, actions));
+  redraw = () => { figures.textContent = ""; draw(); };
   draw();
 }
 
+const markdown = () => messages.map((m) => `**${m.role === "user" ? "You" : "golem"}**\n\n${m.text}\n`).join("\n");
+
 function saveMarkdown() {
-  const md = messages.map((m) => `**${m.role === "user" ? "You" : "golem"}**\n\n${m.text}\n`).join("\n");
-  downloadBlob(new Blob([md], { type: "text/markdown" }), "conversation.md");
+  downloadBlob(new Blob([markdown()], { type: "text/markdown" }), "conversation.md");
 }
 
-registerTab({ id: "chat", family: "chat", mount });
+// fill brings a conversation back from the history, to go on with it; it
+// stays the same record.
+function fill(params, inputs, rec) {
+  if (busy) return;
+  messages.splice(0, messages.length, ...(params.messages || []).map((m) => ({ ...m })));
+  recordId = rec ? rec.id : null;
+  redraw();
+}
+
+registerTab({ id: "chat", family: "chat", mount, fill });

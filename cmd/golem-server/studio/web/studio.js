@@ -2,6 +2,8 @@
 // the card. Tabs register themselves with registerTab and send requests with
 // withModel; the server loads the model a request names.
 
+import { listRecords, clearRecords, onHistory, historyAvailable } from "./history.js";
+
 const families = [
   ["chat", "Chat"], ["image", "Pictures"], ["video", "Video"], ["talk", "Talking head"],
   ["music", "Music"], ["speech", "Speech"], ["listen", "Transcribe"], ["embed", "Embeddings"],
@@ -194,6 +196,103 @@ function renderWork() {
   $("bar").replaceChildren();
   if (tab) tab.mount({ output, bar: $("bar"), settings });
   else output.append(el("p", { class: "empty" }, "This family has no tab yet; its models are served by the API."));
+  history.family = state.family;
+  settings.append(history.card);
+  renderHistory();
+}
+
+// The history card: the outputs kept in this browser, filtered by family.
+const history = { family: null, filter: null, card: null, list: null, chips: null };
+history.list = el("div", { class: "records" });
+history.chips = el("div", { class: "chips" });
+history.card = card("History", history.chips, history.list,
+  el("button", { class: "quiet", onclick: async () => { if (confirm("Forget every output kept in this browser?")) await clearRecords(); } }, "Clear the history"));
+onHistory(() => renderHistory());
+
+const labelOf = (f) => (families.find(([g]) => g === f) || [f, f])[1];
+
+function ago(t) {
+  const s = (Date.now() - t) / 1000;
+  return s < 60 ? "just now" : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 86400 ? `${Math.round(s / 3600)} h ago` : new Date(t).toLocaleDateString();
+}
+
+const thumbs = [];
+async function renderHistory() {
+  const records = await listRecords();
+  for (const u of thumbs.splice(0)) URL.revokeObjectURL(u);
+  if (!historyAvailable()) {
+    history.chips.replaceChildren();
+    history.list.replaceChildren(el("p", { class: "empty" }, "This browser keeps no history here (a private window, or storage refused): outputs are not kept."));
+    return;
+  }
+  const present = [...new Set(records.map((r) => r.family))];
+  const shown = history.filter === "all" ? null : history.family;
+  history.chips.replaceChildren(
+    el("button", { type: "button", class: "chip", "aria-pressed": String(!shown), onclick: () => { history.filter = "all"; renderHistory(); } }, "All"),
+    ...families.filter(([f]) => present.includes(f) || f === history.family).map(([f, l]) =>
+      el("button", { type: "button", class: "chip", "aria-pressed": String(shown === f), onclick: () => { history.filter = null; history.family = f; renderHistory(); } }, l)));
+  const mine = records.filter((r) => !shown || r.family === shown);
+  if (!mine.length) {
+    history.list.replaceChildren(el("p", { class: "empty" }, records.length ? "Nothing of this family yet." : "What you make is kept here, in this browser."));
+    return;
+  }
+  history.list.replaceChildren(...mine.map(recordRow));
+}
+
+function thumb(rec) {
+  const o = rec.output;
+  if (o.blob && (o.type === "image" || o.type === "video")) {
+    const u = URL.createObjectURL(o.blob);
+    thumbs.push(u);
+    return o.type === "image" ? el("img", { src: u, alt: "" }) : el("video", { src: u, muted: true, preload: "metadata" });
+  }
+  return el("span", { class: "glyph" }, { audio: "♪", chat: "…", json: "{}" }[o.type] || "¶");
+}
+
+function recordRow(rec) {
+  const o = rec.output;
+  const acts = [];
+  if (o.blob) acts.push(el("button", { class: "quiet", onclick: () => downloadBlob(o.blob, o.name) }, "Download"));
+  else if (o.text !== undefined) acts.push(el("button", { class: "quiet", onclick: () => downloadBlob(new Blob([o.text], { type: o.type === "json" ? "application/json" : "text/plain" }), o.name) }, "Download"));
+  if (state.tabs[rec.family] && state.tabs[rec.family].fill) acts.push(el("button", { class: "quiet", onclick: () => replay(rec) }, "Replay"));
+  if (o.blob) {
+    for (const [f, tab] of Object.entries(state.tabs)) {
+      if (tab.takes && tab.takes.includes(o.type) && f !== rec.family) {
+        acts.push(el("button", { class: "quiet", onclick: () => useIn(f, o.type, o.blob) }, `Use in ${labelOf(f)}`));
+      }
+    }
+  }
+  const figs = (rec.figures || []).map(([l, t]) => `${l} ${t}`).join(" · ");
+  const params = Object.entries(rec.params || {}).filter(([, v]) => v !== undefined && v !== "" && typeof v !== "object");
+  return el("div", { class: "record" }, el("div", { class: "thumb" }, thumb(rec)),
+    el("div", { class: "what" },
+      el("div", {}, el("strong", {}, nameOf(rec.model)), el("small", {}, ` ${labelOf(rec.family)}, ${ago(rec.time)}`)),
+      figs ? el("div", { class: "figs" }, figs) : null,
+      params.length ? el("details", {}, el("summary", {}, "Parameters"),
+        el("dl", {}, params.map(([k, v]) => [el("dt", {}, k), el("dd", {}, String(v))]))) : null,
+      el("div", { class: "acts" }, acts)));
+}
+
+// switchTo opens a family's tab, mounted, and gives it back.
+function switchTo(family, model) {
+  state.family = family;
+  location.hash = family;
+  if (model && state.entries.some((e) => e.id === model && e.status.present)) {
+    state.chosen[family] = model;
+    localStorage.setItem("golem.chosen", JSON.stringify(state.chosen));
+  }
+  render();
+  return state.tabs[family];
+}
+
+function replay(rec) {
+  const tab = switchTo(rec.family, rec.model);
+  if (tab && tab.fill) tab.fill(rec.params || {}, rec.inputs || {}, rec);
+}
+
+function useIn(family, type, blob) {
+  const tab = switchTo(family);
+  if (tab && tab.take) tab.take(type, blob);
 }
 
 // card is a card of the settings column; folded starts closed.

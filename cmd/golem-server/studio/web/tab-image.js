@@ -1,3 +1,4 @@
+import { addRecord } from "./history.js";
 import { registerTab, withModel, chosenModel, api, sse, downloadBlob, el, card, field, choiceGrid, empty } from "./studio.js";
 
 // The comparison: Krea 2's two speeds by its three precisions, one seed.
@@ -103,6 +104,9 @@ function mount({ output, bar: barSlot, settings }) {
           const params = { ...req, seed: d.seed };
           delete params.stream;
           const tm = d.timings || {};
+          addRecord({ family: "image", model: chosenModel("image").id, params,
+            figures: [["", tm.sample_ms ? `${secs(tm.sample_ms)} sampling` : `${((end - start) / 1000).toFixed(1)} s`]],
+            output: { type: "image", name: `golem-${d.seed}.png`, blob } });
           const load = tm.load_ms ? `, ${secs(tm.load_ms)} reading the model` : "";
           out.replaceChildren(
             el("img", { src: show(blob), alt: req.prompt }),
@@ -145,6 +149,9 @@ function mount({ output, bar: barSlot, settings }) {
         try {
           const r = await drawOne({ ...base, speed: s, precision: p }, (step, n) => c.replaceChildren(el("div", { class: "empty" }, `Step ${step} of ${n}`)));
           const url = show(r.blob);
+          addRecord({ family: "image", model: "krea2", params: { ...base, speed: s, precision: p },
+            figures: [["", r.timings.sample_ms ? `${secs(r.timings.sample_ms)} sampling` : ""]],
+            output: { type: "image", name: `golem-${base.seed}-${s}-${p}.png`, blob: r.blob } });
           c.replaceChildren(
             el("a", { href: url, download: `golem-${base.seed}-${s}-${p}.png`, title: "Download this picture" }, el("img", { src: url, alt: `${s}, ${p}` })),
             el("figcaption", {}, el("span", { class: "figure" }, r.timings.sample_ms ? secs(r.timings.sample_ms) : "")));
@@ -163,11 +170,21 @@ function mount({ output, bar: barSlot, settings }) {
   settings.append(card("Picture", el("div", { class: "field" }, el("label", {}, "Size"), sizeGrid.el), el("div", { class: "fields" }, field("Steps", steps), field("Seed", seed))), kreaCard);
   refresh();
   refreshChosen = refresh;
+  filler = (params) => {
+    prompt.value = params.prompt || "";
+    if (params.size) size.value = params.size;
+    if (params.steps) steps.value = params.steps;
+    seed.value = params.seed ?? "";
+    pick(params.speed || "normal", params.precision || "fp16");
+    refresh();
+  };
 }
+
+let filler = () => {};
 
 // One listener for the page's life: the shelf's choice of model shows or
 // hides Krea 2's settings in whichever mount is current.
 let refreshChosen = () => {};
 document.addEventListener("change", (ev) => { if (ev.target.name === "model") setTimeout(() => refreshChosen()); });
 
-registerTab({ id: "image", family: "image", mount });
+registerTab({ id: "image", family: "image", mount, fill: (params) => filler(params), takes: [] });

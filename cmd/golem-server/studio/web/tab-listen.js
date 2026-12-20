@@ -1,3 +1,4 @@
+import { addRecord } from "./history.js";
 import { registerTab, chosenModel, api, downloadBlob, el, card } from "./studio.js";
 import { RATE, toInt16, pieces, decode24k } from "./audio.js";
 
@@ -48,7 +49,7 @@ function mount({ output, bar, settings }) {
     save.hidden = true;
     finalText = "";
     start.disabled = true; file.disabled = pickFile.disabled = true;
-    const s = { pending: [], sent: 0, words: [], chain: Promise.resolve() };
+    const s = { pending: [], sent: 0, words: [], chain: Promise.resolve(), entry, source: "the microphone" };
     session = s;
     return s;
   };
@@ -73,7 +74,13 @@ function mount({ output, bar, settings }) {
       } else if (d.final !== undefined) {
         finalText = d.final;
         transcript.replaceChildren(el("span", {}, d.final || "(nothing heard)"));
-        figures.replaceChildren(onFinal(s.sent / 2 / RATE));
+        const fig = onFinal(s.sent / 2 / RATE);
+        figures.replaceChildren(fig);
+        if (d.final) {
+          addRecord({ family: "listen", model: s.entry.id, params: { source: s.source },
+            figures: [["", fig.firstChild ? fig.firstChild.textContent : ""], ["", `${(s.sent / 2 / RATE).toFixed(1)} s of audio`]],
+            output: { type: "text", name: `golem-transcript-${Date.now()}.txt`, text: d.final + "\n" } });
+        }
         save.hidden = !d.final;
         finish();
         status.textContent = "Done.";
@@ -180,6 +187,7 @@ function mount({ output, bar, settings }) {
     if (!entry || !f || session) return;
     const s = begin(entry);
     s.file = true;
+    s.source = f.name;
     status.textContent = `Reading ${f.name}…`;
     let samples;
     try { samples = await decode24k(f); } catch (err) { finish(`Unreadable recording: ${err.message}`); return; }
@@ -197,6 +205,15 @@ function mount({ output, bar, settings }) {
     if (session === s && !s.cut) await fetch(`/studio/api/listen/${s.id}/end`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
   });
 
+  shower = (rec) => {
+    if (session) return;
+    finalText = rec.output.text.trimEnd();
+    transcript.replaceChildren(el("span", {}, finalText));
+    figures.replaceChildren(el("p", { class: "empty" }, `${rec.params.source}, ${(rec.figures || []).map(([, t]) => t).join(", ")}`));
+    status.textContent = "From the history.";
+    save.hidden = false;
+  };
+
   save.addEventListener("click", () => downloadBlob(new Blob([finalText + "\n"], { type: "text/plain" }), `golem-transcript-${Date.now()}.txt`));
 
   output.append(status, transcript, figures, el("div", { class: "row" }, save));
@@ -205,4 +222,9 @@ function mount({ output, bar, settings }) {
     "The microphone is sent every 200 ms and the words come back as they are heard. A file goes as fast as the model takes it, which measures its speed.")));
 }
 
-registerTab({ id: "listen", family: "listen", mount });
+// fill shows a transcription from the history: there is nothing to run again
+// without its audio.
+function fill(params, inputs, rec) { shower(rec); }
+let shower = () => {};
+
+registerTab({ id: "listen", family: "listen", mount, fill });
