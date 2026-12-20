@@ -77,7 +77,13 @@ served too, as `found:<file name>`.
 
 At `/` the studio, a page, lists the models by family, downloads the missing
 ones (resumed after a cut, checked against the catalogue's hash), and tries
-chat and pictures. Downloads are allowed when the server listens on the
+chat, pictures, speech (a shipped voice or a clip, played as it streams) and
+live transcription from the microphone. A browser cannot stream a request
+body over HTTP/1.1, so the page feeds the live route through
+`/studio/api/listen`: it opens a session, posts the microphone every 200 ms,
+and reads the words as server-sent events; a session no audio reaches for ten
+seconds is ended. A live transcription or a synthesis shows in the wait for a
+model change like a song does, with the same offer to end it. Downloads are allowed when the server listens on the
 loopback only; `-downloads` allows them elsewhere. A model whose licence must
 be accepted first (FLUX 3) needs the licence accepted on Hugging Face and
 `HF_TOKEN` in the server's environment; golem sends the token to
