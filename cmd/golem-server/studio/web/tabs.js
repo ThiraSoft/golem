@@ -1,3 +1,4 @@
 // The tabs of the families, each a module that calls registerTab.
 import "./tab-chat.js";
 import "./tab-image.js";
+import "./tab-speech.js";

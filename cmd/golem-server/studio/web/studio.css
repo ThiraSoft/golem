@@ -15,6 +15,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body { margin: 0; min-height: 100vh; }
 button, input, select, textarea { font: inherit; color: inherit; }
 a { color: var(--seam); }
@@ -145,3 +146,12 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
 .compare .figure { font-size: 1.1rem; }
 .picture:has(.compare) { grid-template-columns: 1fr; }
 .compare .side { align-self: center; }
+
+/* Speech and listening */
+.clone { border-left: 2px solid var(--stone); padding-left: 1rem; margin: .75rem 0; }
+.figure-inline { color: var(--mist); font-variant-numeric: tabular-nums; }
+.figure-note { color: var(--mist); font-variant-numeric: tabular-nums; }
+.speech-out audio { display: block; width: 100%; max-width: 32rem; margin: .75rem 0; }
+.work input[type=range] { width: 100%; padding: 0; accent-color: var(--seam); }
+.transcript { font-size: 1.15rem; line-height: 1.5; color: #fff; min-height: 3rem; }
+.transcript .partial { color: var(--dim); }

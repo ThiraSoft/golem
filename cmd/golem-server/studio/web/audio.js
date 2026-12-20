@@ -1,0 +1,70 @@
+// Audio helpers shared by the Speech and Listen tabs: 16-bit PCM, WAV, clips.
+
+export const RATE = 24000;
+
+// wavBlob wraps 16-bit mono PCM bytes in a WAV with its real sizes.
+export function wavBlob(chunks, rate = RATE) {
+  const n = chunks.reduce((a, c) => a + c.length, 0);
+  const h = new DataView(new ArrayBuffer(44));
+  const s = (o, t) => [...t].forEach((c, i) => h.setUint8(o + i, c.charCodeAt(0)));
+  s(0, "RIFF"); h.setUint32(4, 36 + n, true); s(8, "WAVE"); s(12, "fmt ");
+  h.setUint32(16, 16, true); h.setUint16(20, 1, true); h.setUint16(22, 1, true);
+  h.setUint32(24, rate, true); h.setUint32(28, rate * 2, true); h.setUint16(32, 2, true); h.setUint16(34, 16, true);
+  s(36, "data"); h.setUint32(40, n, true);
+  return new Blob([h, ...chunks], { type: "audio/wav" });
+}
+
+// toInt16 turns samples in [-1, 1] into 16-bit little-endian bytes.
+export function toInt16(f32) {
+  const out = new Uint8Array(f32.length * 2);
+  const v = new DataView(out.buffer);
+  for (let i = 0; i < f32.length; i++) v.setInt16(2 * i, Math.max(-32768, Math.min(32767, Math.round(f32[i] * 32768))), true);
+  return out;
+}
+
+// toFloat reads 16-bit little-endian bytes (an even count) as samples.
+export function toFloat(bytes) {
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const out = new Float32Array(bytes.byteLength >> 1);
+  for (let i = 0; i < out.length; i++) out[i] = v.getInt16(2 * i, true) / 32768;
+  return out;
+}
+
+// clipFrom decodes any recording the browser reads into 24 kHz mono, and
+// returns its seconds and the WAV as a data URL, which the server takes as
+// a voice.
+export async function clipFrom(blob) {
+  const raw = await blob.arrayBuffer();
+  const ctx = new OfflineAudioContext(1, 1, RATE);
+  const decoded = await ctx.decodeAudioData(raw);
+  const frames = Math.ceil(decoded.duration * RATE);
+  const off = new OfflineAudioContext(1, frames, RATE);
+  const src = off.createBufferSource();
+  src.buffer = decoded;
+  src.connect(off.destination); // a mono destination mixes the channels down
+  src.start();
+  const mono = (await off.startRendering()).getChannelData(0);
+  const wav = wavBlob([toInt16(mono)]);
+  const url = await new Promise((res) => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(wav); });
+  return { seconds: mono.length / RATE, dataURL: url };
+}
+
+// Player schedules PCM pieces back to back as they arrive.
+export class Player {
+  constructor() { this.ctx = new AudioContext(); this.at = 0; this.carry = null; }
+  push(bytes) {
+    if (this.carry) { const b = new Uint8Array(this.carry.length + bytes.length); b.set(this.carry); b.set(bytes, this.carry.length); bytes = b; this.carry = null; }
+    if (bytes.length & 1) { this.carry = bytes.slice(-1); bytes = bytes.slice(0, -1); }
+    if (!bytes.length) return;
+    const f = toFloat(bytes);
+    const buf = this.ctx.createBuffer(1, f.length, RATE);
+    buf.copyToChannel(f, 0);
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(this.ctx.destination);
+    this.at = Math.max(this.at, this.ctx.currentTime + 0.05);
+    src.start(this.at);
+    this.at += buf.duration;
+  }
+  close() { this.ctx.close(); }
+}
