@@ -65,6 +65,43 @@
    ]
   },
   {
+   "id": "gemma4-12b",
+   "family": "chat",
+   "name": "Gemma 4 12B (Q4_K_M), with vision",
+   "card_gb": 9,
+   "notes": "About 60 tokens a second on an RX 9070 XT; its vision is the encoder-free kind, a light projector",
+   "licence": {
+    "name": "Apache 2.0",
+    "url": "https://huggingface.co/lmstudio-community/gemma-4-12B-it-GGUF",
+    "gated": false
+   },
+   "args": [
+    "-model",
+    "{dest:gguf/gemma-4-12B-it-Q4_K_M.gguf}",
+    "-mmproj",
+    "{dest:gguf/mmproj-gemma-4-12B-it-BF16.gguf}",
+    "-vulkan"
+   ],
+   "options": [
+    "context",
+    "parallel"
+   ],
+   "files": [
+    {
+     "url": "https://huggingface.co/lmstudio-community/gemma-4-12B-it-GGUF/resolve/ad4c92b806b5efd34055a9343e022736ad182634/gemma-4-12B-it-Q4_K_M.gguf",
+     "dest": "gguf/gemma-4-12B-it-Q4_K_M.gguf",
+     "size": 7381384864,
+     "sha256": "e4db6f8c1e48f7297069fa23ca3ff34e0b0155f8de5485498ed9a0e59944bc8c"
+    },
+    {
+     "url": "https://huggingface.co/lmstudio-community/gemma-4-12B-it-GGUF/resolve/ad4c92b806b5efd34055a9343e022736ad182634/mmproj-gemma-4-12B-it-BF16.gguf",
+     "dest": "gguf/mmproj-gemma-4-12B-it-BF16.gguf",
+     "size": 175115296,
+     "sha256": "7fd884a5f7d9ee60f6b88e5b51287151e547454b2b60a4a6270bb5434310ad0e"
+    }
+   ]
+  },
+  {
    "id": "gemma4-26b",
    "family": "chat",
    "name": "Gemma 4 26B A4B QAT (Q4_0), with vision",
