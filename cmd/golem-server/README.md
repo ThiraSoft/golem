@@ -31,6 +31,8 @@ The endpoints:
 | `GET /health` | server health check (requires `-yue2`) |
 | `GET /props` | server capabilities, model context and request defaults (requires `-yue2`) |
 | `GET /v1/models` | the loaded models, for clients that probe at startup |
+| `GET /busy` | whether work outlives the requests in flight, `{"busy", "why"}`: a song generating, or finished and not fetched |
+| `POST /busy/cancel` | give that work up: the songs generating, or when none is, the unfetched results |
 
 ## Models on demand
 
@@ -50,7 +52,17 @@ A request for another model than the loaded one waits: what is in flight
 finishes, the child is replaced, then every request waiting for the new model
 goes. A stream of requests for the loaded model does not keep the others
 waiting. A request waits at most `-switch-timeout` (10 minutes) and is then
-answered 503. Changing model costs the new model's load: about a second and a
+answered 503.
+
+A song outlives its request: `/synth` answers at once, the song generates
+behind it, and its result waits for `GET /job?…&result`. Before replacing a
+child, the server asks its `GET /busy` every second and waits while a song
+generates, or while one finished less than ten minutes ago has not been
+fetched. It never gives a song up on its own: the studio shows the wait and
+offers to cancel the song (or drop the result), and "Free the card" goes past
+it. A request that times out meanwhile is told what holds the card.
+
+Changing model costs the new model's load: about a second and a
 half for Qwen3 4B, under a second for Krea 2, whose DiT is read at its first
 picture, measured on an RX 9070 XT from the page cache.
 
