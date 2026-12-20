@@ -258,3 +258,17 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
 .figure.big { font-size: 2.6rem; }
 .bar-note { flex: 1; margin: 0; align-self: center; color: var(--dim); }
 @media (max-width: 800px) { .pair { grid-template-columns: 1fr; } }
+.decide-in { display: grid; grid-template-columns: 1fr 1.4fr; gap: .75rem; }
+.decide-in textarea { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: .85rem; }
+.decided { margin-top: 1rem; display: grid; gap: .9rem; justify-items: start; }
+.answer { width: 100%; }
+.answer-head { margin-bottom: .3rem; }
+.answer-head small { color: var(--dim); }
+.bars { display: grid; gap: .25rem; }
+.bar-row { display: grid; grid-template-columns: minmax(5rem, 12rem) minmax(0, 1fr) 4.5rem; gap: .6rem; align-items: center; color: var(--dim); font-size: .9rem; }
+.bar-row.pick { color: #fff; }
+.bar-track { height: .55rem; background: var(--stone); border-radius: 99px; overflow: hidden; }
+.bar-fill { display: block; height: 100%; background: var(--slate); }
+.bar-row.pick .bar-fill { background: var(--seam); }
+.bar-value { text-align: right; font-variant-numeric: tabular-nums; }
+@media (max-width: 800px) { .decide-in { grid-template-columns: 1fr; } .bar-row { grid-template-columns: 6rem minmax(0, 1fr) 4rem; } }

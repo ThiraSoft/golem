@@ -111,7 +111,10 @@ function renderFamilies() {
 // The families whose model card lists other families' entries too: a
 // decision is answered by Laya or by a chat model.
 const alsoServes = { decide: ["chat"] };
-const shelfOf = (family) => state.entries.filter((e) => e.family === family || (alsoServes[family] || []).includes(e.family));
+const shelfOf = (family) => [
+  ...state.entries.filter((e) => e.family === family),
+  ...state.entries.filter((e) => (alsoServes[family] || []).includes(e.family)),
+];
 
 function renderShelf() {
   const of = shelfOf(state.family);

@@ -7,3 +7,4 @@ import "./tab-video.js";
 import "./tab-talk.js";
 import "./tab-music.js";
 import "./tab-embed.js";
+import "./tab-decide.js";
