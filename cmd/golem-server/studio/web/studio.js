@@ -180,9 +180,15 @@ async function warm(e) {
 async function verify(e, button) {
   button.disabled = true;
   button.textContent = "Verifying, this reads every byte";
-  const r = await (await api(`/studio/api/verify/${e.id}`, { body: {} })).json();
-  button.textContent = r.ok ? "Verified" : "Damaged";
-  button.title = r.error || "";
+  try {
+    const r = await (await api(`/studio/api/verify/${e.id}`, { body: {} })).json();
+    button.textContent = !r.ok ? "Damaged" : r.checked ? "Verified" : "No hash to check";
+    button.title = r.error || (r.checked ? "" : "A file found on disk has no catalogued hash.");
+  } catch (err) {
+    button.textContent = "Verify";
+    button.title = err.message;
+    button.disabled = false;
+  }
 }
 
 async function showLog() {

@@ -42,13 +42,13 @@ func TestVerifyNamesBadFile(t *testing.T) {
 	writeSized(t, filepath.Join(root, "bad"), 3)
 	zeros3 := "709e80c88487a2411e1ee4dfb9f22a861492d20c4765150c0c794abd70f8147c" // sha256 of three zero bytes
 	e := Entry{Files: []File{{Dest: "good", Size: 3, SHA256: zeros3}, {Dest: "bad", Size: 3, SHA256: strings.Repeat("0", 64)}}}
-	err := Verify(root, e)
+	_, err := Verify(root, e)
 	if err == nil || !strings.Contains(err.Error(), "bad") {
 		t.Fatalf("err %v", err)
 	}
 	e.Files = e.Files[:1]
-	if err := Verify(root, e); err != nil {
-		t.Fatal(err)
+	if n, err := Verify(root, e); err != nil || n != 1 {
+		t.Fatal(n, err)
 	}
 }
 

@@ -149,11 +149,12 @@ func Handler(cfg Config, c *Catalog, d *Downloads, s *Supervisor, r *Router, h *
 			refuse(w, http.StatusNotFound, "no such model")
 			return
 		}
-		if err := Verify(cfg.Root, e); err != nil {
-			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		n, err := Verify(cfg.Root, e)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error(), "checked": n})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "checked": n})
 	})
 	mux.Handle("GET /studio/api/events", h)
 	mux.HandleFunc("GET /v1/models", r.Models)

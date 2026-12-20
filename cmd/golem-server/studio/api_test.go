@@ -163,3 +163,27 @@ func TestStudioAPIRefusesOtherOrigin(t *testing.T) {
 		t.Fatalf("same origin: %d %s", rec.Code, rec.Body)
 	}
 }
+
+// A model with no catalogued hash (a GGUF found on disk) is not reported
+// verified: there was nothing to check it against.
+func TestVerifyFoundHasNothingToCheck(t *testing.T) {
+	a := newAPIFixture(t, true)
+	if err := os.MkdirAll(filepath.Join(a.root, "gguf"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := tensors.WriteGGUF(filepath.Join(a.root, "gguf", "stray.gguf"), map[string]any{"general.architecture": "qwen3"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	a.f.r.Rescan()
+	rec := do(t, a.h, "POST", "/studio/api/verify/found:stray.gguf", `{}`)
+	var got struct {
+		OK      bool `json:"ok"`
+		Checked int  `json:"checked"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || !got.OK || got.Checked != 0 {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), `"checked":0`) {
+		t.Fatalf("checked count missing: %s", rec.Body)
+	}
+}

@@ -39,21 +39,23 @@ func Scan(root string, e Entry) Status {
 	return s
 }
 
-// Verify hashes every file that has a catalogued hash.
-func Verify(root string, e Entry) error {
+// Verify hashes every file that has a catalogued hash and says how many
+// it checked: none for a GGUF found on disk, which has no hash to match.
+func Verify(root string, e Entry) (checked int, err error) {
 	for _, f := range e.Files {
 		if f.SHA256 == "" {
 			continue
 		}
 		got, err := hashFile(filepath.Join(root, filepath.FromSlash(f.Dest)))
 		if err != nil {
-			return fmt.Errorf("%s: %w", f.Dest, err)
+			return checked, fmt.Errorf("%s: %w", f.Dest, err)
 		}
 		if got != f.SHA256 {
-			return fmt.Errorf("%s: SHA-256 %s, catalogue says %s", f.Dest, got, f.SHA256)
+			return checked, fmt.Errorf("%s: SHA-256 %s, catalogue says %s", f.Dest, got, f.SHA256)
 		}
+		checked++
 	}
-	return nil
+	return checked, nil
 }
 
 func hashFile(path string) (string, error) {
