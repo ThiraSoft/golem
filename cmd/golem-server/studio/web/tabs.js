@@ -4,3 +4,4 @@ import "./tab-image.js";
 import "./tab-speech.js";
 import "./tab-listen.js";
 import "./tab-video.js";
+import "./tab-talk.js";
