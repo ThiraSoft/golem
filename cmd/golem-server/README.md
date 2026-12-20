@@ -493,7 +493,9 @@ curl -s localhost:8083/v1/images/generations \
 It is OpenAI's endpoint with what the ComfyUI mobile front sends beside it:
 `negative_prompt`, `steps` (8), `cfg` (1, which never reads the negative
 prompt) and `seed` (drawn when absent or -1). The answer is one picture as
-`b64_json`, a PNG, and the `seed` that drew it. `n` above 1 and
+`b64_json`, a PNG, the `seed` that drew it, and `timings`: where the time went,
+in milliseconds (`encode_ms`, `load_ms` for the DiT when it was not on the
+card, `sample_ms`, `decode_ms`, `total_ms`). `n` above 1 and
 `response_format: url` are refused. One picture is drawn at a time.
 
 `speed` (Krea 2, from text) trades the seed's picture for time: `ramp` draws

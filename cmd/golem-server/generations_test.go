@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ThiraSoft/golem/krea2"
 	"github.com/ThiraSoft/golem/sample"
@@ -56,7 +57,7 @@ func (f *fakeImager) Generate(r PictureRequest, progress krea2.Progress) (*image
 			progress(i, r.Steps)
 		}
 	}
-	return image.NewNRGBA(image.Rect(0, 0, r.Width, r.Height)), krea2.Timings{}, nil
+	return image.NewNRGBA(image.Rect(0, 0, r.Width, r.Height)), krea2.Timings{Sample: 1500 * time.Millisecond, Total: 2 * time.Second}, nil
 }
 
 func generate(t *testing.T, body string) (*fakeImager, *httptest.ResponseRecorder) {
@@ -475,5 +476,26 @@ func TestKreaPrecisionAndSpeed(t *testing.T) {
 	_, rec := generate(t, `{"prompt":"a cat","precision":"fp8_native"}`)
 	if rec.Code != 400 {
 		t.Fatalf("precision accepted outside Krea 2: %d", rec.Code)
+	}
+}
+
+// The answer says where the time went, so that a client can show the
+// sampling alone, without the model's loading.
+func TestGenerationReportsTimings(t *testing.T) {
+	_, rec := generate(t, `{"prompt":"a cat"}`)
+	var got struct {
+		Data []struct {
+			Timings map[string]float64 `json:"timings"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || len(got.Data) != 1 {
+		t.Fatalf("%v %s", err, rec.Body)
+	}
+	if tm := got.Data[0].Timings; tm["sample_ms"] != 1500 || tm["total_ms"] != 2000 {
+		t.Fatalf("timings %v", tm)
+	}
+	_, rec = generate(t, `{"prompt":"a cat","stream":true}`)
+	if !strings.Contains(rec.Body.String(), `"sample_ms":1500`) {
+		t.Fatalf("streamed: %s", rec.Body)
 	}
 }

@@ -335,7 +335,7 @@ func (s *Server) generations(w http.ResponseWriter, r *http.Request) {
 		s.streamGeneration(w, req, k)
 		return
 	}
-	png, err := s.draw(w, k, nil)
+	png, tm, err := s.draw(w, k, nil)
 	if err != nil {
 		refuse(w, http.StatusInternalServerError, "server_error", err.Error())
 		return
@@ -346,25 +346,37 @@ func (s *Server) generations(w http.ResponseWriter, r *http.Request) {
 			"b64_json":       base64.StdEncoding.EncodeToString(png),
 			"revised_prompt": req.Prompt,
 			"seed":           k.Seed,
+			"timings":        timingsJSON(tm),
 		}},
 	})
 }
 
+// timingsJSON is where a picture's time went, in milliseconds: encode
+// (the prompt, a starting picture), load (the DiT, when it was not on the
+// card), sample, decode.
+func timingsJSON(tm krea2.Timings) map[string]int64 {
+	return map[string]int64{
+		"encode_ms": tm.Encode.Milliseconds(), "load_ms": tm.Load.Milliseconds(),
+		"sample_ms": tm.Sample.Milliseconds(), "decode_ms": tm.Decode.Milliseconds(),
+		"total_ms": tm.Total.Milliseconds(),
+	}
+}
+
 // draw draws the picture and returns it as a PNG, noting its cost for the
 // log line.
-func (s *Server) draw(w http.ResponseWriter, k PictureRequest, progress krea2.Progress) ([]byte, error) {
+func (s *Server) draw(w http.ResponseWriter, k PictureRequest, progress krea2.Progress) ([]byte, krea2.Timings, error) {
 	img, tm, err := s.imager.Generate(k, progress)
 	if err != nil {
-		return nil, err
+		return nil, tm, err
 	}
 	var buf bytes.Buffer
 	if err := s.imager.WritePNG(&buf, img, k); err != nil {
-		return nil, err
+		return nil, tm, err
 	}
 	if rec, ok := w.(*recorder); ok {
 		rec.reason = fmt.Sprintf("%dx%d, %d steps, seed %d, %s", k.Width, k.Height, k.Steps, k.Seed, tm.Total.Round(time.Millisecond))
 	}
-	return buf.Bytes(), nil
+	return buf.Bytes(), tm, nil
 }
 
 // streamGeneration answers with server-sent events, named as OpenAI names
@@ -386,7 +398,7 @@ func (s *Server) streamGeneration(w http.ResponseWriter, req generationRequest, 
 		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, data)
 		flusher.Flush()
 	}
-	png, err := s.draw(w, k, func(step, steps int) {
+	png, tm, err := s.draw(w, k, func(step, steps int) {
 		send("image_generation.progress", map[string]any{"step": step, "steps": steps})
 	})
 	if err != nil {
@@ -398,6 +410,7 @@ func (s *Server) streamGeneration(w http.ResponseWriter, req generationRequest, 
 		"b64_json":       base64.StdEncoding.EncodeToString(png),
 		"revised_prompt": req.Prompt,
 		"seed":           k.Seed,
+		"timings":        timingsJSON(tm),
 	})
 }
 
