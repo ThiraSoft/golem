@@ -403,3 +403,39 @@ func TestProbeNeverQueues(t *testing.T) {
 		t.Fatalf("the probe brought YuE2 back: %+v", st)
 	}
 }
+
+// Freeing the card also drops the changes waiting for it: a queued model
+// does not load right after the user asked for the card back.
+func TestStopDropsQueue(t *testing.T) {
+	f := newRouterFixture(t, time.Minute)
+	srv := httptest.NewServer(f.r)
+	defer srv.Close()
+	resp, _ := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"a"}`))
+	resp.Body.Close()
+	go func() {
+		resp, err := http.Post(srv.URL+"/slow?ms=500", "application/json", strings.NewReader(`{"model":"a"}`))
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	got := make(chan int)
+	go func() {
+		resp, err := http.Post(srv.URL+"/v1/images/generations", "application/json", strings.NewReader(`{"model":"b"}`))
+		if err != nil {
+			got <- 0
+			return
+		}
+		resp.Body.Close()
+		got <- resp.StatusCode
+	}()
+	time.Sleep(100 * time.Millisecond)
+	f.r.Stop()
+	if code := <-got; code != http.StatusServiceUnavailable {
+		t.Fatalf("queued request: %d", code)
+	}
+	time.Sleep(700 * time.Millisecond)
+	if st := f.s.State(); st.State != "stopped" || pidOf(t, f.b) != 0 {
+		t.Fatalf("the card was taken again: %+v", st)
+	}
+}

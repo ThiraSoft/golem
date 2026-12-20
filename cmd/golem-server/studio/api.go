@@ -116,7 +116,7 @@ func Handler(cfg Config, c *Catalog, d *Downloads, s *Supervisor, r *Router, h *
 		writeJSON(w, http.StatusOK, s.State())
 	})
 	mux.HandleFunc("POST /studio/api/stop", func(w http.ResponseWriter, req *http.Request) {
-		s.Stop()
+		r.Stop()
 		writeJSON(w, http.StatusOK, s.State())
 	})
 	mux.HandleFunc("GET /studio/api/log", func(w http.ResponseWriter, req *http.Request) {

@@ -57,6 +57,7 @@ type Supervisor struct {
 	cancelStart context.CancelFunc
 	log         []string
 	inflight    int
+	gen         int // counts Stop and Close: a Load asked before one is void
 	idle        chan struct{} // closed when inflight drops to 0
 }
 
@@ -142,10 +143,29 @@ func (s *Supervisor) addLog(line string) {
 // Load makes e the child, stopping the one before. It returns once e is
 // ready, has failed, or ctx is done.
 func (s *Supervisor) Load(ctx context.Context, e Entry) error {
+	return s.LoadAt(ctx, e, s.Gen())
+}
+
+// Gen is the count of Stop and Close so far.
+func (s *Supervisor) Gen() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gen
+}
+
+// ErrStopped is a load asked before a Stop that came first to the card.
+var ErrStopped = errors.New("the card was freed")
+
+// LoadAt is Load, void if a Stop or Close came after gen was read: a
+// change decided before the user freed the card does not undo it.
+func (s *Supervisor) LoadAt(ctx context.Context, e Entry, gen int) error {
 	s.loads.Lock()
 	defer s.loads.Unlock()
 	if s.closed {
 		return errors.New("the server is shutting down")
+	}
+	if s.Gen() != gen {
+		return ErrStopped
 	}
 
 	s.mu.Lock()
@@ -296,6 +316,7 @@ func (s *Supervisor) Load(ctx context.Context, e Entry) error {
 // Stop puts the child away, a start included, and frees the card.
 func (s *Supervisor) Stop() error {
 	s.mu.Lock()
+	s.gen++
 	if s.cancelStart != nil {
 		s.cancelStart()
 	}
@@ -309,6 +330,7 @@ func (s *Supervisor) Stop() error {
 // Close stops the child for good: no Load starts another after it.
 func (s *Supervisor) Close() {
 	s.mu.Lock()
+	s.gen++
 	if s.cancelStart != nil {
 		s.cancelStart()
 	}

@@ -67,9 +67,11 @@ func FamilyOf(path string) string {
 // want is a change of model some requests wait for.
 type want struct {
 	entry   Entry
-	waiters int
-	done    chan struct{} // closed once the child is ready or failed
-	err     error
+	waiters   int
+	done      chan struct{} // closed once the child is ready or failed
+	err       error
+	status    int  // the answer for err: 502 for a failed start, 503 for a stop
+	cancelled bool // the card was freed while it waited
 	grants  []func() // releases the driver acquired, one a waiter
 	addr    string
 }
@@ -311,6 +313,9 @@ func (r *Router) ensure(ctx context.Context, e Entry) (addr string, release func
 	case <-w.done:
 		// Ready, or failed, even if the wait ended at the same moment.
 		if w.err != nil {
+			if w.status != 0 {
+				return "", nil, w.status, w.err
+			}
 			return "", nil, http.StatusBadGateway, w.err
 		}
 		release, w.grants = w.grants[0], w.grants[1:]
@@ -361,17 +366,21 @@ func (r *Router) drive() {
 
 		r.sup.WaitIdle(context.Background())
 		r.mu.Lock()
-		if w.waiters == 0 {
-			// Everyone who wanted it went away while the card drained: the
-			// loaded model stays for those still using it.
+		if w.waiters == 0 || w.cancelled {
+			// Everyone who wanted it went away while the card drained, or
+			// the card was freed: the change is not made.
 			r.queue = r.queue[1:]
-			w.err = errors.New("abandoned")
+			w.err, w.status = errors.New("the card was freed before this model could load"), http.StatusServiceUnavailable
 			close(w.done)
 			r.mu.Unlock()
 			continue
 		}
+		gen := r.sup.Gen()
 		r.mu.Unlock()
-		err := r.sup.Load(context.Background(), w.entry)
+		err := r.sup.LoadAt(context.Background(), w.entry, gen)
+		if errors.Is(err, ErrStopped) || errors.Is(err, context.Canceled) {
+			w.status = http.StatusServiceUnavailable
+		}
 
 		r.mu.Lock()
 		r.queue = r.queue[1:]
@@ -440,4 +449,25 @@ func (r *Router) familyOf(id string) string {
 		}
 	}
 	return ""
+}
+
+// Stop frees the card and drops the changes waiting for it: what the
+// user asked for is a free card, not the next model in the queue.
+func (r *Router) Stop() {
+	r.mu.Lock()
+	for i, w := range r.queue {
+		if i == 0 && r.driving {
+			w.cancelled = true // drive owns the head; it drops it
+			continue
+		}
+		w.err, w.status = errors.New("the card was freed before this model could load"), http.StatusServiceUnavailable
+		close(w.done)
+	}
+	if len(r.queue) > 0 && r.driving {
+		r.queue = r.queue[:1]
+	} else {
+		r.queue = nil
+	}
+	r.mu.Unlock()
+	r.sup.Stop()
 }
