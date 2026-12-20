@@ -89,6 +89,11 @@ func TestEmbeddedSpeechEntries(t *testing.T) {
 		if !e.Clone && (len(e.Voices) == 0 || e.DefaultVoice == "") {
 			t.Errorf("%s: no voice to speak with", e.ID)
 		}
+		// The voice the page shows as the default is the one the child
+		// takes for a request that names none.
+		if e.DefaultVoice != "" && !strings.Contains(strings.Join(e.Args, " "), "-tts-voice "+e.DefaultVoice) {
+			t.Errorf("%s: default voice %q not passed to the child: %v", e.ID, e.DefaultVoice, e.Args)
+		}
 		if e.ID == "qwen3-tts" && (!e.NeedsVoiceText || e.Args[len(e.Args)-1] != "-vulkan") {
 			t.Errorf("qwen3-tts: %+v", e)
 		}

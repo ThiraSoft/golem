@@ -403,7 +403,9 @@
    },
    "args": [
     "-tts",
-    "{dest:hf/kyutai/pocket-tts-fr}"
+    "{dest:hf/kyutai/pocket-tts-fr}",
+    "-tts-voice",
+    "estelle"
    ],
    "files": [
     {
@@ -628,7 +630,9 @@
    },
    "args": [
     "-tts",
-    "{dest:hf/kyutai/pocket-tts-fr-clone}"
+    "{dest:hf/kyutai/pocket-tts-fr-clone}",
+    "-tts-voice",
+    "estelle"
    ],
    "files": [
     {
@@ -858,7 +862,9 @@
    },
    "args": [
     "-tts",
-    "{dest:hf/kyutai/pocket-tts-en}"
+    "{dest:hf/kyutai/pocket-tts-en}",
+    "-tts-voice",
+    "estelle"
    ],
    "files": [
     {
@@ -1083,7 +1089,9 @@
    },
    "args": [
     "-tts",
-    "{dest:hf/kyutai/pocket-tts-en-clone}"
+    "{dest:hf/kyutai/pocket-tts-en-clone}",
+    "-tts-voice",
+    "estelle"
    ],
    "files": [
     {
@@ -1313,7 +1321,9 @@
    },
    "args": [
     "-tts",
-    "{dest:hf/kyutai/pocket-tts-es}"
+    "{dest:hf/kyutai/pocket-tts-es}",
+    "-tts-voice",
+    "estelle"
    ],
    "files": [
     {
@@ -1538,7 +1548,9 @@
    },
    "args": [
     "-tts",
-    "{dest:hf/kyutai/pocket-tts-es-clone}"
+    "{dest:hf/kyutai/pocket-tts-es-clone}",
+    "-tts-voice",
+    "estelle"
    ],
    "files": [
     {
