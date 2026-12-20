@@ -47,6 +47,10 @@ func (m *Engine) VoiceFromWAV(path string) (*Voice, error) {
 	return m.VoiceFromSamples(samples)
 }
 
+// CanClone says whether these weights carry the encoder cloning needs: the
+// build without voice cloning does not.
+func (m *Engine) CanClone() bool { return m.trans.CanClone() }
+
 // VoiceFromSamples is VoiceFromWAV for a recording already in memory, in
 // [-1, 1] at SampleRate.
 func (m *Engine) VoiceFromSamples(samples []float32) (*Voice, error) {
