@@ -92,6 +92,15 @@ func Handler(cfg Config, c *Catalog, d *Downloads, s *Supervisor, r *Router, h *
 		return Entry{}, false
 	}
 
+	mux.HandleFunc("GET /studio/api/loras", func(w http.ResponseWriter, req *http.Request) {
+		l, err := ListLoRAs(cfg.Root)
+		if err != nil {
+			refuse(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"loras": l})
+	})
+
 	mux.HandleFunc("GET /studio/api/catalog", func(w http.ResponseWriter, req *http.Request) {
 		r.Rescan()
 		items := []catalogItem{}

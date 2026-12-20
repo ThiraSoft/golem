@@ -272,3 +272,6 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
 .bar-row.pick .bar-fill { background: var(--seam); }
 .bar-value { text-align: right; font-variant-numeric: tabular-nums; }
 @media (max-width: 800px) { .decide-in { grid-template-columns: 1fr; } .bar-row { grid-template-columns: 6rem minmax(0, 1fr) 4rem; } }
+.loras { display: grid; gap: .4rem; }
+.lora { display: grid; grid-template-columns: minmax(0, 1fr) 4.5rem auto; gap: .4rem; }
+.lora select, .lora input { background: var(--stone); border: 1px solid var(--slate); border-radius: 8px; padding: .35rem .5rem; min-width: 0; }

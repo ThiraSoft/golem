@@ -355,6 +355,50 @@ export function dropZone({ kind, label, hint }) {
   return api;
 }
 
+// The LoRAs on disk, asked once a page.
+let loraList = null;
+function loras() {
+  loraList ||= api("/studio/api/loras").then((r) => r.json()).then((j) => j.loras.map((l) => l.name)).catch(() => []);
+  return loraList;
+}
+
+// loraCard stacks up to max LoRAs, each a file of models/loras and a
+// strength. pairs: Wan's, whose high and low files are one LoRA, named by
+// its high file (the server finds the twin), lightx2v's left out (always
+// applied).
+export function loraCard({ max = 4, maxStrength = 2, pairs = false } = {}) {
+  const rows = el("div", { class: "loras" });
+  const add = el("button", { type: "button", class: "quiet" }, "Add a LoRA");
+  const note = el("p", { class: "empty" });
+  let names = [];
+  const row = (pick = "", strength = 1) => {
+    const sel = el("select", { "aria-label": "LoRA" }, names.map((n) => el("option", { value: n }, n.replace(/\.safetensors$/, ""))));
+    if (pick) {
+      if (!names.includes(pick)) sel.append(el("option", { value: pick }, `${pick} (not on disk)`));
+      sel.value = pick;
+    }
+    const str = el("input", { type: "number", min: 0, max: maxStrength, step: 0.05, value: strength, "aria-label": "Strength" });
+    const r = el("div", { class: "lora" }, sel, str, el("button", { type: "button", class: "quiet", title: "Remove", onclick: () => { r.remove(); sync(); } }, "×"));
+    rows.append(r);
+    sync();
+  };
+  const sync = () => { add.disabled = !names.length || rows.children.length >= max; };
+  add.addEventListener("click", () => row());
+  loras().then((all) => {
+    names = pairs
+      ? all.filter((n) => !/lightx2v/i.test(n) && !(/low/i.test(n) && all.includes(n.replace(/low/g, "high").replace(/LOW/g, "HIGH").replace(/Low/g, "High"))))
+      : all;
+    note.textContent = names.length ? `Up to ${max}, from the root's models/loras${pairs ? "; a LoRA's high and low files go together" : ""}.` : "No LoRA in the root's models/loras.";
+    sync();
+  });
+  sync();
+  return {
+    el: card("LoRAs", note, rows, add),
+    get: () => [...rows.children].map((r) => ({ name: r.querySelector("select").value, strength: +r.querySelector("input").value })).filter((l) => l.name && l.strength),
+    set: async (list) => { await loras(); rows.replaceChildren(); for (const l of list || []) row(l.name, l.strength); sync(); },
+  };
+}
+
 // base64Of is a blob's bytes in base64, as the routes take pictures and
 // voices.
 export async function base64Of(blob) {

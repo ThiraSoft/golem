@@ -1,7 +1,7 @@
 // Video: Wan 2.2 image to video. A start picture and a prompt in, an MP4
 // out; the figures are the server's, total and a sampling step.
 import { addRecord } from "./history.js";
-import { registerTab, withModel, chosenModel, api, sse, downloadBlob, el, card, field, choiceGrid, empty, dropZone, base64Of, b64Blob, secs } from "./studio.js";
+import { registerTab, withModel, chosenModel, api, sse, downloadBlob, el, card, field, choiceGrid, empty, dropZone, base64Of, b64Blob, secs, loraCard } from "./studio.js";
 
 const sizes = [
   { value: "832x480", label: "Landscape", sub: "832×480" }, { value: "480x832", label: "Portrait", sub: "480×832" },
@@ -29,6 +29,7 @@ function mount({ output, bar, settings }) {
   const cfg = el("input", { id: "vid-cfg", type: "number", min: 0, max: 20, step: 0.5, value: DEFAULTS.cfg });
   const seed = el("input", { id: "vid-seed", type: "number", min: 0, placeholder: "Random" });
   const length = el("p", { class: "empty" });
+  const lora = loraCard({ pairs: true });
   const showLength = () => { length.textContent = `${(+frames.value / (+fps.value || 16)).toFixed(1)} s of video.`; };
   frames.addEventListener("input", showLength);
   fps.addEventListener("input", showLength);
@@ -44,6 +45,7 @@ function mount({ output, bar, settings }) {
       frames: +frames.value || DEFAULTS.frames, fps: +fps.value || DEFAULTS.fps, steps: +steps.value || DEFAULTS.steps, cfg: +cfg.value };
     if (seed.value !== "") params.seed = +seed.value;
     if (!params.negative_prompt) delete params.negative_prompt;
+    if (lora.get().length) params.loras = lora.get();
     busy = true; go.disabled = true; progress.hidden = false; progress.value = 0;
     made.replaceChildren(el("p", { class: "stage-line" }, "Waiting for the model…"));
     const t0 = performance.now();
@@ -86,7 +88,7 @@ function mount({ output, bar, settings }) {
     card("Video", el("div", { class: "field" }, el("label", {}, "Size"), size.el),
       el("div", { class: "fields" }, field("Frames", frames), field("Frames a second", fps)), length,
       el("div", { class: "fields" }, field("Steps", steps), field("CFG", cfg)), field("Seed", seed)),
-    card("Negative prompt", negative));
+    lora.el, card("Negative prompt", negative));
 
   filler = (p, inputs) => {
     prompt.value = p.prompt || "";
@@ -96,6 +98,7 @@ function mount({ output, bar, settings }) {
     steps.value = p.steps || DEFAULTS.steps; cfg.value = p.cfg ?? DEFAULTS.cfg;
     seed.value = p.seed ?? "";
     if (inputs.image) start.set(inputs.image);
+    lora.set(p.loras || []);
     showLength();
   };
   taker = (kind, blob) => { if (kind === "image") start.set(blob); };

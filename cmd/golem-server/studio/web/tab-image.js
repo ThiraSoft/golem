@@ -1,5 +1,5 @@
 import { addRecord } from "./history.js";
-import { registerTab, withModel, chosenModel, api, sse, downloadBlob, el, card, field, choiceGrid, empty } from "./studio.js";
+import { registerTab, withModel, chosenModel, api, sse, downloadBlob, el, card, field, choiceGrid, empty, loraCard } from "./studio.js";
 
 // The comparison: Krea 2's two speeds by its three precisions, one seed.
 const speeds = [["normal", "Normal"], ["ramp", "Ramp"]];
@@ -77,13 +77,17 @@ function mount({ output, bar: barSlot, settings }) {
   const out = el("div", { class: "picture" }, empty("No picture yet", "Describe it in the bar below, then Draw."));
 
   const isKrea = () => { const e = chosenModel("image"); return e && e.id === "krea2"; };
-  const refresh = () => { kreaCard.hidden = !isKrea(); };
+  const refresh = () => { kreaCard.hidden = !isKrea(); lora.el.hidden = !isKrea(); };
 
   draw.addEventListener("click", async () => {
     if (!prompt.value.trim() || !chosenModel("image")) return;
     const req = { prompt: prompt.value.trim(), size: size.value, steps: +steps.value || 8, stream: true };
     if (seed.value !== "") req.seed = +seed.value;
-    if (isKrea()) { req.speed = speed.value; req.precision = precision.value; }
+    if (isKrea()) {
+      req.speed = speed.value; req.precision = precision.value;
+      const l = lora.get();
+      if (l.length) req.loras = l;
+    }
     draw.disabled = compare.disabled = true; bar.hidden = false; bar.value = 0;
     forget();
     out.replaceChildren(el("p", { class: "empty" }, "Waiting for the model…"));
@@ -129,6 +133,7 @@ function mount({ output, bar: barSlot, settings }) {
   compare.addEventListener("click", async () => {
     if (!prompt.value.trim() || !isKrea()) return;
     const base = { prompt: prompt.value.trim(), size: size.value, steps: +steps.value || 8 };
+    if (lora.get().length) base.loras = lora.get();
     base.seed = seed.value !== "" ? +seed.value : Math.floor(Math.random() * 2 ** 31);
     seed.value = base.seed;
     draw.disabled = compare.disabled = true;
@@ -167,7 +172,8 @@ function mount({ output, bar: barSlot, settings }) {
   barSlot.append(bar, prompt, draw);
   prompt.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); draw.click(); } });
   const kreaCard = card("Speed and precision", kreaOnly, compare);
-  settings.append(card("Picture", el("div", { class: "field" }, el("label", {}, "Size"), sizeGrid.el), el("div", { class: "fields" }, field("Steps", steps), field("Seed", seed))), kreaCard);
+  const lora = loraCard();
+  settings.append(card("Picture", el("div", { class: "field" }, el("label", {}, "Size"), sizeGrid.el), el("div", { class: "fields" }, field("Steps", steps), field("Seed", seed))), kreaCard, lora.el);
   refresh();
   refreshChosen = refresh;
   filler = (params) => {
@@ -176,6 +182,7 @@ function mount({ output, bar: barSlot, settings }) {
     if (params.steps) steps.value = params.steps;
     seed.value = params.seed ?? "";
     pick(params.speed || "normal", params.precision || "fp16");
+    lora.set(params.loras || []);
     refresh();
   };
 }
