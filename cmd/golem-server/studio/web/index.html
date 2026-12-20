@@ -11,17 +11,23 @@
 <body>
 <header class="top">
   <a class="brand" href="/"><img src="/static/mark.svg" alt="" width="28" height="28"><span>golem</span></a>
-  <p class="card" id="card" aria-live="polite">The card is free.</p>
+  <p class="holder" id="card" aria-live="polite">The card is free.</p>
   <p class="busy" id="busy" aria-live="polite" hidden></p>
   <button class="quiet" id="stop" hidden>Free the card</button>
 </header>
 <div class="seam" id="seam" aria-hidden="true"></div>
 <div class="frame">
   <nav class="families" id="families" aria-label="Model families"></nav>
-  <main id="main">
-    <section class="shelf" id="shelf" aria-label="Models"></section>
-    <section class="work" id="work"></section>
+  <main class="stage" id="main">
+    <section class="output work" id="output" aria-live="polite"></section>
+    <div class="bar work" id="bar"></div>
   </main>
+  <aside class="settings work" id="settings" aria-label="Settings">
+    <details class="card model-card" id="model-card">
+      <summary><span class="card-title">Model</span><span class="chosen" id="chosen"></span></summary>
+      <section class="shelf" id="shelf" aria-label="Models"></section>
+    </details>
+  </aside>
 </div>
 <dialog id="log"><form method="dialog"><pre id="log-lines"></pre><button>Close</button></form></dialog>
 <script type="module" src="/static/studio.js"></script>

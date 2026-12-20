@@ -1,4 +1,4 @@
-import { registerTab, chosenModel, api, downloadBlob, el } from "./studio.js";
+import { registerTab, chosenModel, api, downloadBlob, el, card } from "./studio.js";
 import { RATE, toInt16, pieces, decode24k } from "./audio.js";
 
 // The audio goes to the studio in pieces: a browser cannot stream a request
@@ -8,10 +8,11 @@ import { RATE, toInt16, pieces, decode24k } from "./audio.js";
 // measures the model's speed.
 const PIECE_MS = 200;
 
-function mount(work) {
-  const start = el("button", { class: "act" }, "Listen");
+function mount({ output, bar, settings }) {
+  const start = el("button", { class: "act" }, "Listen to the microphone");
   const stop = el("button", { class: "quiet", hidden: true }, "Stop");
-  const file = el("input", { id: "ls-file", type: "file", accept: "audio/*" });
+  const file = el("input", { id: "ls-file", type: "file", accept: "audio/*", hidden: true });
+  const pickFile = el("button", { class: "quiet", type: "button", onclick: () => file.click() }, "Transcribe a file");
   const status = el("p", { class: "empty" }, "The microphone stays off until you press Listen.");
   const transcript = el("div", { class: "transcript" });
   const figures = el("div", {});
@@ -37,7 +38,7 @@ function mount(work) {
       if (s.ctx && s.ctx.state !== "closed") s.ctx.close();
       if (s.es) s.es.close();
     }
-    start.disabled = false; file.disabled = false; stop.hidden = true;
+    start.disabled = false; file.disabled = pickFile.disabled = false; stop.hidden = true;
     if (msg) status.replaceChildren(el("span", { class: "error" }, msg));
   };
 
@@ -46,7 +47,7 @@ function mount(work) {
     figures.replaceChildren();
     save.hidden = true;
     finalText = "";
-    start.disabled = true; file.disabled = true;
+    start.disabled = true; file.disabled = pickFile.disabled = true;
     const s = { pending: [], sent: 0, words: [], chain: Promise.resolve() };
     session = s;
     return s;
@@ -198,8 +199,10 @@ function mount(work) {
 
   save.addEventListener("click", () => downloadBlob(new Blob([finalText + "\n"], { type: "text/plain" }), `golem-transcript-${Date.now()}.txt`));
 
-  work.append(el("div", { class: "row" }, start, stop, el("div", {}, el("label", { for: "ls-file" }, "Or transcribe a file"), file)),
-    status, transcript, figures, el("div", { class: "row" }, save));
+  output.append(status, transcript, figures, el("div", { class: "row" }, save));
+  bar.append(start, pickFile, stop, file);
+  settings.append(card("How it listens", el("p", { class: "empty" },
+    "The microphone is sent every 200 ms and the words come back as they are heard. A file goes as fast as the model takes it, which measures its speed.")));
 }
 
 registerTab({ id: "listen", family: "listen", mount });

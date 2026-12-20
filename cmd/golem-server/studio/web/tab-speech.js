@@ -1,14 +1,10 @@
-import { registerTab, chosenModel, api, downloadBlob, el } from "./studio.js";
+import { registerTab, chosenModel, api, downloadBlob, el, card, field, empty } from "./studio.js";
 import { RATE, wavBlob, clipFrom, Player } from "./audio.js";
 
 const CLONE = "\u0000clip";
 
-function field(label, input) {
-  return el("div", {}, el("label", { for: input.id }, label), input);
-}
-
-function mount(work) {
-  const text = el("textarea", { id: "sp-text", rows: 3, placeholder: "Bonjour, je suis golem." });
+function mount({ output, bar, settings }) {
+  const text = el("textarea", { id: "sp-text", rows: 1, placeholder: "What to say: Bonjour, je suis golem.", "aria-label": "What to say" });
   const voice = el("select", { id: "sp-voice" });
   const lang = el("select", { id: "sp-lang" });
   const speed = el("input", { id: "sp-speed", type: "range", min: 0.5, max: 3, step: 0.05, value: 1 });
@@ -19,12 +15,12 @@ function mount(work) {
   const clipInfo = el("p", { class: "empty" }, "No clip yet.");
   const clipText = el("input", { id: "sp-clip-text", type: "text", placeholder: "What the clip says, word for word" });
   const clipTextRow = el("div", { class: "row" }, el("div", { class: "wide" }, el("label", { for: "sp-clip-text" }, "Words of the clip"), clipText));
-  const cloneBox = el("div", { class: "clone" },
-    el("div", { class: "row" }, field("A recording of the voice", clipFile), el("div", {}, record)), clipInfo, clipTextRow);
+  const cloneBox = card("Voice to clone",
+    field("A recording of the voice", clipFile), record, clipInfo, clipTextRow);
   const langRow = field("Language", lang);
   const speak = el("button", { class: "act" }, "Speak");
   const stop = el("button", { class: "quiet", hidden: true }, "Stop");
-  const out = el("div", { class: "speech-out" });
+  const out = el("div", { class: "speech-out" }, empty("Nothing said yet", "Write it in the bar below, then Speak."));
 
   let clip = null; // { seconds, dataURL }
   let entry = null;
@@ -157,11 +153,10 @@ function mount(work) {
     speak.disabled = false; stop.hidden = true; abort = null;
   });
 
-  work.append(
-    el("div", { class: "row" }, el("div", { class: "wide" }, el("label", { for: "sp-text" }, "What to say"), text)),
-    el("div", { class: "row" }, field("Voice", voice), langRow, el("div", {}, el("label", { for: "sp-speed" }, "Speed ", speedShown), speed), field("Download as", format)),
-    cloneBox,
-    el("div", { class: "row" }, speak, stop), out);
+  output.append(out);
+  bar.append(text, speak, stop);
+  settings.append(card("Voice", el("div", { class: "fields" }, field("Voice", voice), langRow),
+    el("div", { class: "field" }, el("label", { for: "sp-speed" }, "Speed ", speedShown), speed), field("Download as", format)), cloneBox);
   refresh();
   refreshChosen = refresh;
 }

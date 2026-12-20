@@ -1,28 +1,29 @@
-import { registerTab, withModel, chosenModel, api, sse, downloadBlob, el } from "./studio.js";
+import { registerTab, withModel, chosenModel, api, sse, downloadBlob, el, card, field, empty } from "./studio.js";
 
 const messages = [];
 let busy = false;
 let pending = null; // the picture of a turn taken back, sent with its retry
 
-function mount(work) {
+function mount({ output, bar, settings }) {
   const log = el("div", { class: "chat" });
-  const text = el("textarea", { id: "chat-text", rows: 3, placeholder: "Ask something. Enter sends, Shift+Enter starts a new line." });
+  const text = el("textarea", { id: "chat-text", rows: 1, placeholder: "Ask something. Enter sends, Shift+Enter starts a new line.", "aria-label": "Your message" });
   const picture = el("input", { type: "file", accept: "image/*", id: "chat-picture" });
-  const pictureRow = el("div", {}, el("label", { for: "chat-picture" }, "A picture to look at"), picture);
+  const pictureRow = field("A picture to look at", picture);
   const send = el("button", { class: "act" }, "Send");
-  const figures = el("p", { class: "empty" });
+  const figures = el("p", { class: "empty figures" });
   const actions = el("div", { class: "row" },
     el("button", { class: "quiet", onclick: saveMarkdown }, "Download as Markdown"),
-    el("button", { class: "quiet", onclick: () => { messages.length = 0; draw(); figures.textContent = ""; } }, "Clear"));
+    el("button", { class: "quiet", onclick: () => { messages.length = 0; draw(); figures.textContent = ""; } }, "New conversation"));
 
   const sees = () => { const e = chosenModel("chat"); return e && e.args.includes("-mmproj"); };
   const draw = () => {
+    if (!messages.length) { log.replaceChildren(empty("No conversation yet", "Write in the bar below, then Send.")); pictureRow.hidden = !sees(); return; }
     log.replaceChildren(...messages.map((m) => el("div", { class: `msg ${m.role}` },
       m.reasoning ? el("details", {}, el("summary", {}, "Reasoning"), el("p", {}, m.reasoning)) : null,
       m.image ? el("img", { src: m.image, alt: "The picture sent" }) : null,
       el("p", {}, m.text || (m.role === "assistant" && busy ? "…" : "")))));
     pictureRow.hidden = !sees();
-    log.scrollTop = log.scrollHeight;
+    output.scrollTop = output.scrollHeight;
   };
 
   async function go() {
@@ -84,8 +85,9 @@ function mount(work) {
 
   send.addEventListener("click", go);
   text.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); go(); } });
-  work.append(log, el("div", { class: "row" }, el("div", { class: "wide" }, text)), pictureRow,
-    el("div", { class: "row" }, send), figures, actions);
+  output.append(log, figures);
+  bar.append(text, send);
+  settings.append(card("Conversation", pictureRow, actions));
   draw();
 }
 

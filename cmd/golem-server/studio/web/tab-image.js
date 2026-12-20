@@ -1,8 +1,15 @@
-import { registerTab, withModel, chosenModel, api, sse, downloadBlob, el } from "./studio.js";
+import { registerTab, withModel, chosenModel, api, sse, downloadBlob, el, card, field, choiceGrid, empty } from "./studio.js";
 
 // The comparison: Krea 2's two speeds by its three precisions, one seed.
 const speeds = [["normal", "Normal"], ["ramp", "Ramp"]];
 const precisions = [["fp16", "FP16"], ["fp8_dynamic", "FP8 dynamic"], ["fp8_native", "FP8 native"]];
+
+// The sampling time of each cell against normal FP16, measured on an RX 9070
+// XT at 768 × 1024, eight steps (7.19 s): what the grid's buttons say.
+const relative = {
+  "normal/fp16": "0 %", "normal/fp8_dynamic": "−10 %", "normal/fp8_native": "−26 %",
+  "ramp/fp16": "−33 %", "ramp/fp8_dynamic": "−37 %", "ramp/fp8_native": "−46 %",
+};
 
 // draw one picture, streamed; onStep(step, steps) while it runs. Resolves
 // to { blob, seed, timings }.
@@ -35,28 +42,41 @@ function forget() {
   shown = [];
 }
 
-const sizes = ["768x1024", "1024x768", "1024x1024", "832x1216", "512x512"];
+const sizes = [
+  { value: "768x1024", label: "Portrait", sub: "768×1024" }, { value: "1024x768", label: "Landscape", sub: "1024×768" },
+  { value: "1024x1024", label: "Square", sub: "1024²" }, { value: "832x1216", label: "Tall", sub: "832×1216" },
+  { value: "1216x832", label: "Wide", sub: "1216×832" }, { value: "512x512", label: "Small", sub: "512²" },
+];
 
-function field(label, input) {
-  return el("div", {}, el("label", { for: input.id }, label), input);
-}
-
-function mount(work) {
-  const prompt = el("textarea", { id: "img-prompt", rows: 3, placeholder: "A red fox in the snow, photo" });
-  const size = el("select", { id: "img-size" }, sizes.map((s) => el("option", { value: s }, s.replace("x", " × "))));
+function mount({ output, bar: barSlot, settings }) {
+  const prompt = el("textarea", { id: "img-prompt", rows: 1, placeholder: "Describe what to draw: a red fox in the snow, photo", "aria-label": "What to draw" });
+  const sizeGrid = choiceGrid(sizes, "768x1024");
+  const size = { get value() { return sizeGrid.get(); }, set value(v) { sizeGrid.set(v); } };
   const steps = el("input", { id: "img-steps", type: "number", min: 1, max: 50, value: 8 });
   const seed = el("input", { id: "img-seed", type: "number", min: 0, placeholder: "Random" });
-  const speed = el("select", { id: "img-speed" }, el("option", { value: "normal" }, "Normal"), el("option", { value: "ramp" }, "Ramp, about a third faster"));
-  const precision = el("select", { id: "img-precision" },
-    el("option", { value: "fp16" }, "FP16"), el("option", { value: "fp8_dynamic" }, "FP8 dynamic"), el("option", { value: "fp8_native" }, "FP8 native"));
-  const kreaOnly = el("div", { class: "row" }, field("Speed", speed), field("Precision", precision));
+  // Krea 2's speed and precision, one grid: speeds down, precisions across.
+  const speed = { value: "normal" }, precision = { value: "fp16" };
+  const cellsOf = [];
+  const pick = (s, p) => {
+    speed.value = s; precision.value = p;
+    for (const b of cellsOf) b.setAttribute("aria-pressed", String(b.dataset.s === s && b.dataset.p === p));
+  };
+  const speedGrid = el("div", { class: "speed-grid" }, el("span", {}),
+    speeds.map(([, l]) => el("span", { class: "head" }, l)),
+    precisions.map(([p, pl]) => [el("span", { class: "head side" }, pl), speeds.map(([s]) => {
+      const b = el("button", { type: "button", class: "choice", "data-s": s, "data-p": p, onclick: () => pick(s, p), title: `${s}, ${p}` }, relative[`${s}/${p}`]);
+      cellsOf.push(b);
+      return b;
+    })]));
+  pick("normal", "fp16");
+  const kreaOnly = el("div", {}, el("p", { class: "empty" }, "Sampling time against normal FP16, on an RX 9070 XT at 768 × 1024. Ramp draws another composition; FP8 trades a little fidelity."), speedGrid);
   const draw = el("button", { class: "act" }, "Draw");
   const compare = el("button", { class: "quiet", title: "The same prompt and seed at both speeds and the three precisions: six pictures, about a minute" }, "Compare speeds and precisions");
   const bar = el("progress", { max: 1, value: 0, hidden: true });
-  const out = el("div", { class: "picture" });
+  const out = el("div", { class: "picture" }, empty("No picture yet", "Describe it in the bar below, then Draw."));
 
   const isKrea = () => { const e = chosenModel("image"); return e && e.id === "krea2"; };
-  const refresh = () => { kreaOnly.hidden = !isKrea(); compare.hidden = !isKrea(); };
+  const refresh = () => { kreaCard.hidden = !isKrea(); };
 
   draw.addEventListener("click", async () => {
     if (!prompt.value.trim() || !chosenModel("image")) return;
@@ -136,10 +156,11 @@ function mount(work) {
     draw.disabled = compare.disabled = false;
   });
 
-  work.append(
-    el("div", { class: "row" }, el("div", { class: "wide" }, el("label", { for: "img-prompt" }, "What to draw"), prompt)),
-    el("div", { class: "row" }, field("Size", size), field("Steps", steps), field("Seed", seed)),
-    kreaOnly, el("div", { class: "row" }, draw, compare), bar, out);
+  output.append(out);
+  barSlot.append(bar, prompt, draw);
+  prompt.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); draw.click(); } });
+  const kreaCard = card("Speed and precision", kreaOnly, compare);
+  settings.append(card("Picture", el("div", { class: "field" }, el("label", {}, "Size"), sizeGrid.el), el("div", { class: "fields" }, field("Steps", steps), field("Seed", seed))), kreaCard);
   refresh();
   refreshChosen = refresh;
 }

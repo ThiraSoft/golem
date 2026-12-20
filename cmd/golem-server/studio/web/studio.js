@@ -41,7 +41,7 @@ export function registerTab(tab) {
 
 // The entry chosen for a family, or the first one on disk.
 export function chosenModel(family) {
-  const of = state.entries.filter((e) => e.family === family);
+  const of = shelfOf(family);
   const id = state.chosen[family];
   return of.find((e) => e.id === id && e.status.present) || of.find((e) => e.status.present) || null;
 }
@@ -81,7 +81,8 @@ async function loadCatalog() {
   state.root = c.root;
   if (!state.family) {
     const loaded = state.entries.find((e) => e.id === state.child.id);
-    state.family = (loaded && loaded.family) || (location.hash.slice(1)) || "chat";
+    const asked = families.some(([f]) => f === location.hash.slice(1)) && location.hash.slice(1);
+    state.family = asked || (loaded && loaded.family) || "chat";
   }
   render();
 }
@@ -105,11 +106,26 @@ function renderFamilies() {
     }));
 }
 
+// The families whose model card lists other families' entries too: a
+// decision is answered by Laya or by a chat model.
+const alsoServes = { decide: ["chat"] };
+const shelfOf = (family) => state.entries.filter((e) => e.family === family || (alsoServes[family] || []).includes(e.family));
+
 function renderShelf() {
-  const of = state.entries.filter((e) => e.family === state.family);
+  const of = shelfOf(state.family);
   const chosen = chosenModel(state.family);
   $("shelf").replaceChildren(...of.map((e) => modelRow(e, chosen && chosen.id === e.id)));
   if (!of.length) $("shelf").replaceChildren(el("p", { class: "empty" }, "No model of this family in the catalogue."));
+  // Folded, the card says which model runs and whether it is in the card;
+  // it opens by itself when nothing of the family is on disk.
+  const loaded = chosen && state.child.id === chosen.id && state.child.state === "ready";
+  $("chosen").replaceChildren(chosen ? el("span", {}, chosen.name, el("small", {}, loaded ? " · in the card" : " · on disk"))
+    : el("span", { class: "absent" }, "none on disk"));
+  const card = $("model-card");
+  if (card.dataset.family !== state.family) {
+    card.dataset.family = state.family;
+    card.open = !chosen;
+  }
 }
 
 function modelRow(e, chosen) {
@@ -154,7 +170,7 @@ function modelRow(e, chosen) {
   }
   return el("div", { class: "model" },
     el("input", { type: "radio", name: "model", "aria-label": e.name, checked: chosen, disabled: !present,
-      onchange: () => { state.chosen[e.family] = e.id; localStorage.setItem("golem.chosen", JSON.stringify(state.chosen)); render(); } }),
+      onchange: () => { state.chosen[state.family] = e.id; localStorage.setItem("golem.chosen", JSON.stringify(state.chosen)); render(); } }),
     el("div", {}, el("div", { class: "name" }, e.name), about), acts, note);
 }
 
@@ -163,14 +179,57 @@ function eta(d) {
   return s > 3600 ? `${(s / 3600).toFixed(1)} h` : s > 60 ? `${Math.round(s / 60)} min` : `${Math.round(s)} s`;
 }
 
+// renderWork gives the family's tab the three places of the frame: the
+// output in the centre, the bar under it (the prompt and the button that
+// runs), and the settings column, whose first card is the model's.
 function renderWork() {
   const tab = state.tabs[state.family];
-  const work = $("work");
-  if (work.dataset.family === state.family && work.dataset.mounted === String(!!tab)) return;
-  work.dataset.family = state.family;
-  work.dataset.mounted = String(!!tab);
-  work.replaceChildren();
-  if (tab) tab.mount(work);
+  const output = $("output");
+  if (output.dataset.family === state.family && output.dataset.mounted === String(!!tab)) return;
+  output.dataset.family = state.family;
+  output.dataset.mounted = String(!!tab);
+  const settings = $("settings");
+  for (const n of [...settings.children]) if (n.id !== "model-card") n.remove();
+  output.replaceChildren();
+  $("bar").replaceChildren();
+  if (tab) tab.mount({ output, bar: $("bar"), settings });
+  else output.append(el("p", { class: "empty" }, "This family has no tab yet; its models are served by the API."));
+}
+
+// card is a card of the settings column; folded starts closed.
+export function card(title, ...kids) {
+  return el("details", { class: "card", open: true }, el("summary", {}, el("span", { class: "card-title" }, title)), el("div", { class: "card-body" }, ...kids));
+}
+export function folded(title, ...kids) {
+  const c = card(title, ...kids);
+  c.open = false;
+  return c;
+}
+
+// choiceGrid is a grid of buttons of which one is chosen: options are
+// {value, label, sub}. onChange is told the value a click chose.
+export function choiceGrid(options, value, onChange) {
+  const buttons = options.map((o) => el("button", { type: "button", class: "choice", "data-value": o.value },
+    el("span", {}, o.label), o.sub ? el("small", {}, o.sub) : null));
+  const grid = el("div", { class: "choices" }, buttons);
+  const api = {
+    el: grid,
+    get: () => value,
+    set: (v) => { value = v; for (const b of buttons) b.setAttribute("aria-pressed", String(b.dataset.value === String(v))); },
+  };
+  for (const b of buttons) b.addEventListener("click", () => { api.set(b.dataset.value); if (onChange) onChange(value); });
+  api.set(value);
+  return api;
+}
+
+// field is a labelled input.
+export function field(label, input) {
+  return el("div", { class: "field" }, el("label", { for: input.id }, label), input);
+}
+
+// empty is the output's placeholder before anything is made.
+export function empty(title, hint) {
+  return el("div", { class: "placeholder" }, el("p", { class: "ph-title" }, title), hint ? el("p", {}, hint) : null);
 }
 
 async function download(e) {
@@ -268,6 +327,12 @@ function listen() {
     for (const fn of listeners[ev.kind] || []) fn(ev.data);
   };
 }
+
+// A link to a tab (#video) opens it, here and from the address bar.
+addEventListener("hashchange", () => {
+  const f = location.hash.slice(1);
+  if (f !== state.family && families.some(([g]) => g === f)) { state.family = f; render(); }
+});
 
 $("stop").addEventListener("click", () => api("/studio/api/stop", { body: {} }));
 listen();
