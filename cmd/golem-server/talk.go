@@ -338,6 +338,7 @@ func (s *Server) talks(w http.ResponseWriter, r *http.Request) {
 		height = wan.DefaultHeight
 	}
 	frames := (len(tr.Voice)*wan.TalkFPS + 15999) / 16000
+	start, clock := time.Now(), &talkClock{}
 	answer := func(data []byte) map[string]any {
 		return map[string]any{
 			"created_at": time.Now().Unix(),
@@ -346,9 +347,9 @@ func (s *Server) talks(w http.ResponseWriter, r *http.Request) {
 			"size":       fmt.Sprintf("%dx%d", width, height),
 			"frames":     frames,
 			"fps":        wan.TalkFPS,
+			"timings":    clock.json(time.Since(start)),
 		}
 	}
-	start := time.Now()
 	note := func() {
 		if rec, ok := w.(*recorder); ok {
 			rec.reason = fmt.Sprintf("%dx%d, %d frames, seed %d, %s", width, height, frames, tr.Seed, time.Since(start).Round(time.Millisecond))
@@ -388,7 +389,7 @@ func (s *Server) talks(w http.ResponseWriter, r *http.Request) {
 	} else {
 		progress = func(string, int, int) { started = true }
 	}
-	data, err := s.talker.make(r.Context(), tr, raw, progress)
+	data, err := s.talker.make(r.Context(), tr, raw, clock.wrap(progress))
 	note()
 	switch {
 	case err != nil && !started && errors.As(err, new(*wan.RequestError)):
@@ -404,4 +405,40 @@ func (s *Server) talks(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusOK, answer(data))
 	}
+}
+
+// talkClock times Talk's sampling steps from its progress calls: a "sample"
+// call starts a step, so the gap to the next one in the same window is that
+// step's time. The gap across a window's end holds its decoding and is left
+// out; sampling is the mean step times the steps called.
+type talkClock struct {
+	last        time.Time
+	lastStep    int
+	steps, gaps int
+	gapTotal    time.Duration
+}
+
+func (c *talkClock) wrap(next func(string, int, int)) func(string, int, int) {
+	return func(stage string, step, steps int) {
+		if stage == "sample" {
+			now := time.Now()
+			if c.steps > 0 && step == c.lastStep+1 && !c.last.IsZero() {
+				c.gapTotal += now.Sub(c.last)
+				c.gaps++
+			}
+			c.last, c.lastStep = now, step
+			c.steps++
+		} else {
+			c.last = time.Time{} // a window boundary: the next gap is not a step
+		}
+		next(stage, step, steps)
+	}
+}
+
+func (c *talkClock) json(total time.Duration) map[string]int64 {
+	var step int64
+	if c.gaps > 0 {
+		step = (c.gapTotal / time.Duration(c.gaps)).Milliseconds()
+	}
+	return map[string]int64{"total_ms": total.Milliseconds(), "sample_ms": step * int64(c.steps), "step_ms": step}
 }

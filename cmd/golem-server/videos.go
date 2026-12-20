@@ -210,17 +210,6 @@ func (s *Server) videos(w http.ResponseWriter, r *http.Request) {
 	if wr.Motion != nil {
 		emitted -= 1 + 4*wr.MotionLatents
 	}
-	answer := func(data, latent []byte) map[string]any {
-		return map[string]any{
-			"created_at": time.Now().Unix(),
-			"b64_mp4":    base64.StdEncoding.EncodeToString(data),
-			"b64_latent": base64.StdEncoding.EncodeToString(latent),
-			"seed":       wr.Seed,
-			"size":       fmt.Sprintf("%dx%d", wr.Width, wr.Height),
-			"frames":     emitted,
-			"fps":        fps,
-		}
-	}
 	if !req.Stream {
 		data, latent, tm, err := s.video.make(wr, fps, nil)
 		note(tm)
@@ -228,7 +217,7 @@ func (s *Server) videos(w http.ResponseWriter, r *http.Request) {
 			refuse(w, http.StatusInternalServerError, "server_error", err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, answer(data, latent))
+		writeJSON(w, http.StatusOK, videoAnswer(data, latent, wr, emitted, fps, tm))
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -256,5 +245,34 @@ func (s *Server) videos(w http.ResponseWriter, r *http.Request) {
 		send("error", map[string]any{"error": map[string]any{"type": "server_error", "message": err.Error()}})
 		return
 	}
-	send("video_generation.completed", answer(data, latent))
+	send("video_generation.completed", videoAnswer(data, latent, wr, emitted, fps, tm))
+}
+
+// videoAnswer is a made video as the route answers it, streamed or not.
+func videoAnswer(data, latent []byte, wr wan.Request, frames, fps int, tm wan.Timings) map[string]any {
+	return map[string]any{
+		"created_at": time.Now().Unix(),
+		"b64_mp4":    base64.StdEncoding.EncodeToString(data),
+		"b64_latent": base64.StdEncoding.EncodeToString(latent),
+		"seed":       wr.Seed,
+		"size":       fmt.Sprintf("%dx%d", wr.Width, wr.Height),
+		"frames":     frames,
+		"fps":        fps,
+		"timings":    videoTimingsJSON(tm),
+	}
+}
+
+// videoTimingsJSON is where a video's time went, in milliseconds, with the
+// mean of its sampling steps.
+func videoTimingsJSON(tm wan.Timings) map[string]int64 {
+	var step int64
+	if n := len(tm.Steps); n > 0 {
+		step = tm.Sample.Milliseconds() / int64(n)
+	}
+	return map[string]int64{
+		"text_ms": tm.Text.Milliseconds(), "vae_encode_ms": tm.VAEEncode.Milliseconds(),
+		"load_ms": tm.Load.Milliseconds(), "sample_ms": tm.Sample.Milliseconds(),
+		"decode_ms": tm.Decode.Milliseconds(), "total_ms": tm.Total.Milliseconds(),
+		"step_ms": step,
+	}
 }
