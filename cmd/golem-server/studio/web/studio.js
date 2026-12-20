@@ -326,6 +326,47 @@ export function field(label, input) {
   return el("div", { class: "field" }, el("label", { for: input.id }, label), input);
 }
 
+// dropZone holds one input file, an image or a sound: chosen, dropped, or
+// set from the history. It shows what it holds.
+export function dropZone({ kind, label, hint }) {
+  let blob = null, url = null;
+  const input = el("input", { type: "file", accept: kind === "image" ? "image/*" : "audio/*", hidden: true });
+  const view = el("div", { class: "drop-view" });
+  const zone = el("div", { class: "drop", tabindex: 0, role: "button", "aria-label": label },
+    view, input);
+  const show = () => {
+    if (url) URL.revokeObjectURL(url);
+    url = blob ? URL.createObjectURL(blob) : null;
+    view.replaceChildren(!blob ? el("div", { class: "drop-empty" }, el("strong", {}, label), el("span", {}, hint || "Choose a file, drop one here, or use one from the history."))
+      : kind === "image" ? el("img", { src: url, alt: label }) : el("audio", { controls: true, src: url }));
+    zone.classList.toggle("full", !!blob);
+  };
+  const api = { el: zone, get: () => blob, set: (b) => { blob = b; show(); if (api.onchange) api.onchange(b); }, onchange: null };
+  zone.addEventListener("click", (ev) => { if (ev.target.tagName !== "AUDIO") input.click(); });
+  zone.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); input.click(); } });
+  input.addEventListener("change", () => { if (input.files[0]) api.set(input.files[0]); input.value = ""; });
+  zone.addEventListener("dragover", (ev) => { ev.preventDefault(); zone.classList.add("over"); });
+  zone.addEventListener("dragleave", () => zone.classList.remove("over"));
+  zone.addEventListener("drop", (ev) => { ev.preventDefault(); zone.classList.remove("over"); if (ev.dataTransfer.files[0]) api.set(ev.dataTransfer.files[0]); });
+  show();
+  return api;
+}
+
+// base64Of is a blob's bytes in base64, as the routes take pictures and
+// voices.
+export async function base64Of(blob) {
+  const url = await new Promise((ok, fail) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => fail(r.error); r.readAsDataURL(blob); });
+  return url.slice(url.indexOf(",") + 1);
+}
+
+// b64Blob is base64 back to a blob of type.
+export function b64Blob(b64, type) {
+  return new Blob([Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))], { type });
+}
+
+// secs writes milliseconds as seconds.
+export const secs = (ms) => ms >= 10000 ? `${(ms / 1000).toFixed(1)} s` : `${(ms / 1000).toFixed(2)} s`;
+
 // empty is the output's placeholder before anything is made.
 export function empty(title, hint) {
   return el("div", { class: "placeholder" }, el("p", { class: "ph-title" }, title), hint ? el("p", {}, hint) : null);
