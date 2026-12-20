@@ -11,9 +11,10 @@ go build ./cmd/golem-server
 ./golem-server -model Qwen3-4B-Q4_0.gguf -addr 127.0.0.1:8080
 ```
 
-One model per server, and the request's `model` field routes nothing: there is
-one set of weights, so there is nothing to route to. `-model`
-names the file; `/v1/models` reports it.
+Started on one model, as above, the server holds it and the request's `model`
+field routes nothing. Started on a directory with `-models`, it serves every
+model there on demand and `model` picks one: see [Models on demand](#models-on-demand).
+`/v1/models` reports what it serves.
 
 The endpoints:
 
@@ -30,6 +31,46 @@ The endpoints:
 | `GET /health` | server health check (requires `-yue2`) |
 | `GET /props` | server capabilities, model context and request defaults (requires `-yue2`) |
 | `GET /v1/models` | the loaded models, for clients that probe at startup |
+
+## Models on demand
+
+```bash
+./golem-server -models ~/models            # then open http://127.0.0.1:8080/
+./golem-server -models /mnt/data/dev/ComfyUI   # reuse a ComfyUI install's files
+```
+
+With `-models DIR` (or `GOLEM_MODELS`), the server loads no model at start. A
+request names the one it wants in `model`, one of the ids `/v1/models` lists,
+and the server loads it in a child process, after putting away the one before:
+the card holds one model at a time, and killing the child gives all of it back.
+A request without a known `model` gets its route's family (a picture route, the
+picture model loaded or the first one on disk).
+
+A request for another model than the loaded one waits: what is in flight
+finishes, the child is replaced, then every request waiting for the new model
+goes. A stream of requests for the loaded model does not keep the others
+waiting. A request waits at most `-switch-timeout` (10 minutes) and is then
+answered 503. Changing model costs the new model's load: about a second and a
+half for Qwen3 4B, under a second for Krea 2, whose DiT is read at its first
+picture, measured on an RX 9070 XT from the page cache.
+
+The models it knows are a catalogue in the binary (`studio/catalog.json`): each
+file pinned to a Hugging Face commit with its size and SHA-256, laid out the
+way ComfyUI lays them out, so that pointing `-models` at a ComfyUI directory
+uses its files. Any other GGUF in `DIR/gguf/` whose architecture golem runs is
+served too, as `found:<file name>`.
+
+At `/` the studio, a page, lists the models by family, downloads the missing
+ones (resumed after a cut, checked against the catalogue's hash), and tries
+chat and pictures. Downloads are allowed when the server listens on the
+loopback only; `-downloads` allows them elsewhere. A model whose licence must
+be accepted first (FLUX 3) needs the licence accepted on Hugging Face and
+`HF_TOKEN` in the server's environment; golem sends the token to
+huggingface.co only and keeps it nowhere.
+
+`-context` and `-parallel` pass to the chat models; `-vulkan=false` keeps them
+on the processor. The family flags (`-model`, `-krea2`…) cannot be given with
+`-models`: started on one model, the server works as it always has.
 
 ## Tools
 

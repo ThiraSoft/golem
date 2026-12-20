@@ -85,6 +85,20 @@ golem-cli -model Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -vulkan -context 40
 ```
 
 <details>
+<summary><b>Try everything from a page</b></summary>
+
+```bash
+golem-server -models ~/models    # then open http://127.0.0.1:8080/
+```
+
+The server lists the models it knows, downloads the ones you pick, and loads
+whichever a request names, one at a time on the card. The page tries chat and
+pictures; any OpenAI client can pick a model from `/v1/models`. See
+[`cmd/golem-server/README.md`](cmd/golem-server/README.md#models-on-demand).
+
+</details>
+
+<details>
 <summary><b>Serve an OpenAI-compatible API</b></summary>
 
 ```bash
