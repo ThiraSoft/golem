@@ -249,3 +249,58 @@ func TestDownloadsCachedNotCountedAgainstSpace(t *testing.T) {
 		t.Fatalf("refused though only 1 MiB is fetched: %v", err)
 	}
 }
+
+// A file the cache holds is linked, so a part of it left by a cancelled
+// download is no credit: counted twice, the need went below zero and the
+// check refused everything.
+func TestDownloadsCachedPartNotCreditedTwice(t *testing.T) {
+	cache, root, held := t.TempDir(), t.TempDir(), randomBody(500)
+	hfFile(t, cache, "o--r", "held.bin", sumOf(held), held)
+	a := Entry{ID: "a", Files: []File{{URL: hfURL("o/r", "held.bin"), Dest: "held.bin", Size: 500, SHA256: sumOf(held)}}}
+	os.WriteFile(filepath.Join(root, "held.bin.part"), held[:400], 0o644)
+	d := NewDownloads(root, catalogOf(a), NewHub(), http.DefaultClient, "")
+	defer d.Close()
+	d.UseCache(cache)
+	d.freeSpace = func(string) (uint64, error) { return spaceMargin + 10, nil }
+	if err := d.Start("a"); err != nil {
+		t.Fatalf("a link refused: %v", err)
+	}
+	waitState(t, d, "a", "done")
+	for _, leftover := range []string{"held.bin.part", "held.bin.part.sha256"} {
+		if _, err := os.Stat(filepath.Join(root, leftover)); err == nil {
+			t.Errorf("%s left beside the link", leftover)
+		}
+	}
+}
+
+// An entry that will only be linked takes no space: queued, it does not
+// count against the download behind it.
+func TestDownloadsQueuedLinkTakesNoSpace(t *testing.T) {
+	block := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-block }))
+	defer srv.Close()
+	defer close(block) // before srv.Close, which waits for the handler
+	cache, root, held := t.TempDir(), t.TempDir(), randomBody(500)
+	hfFile(t, cache, "o--r", "held.bin", sumOf(held), held)
+	first := Entry{ID: "first", Files: []File{{URL: srv.URL + "/f", Dest: "f", Size: 100, SHA256: strings.Repeat("0", 64)}}}
+	linked := Entry{ID: "linked", Files: []File{{URL: hfURL("o/r", "held.bin"), Dest: "held.bin", Size: 1 << 30, SHA256: sumOf(held)}}}
+	last := Entry{ID: "last", Files: []File{{URL: srv.URL + "/g", Dest: "g", Size: 100, SHA256: strings.Repeat("0", 64)}}}
+	// held.bin's catalogued size is 1 GiB, its blob 500 bytes: make the blob
+	// the right size so that the cache holds it.
+	blob := filepath.Join(cache, "models--o--r", "blobs", sumOf(held))
+	os.Truncate(blob, 1<<30)
+	d := NewDownloads(root, catalogOf(first, linked, last), NewHub(), srv.Client(), "")
+	defer d.Close()
+	d.UseCache(cache)
+	d.freeSpace = func(string) (uint64, error) { return spaceMargin + 1000, nil }
+	if err := d.Start("first"); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, d, "first", "running")
+	if err := d.Start("linked"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start("last"); err != nil {
+		t.Fatalf("refused behind a link-only entry: %v", err)
+	}
+}

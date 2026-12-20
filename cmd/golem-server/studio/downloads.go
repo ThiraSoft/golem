@@ -22,6 +22,8 @@ type DownloadState struct {
 	Rate       float64 `json:"rate"` // bytes a second
 	Error      string  `json:"error,omitempty"`
 	LicenceURL string  `json:"licence_url,omitempty"`
+
+	cached int64 // of Total, what the Hugging Face cache holds: linked, no space
 }
 
 var (
@@ -110,6 +112,9 @@ func (d *Downloads) Start(id string) error {
 		if !missing[f.Dest] {
 			continue // there already: a part beside it is no credit
 		}
+		if _, held := CachedFile(d.cache, f); held {
+			continue // linked: its bytes are already off the need
+		}
 		if st, err := os.Stat(filepath.Join(d.root, filepath.FromSlash(f.Dest)) + ".part"); err == nil && st.Size() <= f.Size {
 			need -= st.Size()
 		}
@@ -122,10 +127,11 @@ func (d *Downloads) Start(id string) error {
 	var ahead int64
 	for _, st := range d.states {
 		if st.State == "queued" || st.State == "running" {
-			ahead += st.Total - st.Done
+			ahead += max(0, st.Total-st.Done-st.cached)
 		}
 	}
 	d.mu.Unlock()
+	need = max(0, need)
 	free, err := d.freeSpace(d.root)
 	if err == nil && free < uint64(need+ahead)+spaceMargin {
 		return fmt.Errorf("%w: %s needs %.1f GB, the downloads before it %.1f GB, and %.1f GB are free in %s",
@@ -136,7 +142,7 @@ func (d *Downloads) Start(id string) error {
 		d.mu.Unlock()
 		return nil
 	}
-	st := &DownloadState{ID: id, State: "queued", Total: s.MissingBytes}
+	st := &DownloadState{ID: id, State: "queued", Total: s.MissingBytes, cached: s.CachedBytes}
 	d.states[id] = st
 	d.queue = append(d.queue, id)
 	d.publish(st)
@@ -261,6 +267,9 @@ func (d *Downloads) fetchEntry(ctx context.Context, id string, st *DownloadState
 			if err := Link(d.root, f, held); err != nil {
 				return err
 			}
+			// A part of it from a cancelled download is no use now.
+			os.Remove(target + ".part")
+			os.Remove(target + ".part.sha256")
 			before += f.Size
 			d.mu.Lock()
 			st.Done = before
