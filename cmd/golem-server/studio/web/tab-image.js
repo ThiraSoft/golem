@@ -7,7 +7,8 @@ const precisions = [["fp16", "FP16"], ["fp8_dynamic", "FP8 dynamic"], ["fp8_nati
 // draw one picture, streamed; onStep(step, steps) while it runs. Resolves
 // to { blob, seed, timings }.
 async function drawOne(req, onStep) {
-  const resp = await api("/v1/images/generations", { body: withModel("image", { ...req, stream: true }) });
+  // Krea 2 by name: the shelf's choice may change while the grid runs.
+  const resp = await api("/v1/images/generations", { body: { ...req, model: "krea2", stream: true } });
   for await (const { event, data } of sse(resp)) {
     const d = JSON.parse(data);
     if (event === "image_generation.progress") onStep(d.step, d.steps);
@@ -21,6 +22,18 @@ async function drawOne(req, onStep) {
 }
 
 const secs = (ms) => `${(ms / 1000).toFixed(2)} s`;
+
+// The pictures on show, as object URLs, given back before the next ones.
+let shown = [];
+function show(blob) {
+  const url = URL.createObjectURL(blob);
+  shown.push(url);
+  return url;
+}
+function forget() {
+  for (const url of shown) URL.revokeObjectURL(url);
+  shown = [];
+}
 
 const sizes = ["768x1024", "1024x768", "1024x1024", "832x1216", "512x512"];
 
@@ -50,7 +63,8 @@ function mount(work) {
     const req = { prompt: prompt.value.trim(), size: size.value, steps: +steps.value || 8, stream: true };
     if (seed.value !== "") req.seed = +seed.value;
     if (isKrea()) { req.speed = speed.value; req.precision = precision.value; }
-    draw.disabled = true; bar.hidden = false; bar.value = 0;
+    draw.disabled = compare.disabled = true; bar.hidden = false; bar.value = 0;
+    forget();
     out.replaceChildren(el("p", { class: "empty" }, "Waiting for the model…"));
     const start = performance.now();
     let firstStep = 0;
@@ -71,7 +85,7 @@ function mount(work) {
           const tm = d.timings || {};
           const load = tm.load_ms ? `, ${secs(tm.load_ms)} reading the model` : "";
           out.replaceChildren(
-            el("img", { src: URL.createObjectURL(blob), alt: req.prompt }),
+            el("img", { src: show(blob), alt: req.prompt }),
             el("div", {},
               el("p", { class: "figure" }, tm.sample_ms ? `${secs(tm.sample_ms)} sampling` : `${((end - start) / 1000).toFixed(1)} s`,
                 el("small", {}, `${((end - start) / 1000).toFixed(1)} s in all${load}, seed ${d.seed}`)),
@@ -85,7 +99,7 @@ function mount(work) {
     } catch (err) {
       out.replaceChildren(el("p", { class: "error" }, err.message));
     }
-    draw.disabled = false; bar.hidden = true;
+    draw.disabled = compare.disabled = false; bar.hidden = true;
   });
 
   compare.addEventListener("click", async () => {
@@ -94,6 +108,7 @@ function mount(work) {
     base.seed = seed.value !== "" ? +seed.value : Math.floor(Math.random() * 2 ** 31);
     seed.value = base.seed;
     draw.disabled = compare.disabled = true;
+    forget();
     const cells = {};
     const grid = el("div", { class: "compare" },
       el("div", {}), precisions.map(([, label]) => el("div", { class: "head" }, label)),
@@ -109,7 +124,7 @@ function mount(work) {
         const c = cells[`${s}/${p}`];
         try {
           const r = await drawOne({ ...base, speed: s, precision: p }, (step, n) => c.replaceChildren(el("div", { class: "empty" }, `Step ${step} of ${n}`)));
-          const url = URL.createObjectURL(r.blob);
+          const url = show(r.blob);
           c.replaceChildren(
             el("a", { href: url, download: `golem-${base.seed}-${s}-${p}.png`, title: "Download this picture" }, el("img", { src: url, alt: `${s}, ${p}` })),
             el("figcaption", {}, el("span", { class: "figure" }, r.timings.sample_ms ? secs(r.timings.sample_ms) : "")));
