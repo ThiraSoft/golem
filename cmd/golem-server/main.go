@@ -82,7 +82,15 @@ func main() {
 
 	set := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
-	if dir := modelsRoot(*modelsDir, set); dir != "" {
+	anyFamily := *model != "" || *sttDir != "" || *ttsDir != "" || *embedPath != "" || *krea2Dir != "" || *flux3Dir != "" || *layaDir != "" || *yue2Dir != "" || *wanDir != "" || *talkDir != ""
+	home, _ := os.UserHomeDir()
+	if dir, isDefault := pickModelsRoot(*modelsDir, set, anyFamily, os.Getenv, home); dir != "" {
+		if isDefault {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				fail(fmt.Errorf("no model, and the default models directory cannot be made (%v): pass -models, or one of -model, -stt, -tts, -embed, -krea2, -flux3, -laya, -yue2, -wan or -talk", err))
+			}
+			fmt.Fprintf(os.Stderr, "serving the models in %s (the default; -models or GOLEM_MODELS to choose another)\n", dir)
+		}
 		*modelsDir = dir
 		if err := modelsConflict(set); err != nil {
 			fail(err)
@@ -103,9 +111,6 @@ func main() {
 		return
 	}
 	ttsSource, ttsOptions = *ttsDir, speech.Options{Language: *ttsLanguage, Voice: *ttsVoice, Vulkan: *vulkan}
-	if *model == "" && *sttDir == "" && *ttsDir == "" && *embedPath == "" && *krea2Dir == "" && *flux3Dir == "" && *layaDir == "" && *yue2Dir == "" && *wanDir == "" && *talkDir == "" {
-		fail(fmt.Errorf("no model: pass -models to serve a directory of models on demand, or one of -model, -stt, -tts, -embed, -krea2, -flux3, -laya, -yue2, -wan or -talk, or set GOLEM_MODELS, GOLEM_MODEL, GOLEM_STT, GOLEM_TTS, GOLEM_EMBED, GOLEM_KREA2, GOLEM_FLUX3, GOLEM_LAYA, GOLEM_YUE2, GOLEM_WAN or GOLEM_TALK"))
-	}
 	if (*wanDir != "" || *talkDir != "") && (*model != "" || *krea2Dir != "" || *flux3Dir != "" || *yue2Dir != "") {
 		fail(fmt.Errorf("cannot combine -wan or -talk with -model, -krea2, -flux3 or -yue2 on the card"))
 	}
@@ -615,6 +620,28 @@ func modelsConflict(set map[string]bool) error {
 		}
 	}
 	return nil
+}
+
+// defaultModelsRoot is where models live when nothing says otherwise:
+// $XDG_DATA_HOME/golem/models, or ~/.local/share/golem/models when the
+// variable is unset or, as the XDG rule has it, not an absolute path.
+func defaultModelsRoot(getenv func(string) string, home string) string {
+	if d := getenv("XDG_DATA_HOME"); filepath.IsAbs(d) {
+		return filepath.Join(d, "golem", "models")
+	}
+	return filepath.Join(home, ".local", "share", "golem", "models")
+}
+
+// pickModelsRoot settles the directory served on demand: modelsRoot's, or
+// the default when neither a directory nor a family was given at all.
+func pickModelsRoot(dir string, set map[string]bool, anyFamily bool, getenv func(string) string, home string) (root string, isDefault bool) {
+	if r := modelsRoot(dir, set); r != "" {
+		return r, false
+	}
+	if anyFamily {
+		return "", false
+	}
+	return defaultModelsRoot(getenv, home), true
 }
 
 // modelsRoot is the directory to serve on demand: -models, or GOLEM_MODELS

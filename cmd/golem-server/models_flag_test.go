@@ -56,3 +56,43 @@ func TestModelsConflictNamesTheVariable(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 }
+
+func TestDefaultModelsRootXDG(t *testing.T) {
+	env := map[string]string{"XDG_DATA_HOME": "/x"}
+	if got := defaultModelsRoot(func(k string) string { return env[k] }, "/home/u"); got != "/x/golem/models" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// The XDG rule: a relative XDG_DATA_HOME is ignored.
+func TestDefaultModelsRootRelativeXDGIgnored(t *testing.T) {
+	env := map[string]string{"XDG_DATA_HOME": "rel"}
+	if got := defaultModelsRoot(func(k string) string { return env[k] }, "/home/u"); got != "/home/u/.local/share/golem/models" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestPickDefaultOnlyWithNothingSet(t *testing.T) {
+	none := func(string) string { return "" }
+	root, def := pickModelsRoot("", map[string]bool{"addr": true}, false, none, "/home/u")
+	if root != "/home/u/.local/share/golem/models" || !def {
+		t.Fatalf("got %q, default %v", root, def)
+	}
+}
+
+func TestPickNoDefaultWithFamily(t *testing.T) {
+	none := func(string) string { return "" }
+	if root, def := pickModelsRoot("", map[string]bool{}, true, none, "/home/u"); root != "" || def {
+		t.Fatalf("got %q, default %v: a family was given", root, def)
+	}
+}
+
+func TestPickExplicitModelsWins(t *testing.T) {
+	none := func(string) string { return "" }
+	if root, def := pickModelsRoot("/m", map[string]bool{"models": true}, false, none, "/home/u"); root != "/m" || def {
+		t.Fatalf("got %q, default %v", root, def)
+	}
+	if root, def := pickModelsRoot("/env", map[string]bool{}, false, none, "/home/u"); root != "/env" || def {
+		t.Fatalf("GOLEM_MODELS: got %q, default %v", root, def)
+	}
+}

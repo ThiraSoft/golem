@@ -40,9 +40,15 @@ The endpoints:
 ## Models on demand
 
 ```bash
-./golem-server -models ~/models            # then open http://127.0.0.1:8080/
+./golem-server                             # then open http://127.0.0.1:8080/
 ./golem-server -models /mnt/data/dev/ComfyUI   # reuse a ComfyUI install's files
 ```
+
+Started with no model and no directory, the server serves
+`$XDG_DATA_HOME/golem/models` (`~/.local/share/golem/models` by default),
+made at first start, and says so. `-models DIR` or `GOLEM_MODELS` chooses
+another; any family flag, or its variable, starts the server on that one
+model as before.
 
 With `-models DIR` (or `GOLEM_MODELS`), the server loads no model at start. A
 request names the one it wants in `model`, one of the ids `/v1/models` lists,

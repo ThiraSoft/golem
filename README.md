@@ -88,7 +88,7 @@ golem-cli -model Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -vulkan -context 40
 <summary><b>Try everything from a page</b></summary>
 
 ```bash
-golem-server -models ~/models    # then open http://127.0.0.1:8080/
+golem-server                     # then open http://127.0.0.1:8080/
 ```
 
 The server lists the models it knows, downloads the ones you pick, and loads

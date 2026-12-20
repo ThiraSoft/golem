@@ -41,7 +41,7 @@ func liveDir(t *testing.T, env, rel string) string {
 		root := os.Getenv("GOLEM_MODELS")
 		if root == "" {
 			home, _ := os.UserHomeDir()
-			root = filepath.Join(home, "models", "studio")
+			root = defaultModelsRoot(os.Getenv, home)
 		}
 		dir = filepath.Join(root, rel)
 	}
