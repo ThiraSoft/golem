@@ -606,3 +606,68 @@ func TestJobCancelPassesQueue(t *testing.T) {
 		t.Fatal("POST /job waits behind the change")
 	}
 }
+
+// A child that cannot answer /busy for a reason other than not knowing
+// the route (an error) is not taken as free: its song may be running.
+func TestBusyErrorIsNotFree(t *testing.T) {
+	f := newRouterFixtureArgs(t, time.Minute, []string{"-fake-busy-500"}, nil)
+	srv := httptest.NewServer(f.r)
+	defer srv.Close()
+	defer f.r.Stop()
+	call(t, f.r, "/v1/chat/completions", `{"model":"a"}`)
+	postAsync(srv.URL+"/v1/images/generations", `{"model":"b"}`)
+	time.Sleep(500 * time.Millisecond)
+	if st := f.s.State(); st.ID != "a" {
+		t.Fatalf("a child whose /busy failed was replaced: %+v", st)
+	}
+}
+
+// A request that comes back for the change as the wait for a busy child
+// ends without it (all its clients timed out) does not let the change
+// through while the child is still busy.
+func TestRetryDuringBusyWaitDoesNotLoad(t *testing.T) {
+	f := newRouterFixtureArgs(t, 200*time.Millisecond, []string{"-fake-busy", "1m"}, nil)
+	f.r.busyEvery = 300 * time.Millisecond
+	srv := httptest.NewServer(f.r)
+	defer srv.Close()
+	defer f.r.Stop()
+	call(t, f.r, "/v1/chat/completions", `{"model":"a"}`)
+	var once sync.Once
+	f.r.hook = func(stage string) {
+		if stage != "busy-waited" {
+			return
+		}
+		once.Do(func() { // the client of b comes back
+			f.r.mu.Lock()
+			f.r.queue[0].waiters++
+			f.r.mu.Unlock()
+		})
+	}
+	postAsync(srv.URL+"/v1/images/generations", `{"model":"b"}`)
+	time.Sleep(800 * time.Millisecond)
+	if st := f.s.State(); st.ID != "a" {
+		t.Fatalf("a busy child was replaced: %+v", st)
+	}
+}
+
+// A probe that reaches the child just before the load does not fail the
+// change: it waits for the probe and loads.
+func TestProbeBeforeLoadDoesNotFailChange(t *testing.T) {
+	f := newRouterFixture(t, time.Minute)
+	call(t, f.r, "/v1/chat/completions", `{"model":"a"}`)
+	var once sync.Once
+	f.r.hook = func(stage string) {
+		if stage != "loading" {
+			return
+		}
+		once.Do(func() {
+			_, release, ok := f.s.Acquire()
+			if ok {
+				time.AfterFunc(100*time.Millisecond, release)
+			}
+		})
+	}
+	if rec := call(t, f.r, "/v1/images/generations", `{"model":"b"}`); rec.Header().Get("X-Fake-Entry") != "b" {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}

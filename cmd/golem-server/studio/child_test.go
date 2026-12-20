@@ -26,6 +26,7 @@ import (
 //	-fake-fail           print "cannot open the model" and exit 1
 //	-fake-exit-after D   print "boom" and exit D after listening
 //	-fake-pidfile PATH   write the pid there
+//	-fake-busy-500       answer /busy with a 500
 //	-fake-busy D         report "1 song running" on /busy for D after
 //	                     listening, or until POST /busy/cancel
 //	-addr ADDR           as golem-server's
@@ -45,7 +46,7 @@ func TestHelperChild(t *testing.T) {
 	}
 	var entry, pidfile, addr string
 	var delay, exitAfter, busyFor time.Duration
-	ignoreTerm := false
+	ignoreTerm, busy500 := false, false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "-fake-entry":
@@ -62,6 +63,8 @@ func TestHelperChild(t *testing.T) {
 		case "-fake-exit-after":
 			i++
 			exitAfter, _ = time.ParseDuration(args[i])
+		case "-fake-busy-500":
+			busy500 = true
 		case "-fake-busy":
 			i++
 			busyFor, _ = time.ParseDuration(args[i])
@@ -107,7 +110,13 @@ func TestHelperChild(t *testing.T) {
 		fmt.Fprintf(w, `{"busy":%t,"why":%q}`, b, why)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /busy", func(w http.ResponseWriter, r *http.Request) { busy(w) })
+	mux.HandleFunc("GET /busy", func(w http.ResponseWriter, r *http.Request) {
+		if busy500 {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		busy(w)
+	})
 	mux.HandleFunc("POST /busy/cancel", func(w http.ResponseWriter, r *http.Request) {
 		busyMu.Lock()
 		busyUntil = time.Time{}

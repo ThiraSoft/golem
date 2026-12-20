@@ -94,7 +94,8 @@ type Router struct {
 
 	busyEvery time.Duration // how often a busy child is asked again
 	busy      BusyState
-	poke      chan struct{} // wakes a wait on a busy child: a cancel, a Stop
+	poke      chan struct{}      // wakes a wait on a busy child: a cancel, a Stop
+	hook      func(stage string) // tests: drive's "busy-waited", "loading"
 }
 
 // BusyState is a change of model waiting for the child to finish work no
@@ -141,18 +142,25 @@ func (r *Router) wake() {
 }
 
 // childBusy is what keeps the child at addr busy, "" for nothing. A child
-// that cannot say (an error, an older golem-server) is taken as free.
+// without the route (an older golem-server) is free; one that fails to
+// answer is not: its song may be running.
 func childBusy(addr string) string {
 	resp, err := busyClient.Get("http://" + addr + "/busy")
 	if err != nil {
-		return ""
+		return "not answering whether it is busy"
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		return ""
+	}
 	var v struct {
 		Busy bool   `json:"busy"`
 		Why  string `json:"why"`
 	}
-	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&v) != nil || !v.Busy {
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&v) != nil {
+		return "not answering whether it is busy"
+	}
+	if !v.Busy {
 		return ""
 	}
 	if v.Why == "" {
@@ -172,17 +180,18 @@ func (r *Router) setBusy(st BusyState) {
 }
 
 // waitBusy holds w until the child no longer reports work of its own, or
-// nobody wants w any more. It never ends that work.
-func (r *Router) waitBusy(w *want) {
+// nobody wants w any more; free is false in that second case. It never
+// ends that work.
+func (r *Router) waitBusy(w *want) (free bool) {
 	defer r.setBusy(BusyState{})
 	for {
 		st := r.sup.State()
 		if st.State != "ready" || st.ID == w.entry.ID {
-			return
+			return true
 		}
 		why := childBusy(st.Addr)
 		if why == "" {
-			return
+			return true
 		}
 		r.setBusy(BusyState{ID: st.ID, Next: w.entry.ID, Why: why})
 		select {
@@ -193,7 +202,7 @@ func (r *Router) waitBusy(w *want) {
 		gone := w.waiters == 0 || w.cancelled
 		r.mu.Unlock()
 		if gone {
-			return
+			return false
 		}
 	}
 }
@@ -484,6 +493,12 @@ func (r *Router) dropLocked(w *want) {
 	}
 }
 
+func (r *Router) at(stage string) {
+	if r.hook != nil {
+		r.hook(stage)
+	}
+}
+
 // drive serves the queue's head until the queue is empty: once the child
 // has no request in flight, it is replaced by the head's entry, whose
 // waiters then go together.
@@ -499,7 +514,8 @@ func (r *Router) drive() {
 		r.mu.Unlock()
 
 		r.sup.WaitIdle(context.Background())
-		r.waitBusy(w)
+		free := r.waitBusy(w)
+		r.at("busy-waited")
 		// A probe may have reached the child meanwhile.
 		r.sup.WaitIdle(context.Background())
 		r.mu.Lock()
@@ -512,9 +528,19 @@ func (r *Router) drive() {
 			r.mu.Unlock()
 			continue
 		}
+		if !free {
+			// Its clients came back as the wait gave up: the child is
+			// still busy, so wait again.
+			r.mu.Unlock()
+			continue
+		}
 		gen := r.sup.Gen()
 		r.mu.Unlock()
+		r.at("loading")
 		err := r.sup.LoadAt(context.Background(), w.entry, gen)
+		if errors.Is(err, ErrBusy) {
+			continue // a probe reached the child since WaitIdle: drain it again
+		}
 		if errors.Is(err, ErrStopped) || errors.Is(err, context.Canceled) {
 			w.status = http.StatusServiceUnavailable
 		}

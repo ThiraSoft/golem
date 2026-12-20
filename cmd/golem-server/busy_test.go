@@ -135,3 +135,73 @@ func TestBusyCancelDropsSongsAndResults(t *testing.T) {
 	}
 	waitBusy(t, ts.URL, busyReply{false, ""})
 }
+
+// A dropped result is gone: fetching it afterwards is not a 200 with
+// nothing in it.
+func TestBusyCancelDropsUnfetchedResult(t *testing.T) {
+	stub := &stubPipeline{}
+	srv, ts := newTestYuE2Server(stub)
+	defer srv.Close()
+	defer ts.Close()
+	resp, err := http.Post(ts.URL+"/synth", "application/json", strings.NewReader(`{"style":"rock","lyrics":"hi","output_format":"wav16"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sub struct{ ID string }
+	json.NewDecoder(resp.Body).Decode(&sub)
+	resp.Body.Close()
+	waitBusy(t, ts.URL, busyReply{true, "1 result not fetched"})
+	c, err := http.Post(ts.URL+"/busy/cancel", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Body.Close()
+	waitBusy(t, ts.URL, busyReply{false, ""})
+	r, err := http.Get(ts.URL + "/job?id=" + sub.ID + "&result")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Body.Close()
+	if r.StatusCode == http.StatusOK {
+		t.Fatal("a dropped result is still served")
+	}
+}
+
+// A cancel that lands while a finished song is encoded holds: the song
+// does not come back as a result to fetch.
+func TestCancelDuringEncodeHolds(t *testing.T) {
+	stub := &stubPipeline{}
+	srv, ts := newTestYuE2Server(stub)
+	defer srv.Close()
+	defer ts.Close()
+	srv.yue2.afterEncode = func() { srv.yue2.cancelBusy() }
+	resp, err := http.Post(ts.URL+"/synth", "application/json", strings.NewReader(`{"style":"rock","lyrics":"hi","output_format":"wav16"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sub struct{ ID string }
+	json.NewDecoder(resp.Body).Decode(&sub)
+	resp.Body.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		r, err := http.Get(ts.URL + "/job?id=" + sub.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st struct{ Status string }
+		json.NewDecoder(r.Body).Decode(&st)
+		r.Body.Close()
+		if st.Status == "done" {
+			t.Fatal("a song cancelled during its encoding came back done")
+		}
+		if st.Status == "cancelled" {
+			time.Sleep(100 * time.Millisecond) // and stays so
+			if b := getBusy(t, ts.URL); b.Busy {
+				t.Fatalf("busy after the cancel: %+v", b)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the job never ended")
+}

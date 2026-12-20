@@ -76,6 +76,8 @@ type yue2Queue struct {
 	// grace is how long a finished song nobody fetched keeps the
 	// server busy.
 	grace time.Duration
+	// afterEncode runs, in tests, between a song's encoding and its result.
+	afterEncode func()
 }
 
 // unfetchedGrace is how long an unfetched song holds the card by default.
@@ -188,8 +190,17 @@ func (q *yue2Queue) runJob(job *yue2Job) {
 
 	multipartBody := buildMultipartResponse(replayJSON, audioBytes, latentBytes)
 	mimeType := "multipart/mixed; boundary=" + yue2MultipartBoundary
+	if q.afterEncode != nil {
+		q.afterEncode()
+	}
 
 	q.mu.Lock()
+	if job.cancel.Load() {
+		// Cancelled while it was encoded.
+		job.status = statusCancelled
+		q.mu.Unlock()
+		return
+	}
 	job.resultBody = multipartBody
 	job.mimeType = mimeType
 	job.status = statusDone
@@ -371,7 +382,7 @@ func (q *yue2Queue) cancelBusy() {
 			job.cancel.Store(true)
 			job.status = statusCancelled
 		case running == 0 && job.status == statusDone && !job.fetched:
-			job.fetched = true
+			job.status = statusCancelled
 			job.resultBody = nil
 		}
 	}
