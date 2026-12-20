@@ -6,3 +6,4 @@ import "./tab-listen.js";
 import "./tab-video.js";
 import "./tab-talk.js";
 import "./tab-music.js";
+import "./tab-embed.js";
