@@ -99,7 +99,11 @@ func (s *Server) speak(w http.ResponseWriter, r *http.Request) {
 	}
 	req := speech.Request{Text: text, Voice: strings.TrimSpace(p.Voice), ClipText: p.VoiceText, Language: p.LangCode}
 	if speech.IsClip(p.Voice) {
-		clip, err := speech.DecodeClip(p.Voice)
+		longest := s.tts.Info().ClipSeconds[1]
+		if longest == 0 {
+			longest = 30 // the engine says it cannot clone, which is the better refusal
+		}
+		clip, err := speech.DecodeClip(p.Voice, longest)
 		if err != nil {
 			refuse(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return

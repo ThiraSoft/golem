@@ -3,6 +3,7 @@ package wav
 import (
 	"bytes"
 	"math"
+	"runtime"
 	"testing"
 )
 
@@ -66,5 +67,50 @@ func TestReadSkipsUnknownChunks(t *testing.T) {
 	}
 	if len(got) != 2 {
 		t.Fatalf("%d samples, want 2", len(got))
+	}
+}
+
+// header writes a 16-bit mono WAV header whose data chunk claims size bytes.
+func header(rate int, size uint32) []byte {
+	var buf bytes.Buffer
+	Write(&buf, nil, rate)
+	h := buf.Bytes()[:44]
+	h[40], h[41], h[42], h[43] = byte(size), byte(size>>8), byte(size>>16), byte(size>>24)
+	return h
+}
+
+func allocated(f func()) uint64 {
+	var a, b runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&a)
+	f()
+	runtime.ReadMemStats(&b)
+	return b.TotalAlloc - a.TotalAlloc
+}
+
+// A header is a claim, not a size to allocate: a file of a few bytes that
+// says it carries two gigabytes is refused without reserving them.
+func TestReadDoesNotTrustTheDataSize(t *testing.T) {
+	file := append(header(24000, 0x7FFFFFF0), make([]byte, 100)...)
+	var err error
+	if n := allocated(func() { _, _, err = Read(bytes.NewReader(file)) }); n > 1<<20 {
+		t.Errorf("%d bytes allocated for a 144-byte file", n)
+	}
+	if err == nil {
+		t.Error("a file shorter than its data chunk was accepted")
+	}
+}
+
+// A WAV written as a stream does not know its length and says 0xFFFFFFFF:
+// what follows the header is the data.
+func TestReadTakesAStreamedWAV(t *testing.T) {
+	file := append(header(24000, 0xFFFFFFFF), make([]byte, 100)...)
+	var got []float32
+	var err error
+	if n := allocated(func() { got, _, err = Read(bytes.NewReader(file)) }); n > 1<<20 {
+		t.Errorf("%d bytes allocated", n)
+	}
+	if err != nil || len(got) != 50 {
+		t.Errorf("%d samples, %v", len(got), err)
 	}
 }

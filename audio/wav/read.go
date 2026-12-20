@@ -72,8 +72,8 @@ func ReadChannels(r io.Reader) ([]float32, int, int, error) {
 
 		switch id {
 		case "fmt ":
-			chunk := make([]byte, size)
-			if _, err := io.ReadFull(r, chunk); err != nil {
+			chunk, err := readChunk(r, size)
+			if err != nil {
 				return nil, 0, 0, fmt.Errorf("reading the format chunk: %w", err)
 			}
 			if len(chunk) < 16 {
@@ -94,8 +94,15 @@ func ReadChannels(r io.Reader) ([]float32, int, int, error) {
 			if !haveFormat {
 				return nil, 0, 0, fmt.Errorf("data chunk before the format chunk")
 			}
-			data := make([]byte, size)
-			if _, err := io.ReadFull(r, data); err != nil {
+			var data []byte
+			var err error
+			if uint32(size) == unknownSize {
+				// Written as a stream: the data runs to the end of the file.
+				data, err = io.ReadAll(r)
+			} else {
+				data, err = readChunk(r, size)
+			}
+			if err != nil {
 				return nil, 0, 0, fmt.Errorf("reading %d bytes of samples: %w", size, err)
 			}
 			samples, err := decode(data, format, bits, channels)
@@ -113,6 +120,23 @@ func ReadChannels(r io.Reader) ([]float32, int, int, error) {
 			}
 		}
 	}
+}
+
+// unknownSize is what a WAV written as a stream puts in its sizes.
+const unknownSize = 0xFFFFFFFF
+
+// readChunk reads size bytes, growing the buffer as they come rather than
+// reserving what the header claims: the header may lie, and the file may
+// come from anyone.
+func readChunk(r io.Reader, size int) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, int64(size)))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) < size {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return data, nil
 }
 
 // decode turns the raw bytes of the data chunk into interleaved samples.

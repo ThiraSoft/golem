@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ThiraSoft/golem/audio/wav"
 )
@@ -111,7 +112,7 @@ func wavOf(t *testing.T, samples []float32, rate int) []byte {
 
 func TestDecodeClipResamplesTo24k(t *testing.T) {
 	clip := base64.StdEncoding.EncodeToString(wavOf(t, make([]float32, 6*16000), 16000))
-	got, err := DecodeClip(clip)
+	got, err := DecodeClip(clip, 30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +123,7 @@ func TestDecodeClipResamplesTo24k(t *testing.T) {
 
 func TestDecodeClipAcceptsADataURL(t *testing.T) {
 	clip := "data:audio/wav;base64," + base64.StdEncoding.EncodeToString(wavOf(t, make([]float32, 24000), 24000))
-	if got, err := DecodeClip(clip); err != nil || len(got) != 24000 {
+	if got, err := DecodeClip(clip, 30); err != nil || len(got) != 24000 {
 		t.Errorf("%d samples, %v", len(got), err)
 	}
 }
@@ -138,7 +139,7 @@ func TestDecodeClipDownmixesStereo(t *testing.T) {
 	h[22] = 2                                           // channels
 	h[28], h[29], h[30], h[31] = 0x00, 0x77, 0x01, 0x00 // 96000 bytes a second
 	h[32] = 4                                           // block align
-	got, err := DecodeClip(base64.StdEncoding.EncodeToString(h))
+	got, err := DecodeClip(base64.StdEncoding.EncodeToString(h), 30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +160,7 @@ func TestDecodeClipRefusesGarbage(t *testing.T) {
 		"truncated":  base64.StdEncoding.EncodeToString(wavOf(t, make([]float32, 100), 24000)[:20]),
 		"empty":      "",
 	} {
-		_, err := DecodeClip(clip)
+		_, err := DecodeClip(clip, 30)
 		if !errors.Is(err, ErrBadRequest) {
 			t.Errorf("%s: err = %v, want ErrBadRequest", name, err)
 		}
@@ -184,5 +185,30 @@ func TestIsClip(t *testing.T) {
 		if got := IsClip(v); got != want {
 			t.Errorf("IsClip(%.20q) = %v", v, got)
 		}
+	}
+}
+
+// A clip's header says its rate and its length; neither is believed before
+// it is checked. A rate of 1 Hz once made a 2 KB request resample into 24
+// million samples, for 25 s of processor.
+func TestDecodeClipRefusesAbsurdRates(t *testing.T) {
+	for _, rate := range []int{1, 1000, 1_000_000} {
+		clip := base64.StdEncoding.EncodeToString(wavOf(t, make([]float32, 1000), rate))
+		start := time.Now()
+		_, err := DecodeClip(clip, 30)
+		if !errors.Is(err, ErrBadRequest) || !strings.Contains(err.Error(), "Hz") {
+			t.Errorf("rate %d: err = %v", rate, err)
+		}
+		if d := time.Since(start); d > 100*time.Millisecond {
+			t.Errorf("rate %d: %v to refuse", rate, d)
+		}
+	}
+}
+
+func TestDecodeClipRefusesTooLongBeforeResampling(t *testing.T) {
+	clip := base64.StdEncoding.EncodeToString(wavOf(t, make([]float32, 40*16000), 16000))
+	_, err := DecodeClip(clip, 30)
+	if !errors.Is(err, ErrBadRequest) || !strings.Contains(err.Error(), "30") {
+		t.Errorf("err = %v", err)
 	}
 }

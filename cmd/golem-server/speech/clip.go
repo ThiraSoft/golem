@@ -15,9 +15,15 @@ func IsClip(voice string) bool {
 	return strings.HasPrefix(voice, "data:") || len(voice) > 256
 }
 
+// Rates a recording may come at. Outside them a header is lying or the
+// file is not speech, and resampling it would cost without bound: 1 Hz
+// stretches each sample into 24 000.
+const minClipRate, maxClipRate = 8000, 192000
+
 // DecodeClip reads a base64 WAV, with or without a data URL's prefix, into
-// mono samples at SampleRate.
-func DecodeClip(b64 string) ([]float32, error) {
+// mono samples at SampleRate. A clip longer than maxSeconds is refused
+// before any resampling.
+func DecodeClip(b64 string, maxSeconds int) ([]float32, error) {
 	if strings.HasPrefix(b64, "data:") {
 		i := strings.Index(b64, ",")
 		if i < 0 {
@@ -35,6 +41,12 @@ func DecodeClip(b64 string) ([]float32, error) {
 	samples, rate, channels, err := readWAV(raw)
 	if err != nil {
 		return nil, refuse("voice: the clip is not a WAV this server reads: %v", err)
+	}
+	if rate < minClipRate || rate > maxClipRate {
+		return nil, refuse("voice: a clip at %d Hz; from %d to %d Hz", rate, minClipRate, maxClipRate)
+	}
+	if frames := len(samples) / max(channels, 1); frames > (maxSeconds+1)*rate {
+		return nil, refuse("voice: a clip of %.1f s; at most %d s", float64(frames)/float64(rate), maxSeconds)
 	}
 	if channels > 1 {
 		samples = resample.Mono(samples, channels)
