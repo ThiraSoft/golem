@@ -2,7 +2,7 @@
 // the card. Tabs register themselves with registerTab and send requests with
 // withModel; the server loads the model a request names.
 
-import { listRecords, clearRecords, onHistory, historyAvailable } from "./history.js";
+import { listRecords, clearRecords, deleteRecord, onHistory, historyAvailable } from "./history.js";
 
 const families = [
   ["chat", "Chat"], ["image", "Pictures"], ["video", "Video"], ["talk", "Talking head"],
@@ -123,6 +123,7 @@ function edges() {
 const ICONS = {
   chevron: "M6 9l6 6 6-6",
   close: "M6 6l12 12M18 6L6 18",
+  trash: "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3",
   audio: "M9 18V6l10-2v12M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM19 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0z",
   chat: "M4 5h16v11H9l-5 4z",
   text: "M5 6h14M5 11h14M5 16h9",
@@ -249,7 +250,7 @@ const kept = {};
 
 // The history card: the outputs kept in this browser, filtered by family.
 const history = { family: null, filter: null, card: null, list: null, chips: null };
-history.list = el("div", { class: "records" });
+history.list = el("div", { class: "records", role: "list" });
 history.chips = el("div", { class: "chips" });
 history.card = card("History", history.chips, history.list,
   el("button", { class: "quiet", onclick: async () => { if (confirm("Forget every output kept in this browser?")) await clearRecords(); } }, "Clear the history"));
@@ -282,7 +283,9 @@ async function renderHistory() {
     history.list.replaceChildren(el("p", { class: "empty" }, records.length ? "Nothing of this family yet." : "What you make is kept here, in this browser."));
     return;
   }
-  history.list.replaceChildren(...mine.map(recordRow));
+  history.shown = mine;
+  history.list.replaceChildren(...mine.map((rec, i) => tile(rec, i)));
+  if (viewer.dialog && viewer.dialog.open) viewer.refresh();
 }
 
 function thumb(rec) {
@@ -290,33 +293,116 @@ function thumb(rec) {
   if (o.blob && (o.type === "image" || o.type === "video")) {
     const u = URL.createObjectURL(o.blob);
     thumbs.push(u);
-    return o.type === "image" ? el("img", { src: u, alt: "" }) : el("video", { src: u, muted: true, preload: "metadata" });
+    return o.type === "image" ? el("img", { src: u, alt: "" }) : el("video", { src: `${u}#t=0.1`, muted: true, playsinline: true, preload: "metadata" });
   }
   return icon({ audio: "audio", chat: "chat", json: "json" }[o.type] || "text", "glyph");
 }
 
-function recordRow(rec) {
+// actionsOf are what can be done with a record, as buttons.
+function actionsOf(rec, after = () => {}) {
   const o = rec.output;
   const acts = [];
   if (o.blob) acts.push(el("button", { class: "quiet", onclick: () => downloadBlob(o.blob, o.name) }, "Download"));
   else if (o.text !== undefined) acts.push(el("button", { class: "quiet", onclick: () => downloadBlob(new Blob([o.text], { type: o.type === "json" ? "application/json" : "text/plain" }), o.name) }, "Download"));
-  if (state.tabs[rec.family] && state.tabs[rec.family].fill) acts.push(el("button", { class: "quiet", onclick: () => replay(rec) }, "Replay"));
+  if (state.tabs[rec.family] && state.tabs[rec.family].fill) acts.push(el("button", { class: "quiet", onclick: () => { after(); replay(rec); } }, "Replay"));
   if (o.blob) {
     for (const [f, tab] of Object.entries(state.tabs)) {
       if (tab.takes && tab.takes.includes(o.type) && f !== rec.family) {
-        acts.push(el("button", { class: "quiet", onclick: () => useIn(f, o.type, o.blob) }, `Use in ${labelOf(f)}`));
+        acts.push(el("button", { class: "quiet", onclick: () => { after(); useIn(f, o.type, o.blob); } }, `Use in ${labelOf(f)}`));
       }
     }
   }
-  const figs = (rec.figures || []).map(([l, t]) => `${l} ${t}`).join(" · ");
-  const params = Object.entries(rec.params || {}).filter(([, v]) => v !== undefined && v !== "" && typeof v !== "object");
-  return el("div", { class: "record" }, el("div", { class: "thumb" }, thumb(rec)),
-    el("div", { class: "what" },
-      el("div", {}, el("strong", {}, nameOf(rec.model)), el("small", {}, ` ${labelOf(rec.family)}, ${ago(rec.time)}`)),
-      figs ? el("div", { class: "figs" }, figs) : null,
-      params.length ? el("details", {}, el("summary", {}, "Parameters"),
-        el("dl", {}, params.map(([k, v]) => [el("dt", {}, k), el("dd", {}, String(v))]))) : null,
-      el("div", { class: "acts" }, acts)));
+  return acts;
+}
+
+const figuresOf = (rec) => (rec.figures || []).filter(([, t]) => t).map(([l, t]) => (l ? `${l} ${t}` : t)).join(" · ");
+
+// tile is a record in the history's grid: its picture, or its kind.
+function tile(rec, i) {
+  const visual = rec.output.blob && (rec.output.type === "image" || rec.output.type === "video");
+  return el("button", { type: "button", class: `tile${visual ? "" : " plain"}`, role: "listitem",
+    "aria-label": `${labelOf(rec.family)} by ${nameOf(rec.model)}, ${ago(rec.time)}`, onclick: () => openViewer(i) },
+    thumb(rec),
+    rec.output.type === "video" ? el("span", { class: "badge" }, "video") : null,
+    visual ? null : el("span", { class: "tile-label" }, el("strong", {}, labelOf(rec.family)), el("small", {}, figuresOf(rec).split(" · ")[0] || ago(rec.time))));
+}
+
+// The viewer: one record large, the others a swipe or an arrow away.
+const viewer = { dialog: null, at: 0, url: null, infos: false };
+
+function openViewer(i) {
+  if (!viewer.dialog) buildViewer();
+  viewer.at = i;
+  viewer.refresh();
+  if (!viewer.dialog.open) viewer.dialog.showModal();
+}
+
+function buildViewer() {
+  const d = el("dialog", { class: "viewer", "aria-label": "History" });
+  const count = el("span", { class: "count" });
+  const title = el("div", { class: "v-title" });
+  const stage = el("div", { class: "v-stage" });
+  const infos = el("div", { class: "v-infos", hidden: true });
+  const acts = el("div", { class: "v-acts" });
+  const close = () => d.close();
+  const step = (k) => { const n = history.shown.length; if (n) { viewer.at = (viewer.at + k + n) % n; viewer.refresh(); } };
+  const prev = el("button", { class: "quiet nav", "aria-label": "Previous", onclick: () => step(-1) }, icon("chevron", "icon left"));
+  const next = el("button", { class: "quiet nav", "aria-label": "Next", onclick: () => step(1) }, icon("chevron", "icon right"));
+  const info = el("button", { class: "quiet", onclick: () => { viewer.infos = !viewer.infos; infos.hidden = !viewer.infos; info.setAttribute("aria-pressed", String(viewer.infos)); } }, "Infos");
+  const del = el("button", { class: "quiet danger", "aria-label": "Delete", onclick: async () => {
+    const rec = history.shown[viewer.at];
+    if (!rec || !confirm("Delete this output from the history?")) return;
+    await deleteRecord(rec.id); // renderHistory follows, then refresh
+  } }, icon("trash"), el("span", {}, "Delete"));
+  d.append(
+    el("div", { class: "v-top" }, el("button", { class: "quiet close", "aria-label": "Close", onclick: close }, icon("close")), count, title, del),
+    stage, infos,
+    el("div", { class: "v-bottom" }, prev, next, info, acts));
+  d.addEventListener("close", () => { if (viewer.url) URL.revokeObjectURL(viewer.url); viewer.url = null; stage.replaceChildren(); });
+  d.addEventListener("keydown", (ev) => { if (ev.key === "ArrowLeft") step(-1); if (ev.key === "ArrowRight") step(1); });
+  let x0 = null;
+  stage.addEventListener("touchstart", (ev) => { x0 = ev.touches[0].clientX; }, { passive: true });
+  stage.addEventListener("touchend", (ev) => {
+    if (x0 === null) return;
+    const dx = ev.changedTouches[0].clientX - x0;
+    x0 = null;
+    if (Math.abs(dx) > 50) step(dx < 0 ? 1 : -1);
+  });
+  document.body.append(d);
+  viewer.dialog = d;
+  viewer.refresh = () => {
+    const list = history.shown || [];
+    if (!list.length) { close(); return; }
+    viewer.at = Math.min(viewer.at, list.length - 1);
+    const rec = list[viewer.at];
+    count.textContent = `${viewer.at + 1} / ${list.length}`;
+    title.replaceChildren(el("strong", {}, nameOf(rec.model)), el("small", {}, ` ${labelOf(rec.family)}, ${ago(rec.time)}`));
+    if (viewer.url) URL.revokeObjectURL(viewer.url);
+    viewer.url = rec.output.blob ? URL.createObjectURL(rec.output.blob) : null;
+    stage.replaceChildren(stageOf(rec, viewer.url));
+    const params = Object.entries(rec.params || {}).filter(([, v]) => v !== undefined && v !== "" && v !== null && typeof v !== "object");
+    infos.replaceChildren(
+      figuresOf(rec) ? el("p", { class: "v-figs" }, figuresOf(rec)) : null,
+      params.length ? el("dl", {}, params.map(([k, v]) => [el("dt", {}, k), el("dd", {}, String(v))])) : null);
+    acts.replaceChildren(...actionsOf(rec, close));
+    prev.disabled = next.disabled = list.length < 2;
+  };
+}
+
+// stageOf is a record shown large.
+function stageOf(rec, url) {
+  const o = rec.output;
+  if (o.type === "image" && url) return el("img", { src: url, alt: rec.params && rec.params.prompt || "A picture" });
+  if (o.type === "video" && url) return el("video", { src: url, controls: true, autoplay: true, loop: true, muted: true, playsinline: true });
+  if (o.type === "audio" && url) return el("div", { class: "v-audio" }, icon("audio", "glyph big"), el("audio", { src: url, controls: true }));
+  if (o.type === "chat") {
+    return el("div", { class: "v-chat" }, ((rec.params && rec.params.messages) || []).map((m) =>
+      el("div", { class: `msg ${m.role}` }, m.image ? el("img", { src: m.image, alt: "The picture sent" }) : null, el("p", {}, m.text))));
+  }
+  let text = o.text || "";
+  if (o.type === "json") { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch {} }
+  if (text.length > 20000) text = text.slice(0, 20000) + "\n…";
+  return el("pre", { class: `v-text${o.type === "json" ? " code" : ""}` }, text);
 }
 
 // switchTo opens a family's tab, mounted, and gives it back.

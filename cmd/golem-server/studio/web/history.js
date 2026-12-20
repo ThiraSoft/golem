@@ -79,6 +79,12 @@ export async function listRecords() {
   }
 }
 
+// deleteRecord forgets one record.
+export async function deleteRecord(id) {
+  try { await tx("readwrite", (s) => s.delete(id)); } catch {}
+  changed();
+}
+
 export async function clearRecords() {
   try { await tx("readwrite", (s) => s.clear()); } catch {}
   changed();
