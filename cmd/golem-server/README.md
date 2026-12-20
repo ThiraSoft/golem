@@ -460,6 +460,19 @@ the first steps at a smaller size and is about a third faster at 768 × 1024;
 `normal`, the default, is the picture ComfyUI draws.
 `krea2/README.md` has the measures.
 
+For Krea 2, `precision` selects the arithmetic of the DiT projections independently
+of `speed`. Use `fp16` (default), `fp8_dynamic` (scales each activation tile), or
+`fp8_native` (direct E4M3 conversion). Both FP8 modes require Vulkan FP8
+cooperative matrices and accumulate in FP32. Projections with a LoRA correction
+keep their fused FP16 kernel. A fixed seed can produce different details at each
+precision. The API returns HTTP 400 for an unsupported precision. At
+768 × 1024, `fp8_dynamic` samples 6 % faster than `fp16` and `fp8_native` 24 %
+faster; `krea2/README.md` has the measures.
+
+```json
+{"prompt":"A sailboat at sunrise","size":"768x1024","steps":8,"speed":"ramp","precision":"fp8_native"}
+```
+
 `-krea2-keep` leaves the twelve-gigabyte DiT on the card between pictures;
 without it each picture reads it again, which is most of its time when the
 file is not in the page cache.

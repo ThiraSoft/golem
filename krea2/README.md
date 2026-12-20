@@ -207,6 +207,29 @@ A seed draws another picture than at the normal speed: the same subject and
 light, another composition. The normal speed is still the one to ask for
 when a seed must give back a known picture.
 
+## FP8 products
+
+`Request.Precision` (`precision` in the server's request) chooses the
+arithmetic of the DiT's projections, apart from `speed`. `fp16`, the default,
+turns the fp8 weights into halves before the product. `fp8_dynamic` turns the
+activations into E4M3 with one scale for each sixteen columns and 32 inputs.
+`fp8_native` converts them as they are, clipped to ±448. Both FP8 modes
+accumulate in FP32. A projection with a LoRA keeps its fused FP16 kernel.
+
+| `precision` | sampling, 768 × 1024, 8 steps | PSNR against ComfyUI |
+|---|---:|---:|
+| `fp16` | 6.98 s | 30.7 dB |
+| `fp8_dynamic` | 6.53 s (−6 %) | 28.2 dB |
+| `fp8_native` | 5.32 s (−24 %) | 23.1 dB |
+
+Measured on 2026-12-20 with the accept request (seed 42), the DiT kept and
+the card's DPM in `auto`, which costs every mode the same. All three pictures
+are clean: the seed gives the same subject and composition, and the FP8 modes
+change details (`fp8_native` adds a ribbon in the hair). This is one picture,
+not a blind comparison. The metadata says `Precision:` for an FP8 mode.
+`vk/bench-krea2-fp8.sh` measures the projections alone and draws the three
+pictures.
+
 ### What a step costs, and what did not work
 
 A DiT step at 1024, 2048 and 4096 image tokens (512², 512 × 1024 and 1024²)

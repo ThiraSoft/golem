@@ -31,6 +31,15 @@ type Options struct {
 	MaxPixels int
 }
 
+// Precision selects the arithmetic of DiT projections independently of resolution.
+type Precision = vk.K2Precision
+
+const (
+	PrecisionFP16       = vk.K2FP16
+	PrecisionFP8Native  = vk.K2FP8Native
+	PrecisionFP8Dynamic = vk.K2FP8Dynamic
+)
+
 // Request is one picture, with the fields the mobile front sends.
 type Request struct {
 	Prompt   string  `json:"prompt"`
@@ -73,7 +82,8 @@ type Request struct {
 	Ramp []float64 `json:"-"`
 	// Speed is SpeedRamp for a Ramp of RampFor, the normal way when empty;
 	// a set Ramp wins.
-	Speed string `json:"speed,omitempty"`
+	Speed     string    `json:"speed,omitempty"`
+	Precision Precision `json:"precision,omitempty"`
 	// RampWay, a lab setting the server does not read: how a ramp goes from
 	// one size to the next (RampDefault, RampRestart, RampHist, RampKeep).
 	RampWay string `json:"-"`
@@ -183,6 +193,12 @@ func (p *Pipeline) MaxPixels() int { return p.o.MaxPixels }
 
 // Check refuses what Generate would, before anything is drawn.
 func (p *Pipeline) Check(r Request) error {
+	if err := r.Precision.Validate(); err != nil {
+		return err
+	}
+	if r.Precision != "" && r.Precision != PrecisionFP16 && (p.d == nil || !p.d.Float8()) {
+		return fmt.Errorf("krea2: precision %s requires FP8 cooperative matrices", r.Precision)
+	}
 	switch {
 	case r.Width < 64 || r.Height < 64 || r.Width%16 != 0 || r.Height%16 != 0:
 		return fmt.Errorf("krea2: %d × %d: width and height are multiples of 16, from 64", r.Width, r.Height)
@@ -379,6 +395,20 @@ func (p *Pipeline) Generate(r Request, progress Progress) (*image.NRGBA, Timings
 		if p.dit, err = OpenDiT(p.d, p.o.DiT); err != nil {
 			return nil, tm, err
 		}
+	}
+	// Trim clears recorded steps after every retained request. Select the
+	// kernels before recording the next one, including a return to FP16.
+	text, patches := max(posLen, negLen), (h/ditPatch)*(w/ditPatch)
+	if err := p.dit.k.SetArenaSize(p.dit.layout(text, patches)); err != nil {
+		p.dit.Close()
+		p.dit = nil
+		return nil, tm, err
+	}
+	p.dit.k.ReserveAttention(text+patches, ditKVHeads)
+	// A refused precision leaves the weights as they were: no reason to
+	// read twelve gigabytes again.
+	if err := p.dit.k.SetPrecision(r.Precision); err != nil {
+		return nil, tm, err
 	}
 	if err := p.dit.SetLoRA(lora, strength); err != nil {
 		return nil, tm, err

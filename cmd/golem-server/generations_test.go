@@ -450,3 +450,30 @@ func TestKrea2StartsFromOneImage(t *testing.T) {
 		t.Errorf("a request without an image got denoise %g", r.Denoise)
 	}
 }
+
+func TestKreaPrecisionAndSpeed(t *testing.T) {
+	im := &denoisingImager{}
+	s := NewServer(nil, nil, "krea2", nil, sample.Params{})
+	s.SetImager(im)
+	for _, speed := range []string{"normal", "ramp"} {
+		for _, prec := range []string{"", "fp16", "fp8_dynamic", "fp8_native", "unknown"} {
+			body := fmt.Sprintf(`{"prompt":"a cat","precision":%q,"speed":%q}`, prec, speed)
+			rec := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/images/generations", strings.NewReader(body)))
+			if prec == "unknown" {
+				if rec.Code != 400 || !strings.Contains(rec.Body.String(), "precision") {
+					t.Errorf("accepted %s", body)
+				}
+				continue
+			}
+			got := toKrea2(im.got)
+			if rec.Code != 200 || string(got.Precision) != prec || (got.Speed == krea2.SpeedRamp) != (speed == "ramp") {
+				t.Errorf("%s: HTTP %d got %q %q", body, rec.Code, got.Precision, got.Speed)
+			}
+		}
+	}
+	_, rec := generate(t, `{"prompt":"a cat","precision":"fp8_native"}`)
+	if rec.Code != 400 {
+		t.Fatalf("precision accepted outside Krea 2: %d", rec.Code)
+	}
+}

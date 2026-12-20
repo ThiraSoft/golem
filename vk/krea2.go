@@ -158,6 +158,10 @@ const (
 	k2WanKV8Max
 	k2WanKV8
 	k2WanFlash8
+	k2Native128
+	k2Native256
+	k2Dynamic128
+	k2Dynamic256
 	k2Kernels
 )
 
@@ -360,6 +364,7 @@ type K2Flux3VAEPatch struct {
 // K2 is a device set up for Krea 2's kernels, with one arena and one
 // parameter buffer.
 type K2 struct {
+	precision   K2Precision
 	d           *Device
 	pipes       [k2Kernels]*Pipeline
 	sets        map[k2SetKey]*Set
@@ -384,6 +389,10 @@ var k2Specs = [k2Kernels]struct {
 	spirv *[]byte
 	push  uintptr
 }{
+	k2Native128:       {&native128, unsafe.Sizeof(K2MM{})},
+	k2Native256:       {&native256, unsafe.Sizeof(K2MM{})},
+	k2Dynamic128:      {&dynamic128, unsafe.Sizeof(K2MM{})},
+	k2Dynamic256:      {&dynamic256, unsafe.Sizeof(K2MM{})},
 	k2MM8:             {&krea2MM8SPIRV, unsafe.Sizeof(K2MM{})},
 	k2MM16:            {&krea2MM16SPIRV, unsafe.Sizeof(K2MM{})},
 	k2MM8H:            {&krea2MM8HSPIRV, unsafe.Sizeof(K2MM{})},
@@ -447,6 +456,10 @@ func NewK2(d *Device, arenaFloats int, params []float32) (*K2, error) {
 		return fail(err)
 	}
 	for i, spec := range k2Specs {
+		// SetPrecision loads these on demand.
+		if k2Kernel(i) >= k2Native128 && k2Kernel(i) <= k2Dynamic256 {
+			continue
+		}
 		bindings := 3
 		if k2Kernel(i).product() {
 			bindings = 4
@@ -533,6 +546,16 @@ func (k *K2) FreeWeights(handles ...int) {
 	}
 }
 
+// SetArenaSize sets the working size before recording any programs. The
+// previous arena and its descriptor sets must already have been freed.
+func (k *K2) SetArenaSize(floats int) error {
+	if k.arena != nil || floats <= 0 || uint64(floats) >= 1<<30 {
+		return fmt.Errorf("vk: cannot resize K2 arena to %d floats", floats)
+	}
+	k.arenaFloats = floats
+	return nil
+}
+
 // Arena makes sure the arena exists, making it again after FreeArena.
 //
 // The arena of another machine freed just before (FLUX 3's DiT before its
@@ -544,7 +567,7 @@ func (k *K2) Arena() error {
 	if k.arena != nil {
 		return nil
 	}
-	want := uint64(k.arenaFloats) * 4
+	want := uint64(k.arenaFloats)*4 + uint64(k.kvBytes)
 	for deadline := time.Now().Add(time.Second); ; time.Sleep(5 * time.Millisecond) {
 		if free := k.d.DeviceLocalFree(); free == 0 || free >= want || time.Now().After(deadline) {
 			break
@@ -659,9 +682,9 @@ func (k k2Kernel) product() bool { return k.tile() > 0 }
 // tile is a product's tile, rows and columns; 0 for any other kernel.
 func (k k2Kernel) tile() uint32 {
 	switch k {
-	case k2MM8, k2MM16, k2MM8H, k2MM16H:
+	case k2MM8, k2MM16, k2MM8H, k2MM16H, k2Native128, k2Dynamic128:
 		return 128
-	case k2MM8HB, k2MM16HB:
+	case k2MM8HB, k2MM16HB, k2Native256, k2Dynamic256:
 		return 256
 	}
 	return 0
@@ -699,6 +722,7 @@ func (k *K2) MM(r *Recorder, w int, fp8 bool, m K2MM) {
 			kern = k2MM16HB
 		}
 	}
+	kern = k.productKernel(kern, m.LoRARank)
 	b := kern.tile()
 	tiles := int((m.Outputs+b-1)/b) * int((m.Cols+b-1)/b)
 	k.dispatch(r, kern, w, tiles, unsafe.Pointer(&m))

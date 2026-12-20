@@ -59,7 +59,8 @@ type PictureRequest struct {
 	Denoise float64
 	// Speed is krea2.SpeedRamp, Krea 2 from text only: the first steps drawn
 	// smaller. Empty is the normal way.
-	Speed string
+	Speed     string
+	Precision krea2.Precision
 	// SizeAsked says the request named its size; Krea 2 draws a picture
 	// started from an image at the image's own size otherwise.
 	SizeAsked bool
@@ -93,6 +94,7 @@ func toKrea2(r PictureRequest) krea2.Request {
 		Image:          firstImage(r.Images),
 		Denoise:        r.Denoise,
 		Speed:          r.Speed,
+		Precision:      r.Precision,
 	}
 }
 
@@ -298,7 +300,8 @@ type generationRequest struct {
 	// Speed is "ramp" (Krea 2): the first steps drawn at a smaller size,
 	// about a third faster, another picture for a seed (krea2/README.md);
 	// "" or "normal" for the reference.
-	Speed string `json:"speed"`
+	Speed     string          `json:"speed"`
+	Precision krea2.Precision `json:"precision"`
 }
 
 // The mobile front's defaults.
@@ -531,6 +534,15 @@ func (req generationRequest) pictureRequest(im Imager) (PictureRequest, error) {
 			return p, fmt.Errorf("denoise %g: above 0, at most 1", *req.Denoise)
 		}
 		p.Denoise = *req.Denoise
+	}
+	if req.Precision != "" {
+		if err := req.Precision.Validate(); err != nil {
+			return p, err
+		}
+		if d, ok := im.(denoiser); !ok || !d.SupportsDenoise() {
+			return p, fmt.Errorf("precision is only supported by Krea 2")
+		}
+		p.Precision = req.Precision
 	}
 	switch req.Speed {
 	case "", "normal":

@@ -37,6 +37,9 @@ func (r Request) Parameters(model string) string {
 	}
 	fmt.Fprintf(&b, "\nSteps: %d, Sampler: er_sde, Schedule type: simple, CFG scale: %g, Seed: %d, Size: %dx%d, Model: %s, Version: golem %s",
 		r.Steps, r.CFG, r.Seed, r.Width, r.Height, model, version.String())
+	if r.Precision != "" && r.Precision != PrecisionFP16 {
+		fmt.Fprintf(&b, ", Precision: %s", r.Precision)
+	}
 	if r.Speed != SpeedNormal && r.Image == nil && r.Chroma == "" {
 		fmt.Fprintf(&b, ", Speed: %s", r.Speed)
 	}

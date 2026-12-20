@@ -46,3 +46,24 @@ func TestDiTMatchesComfyUI(t *testing.T) {
 	compareRMS(t, "out against bf16", out, f.read(t, "dit/out"), 4e-2)
 
 }
+
+// A normal ramp only needs room for its last step. Long text still needs
+// the larger buffers for the twelve encoder taps and their LoRA stack.
+func TestDiTRequestLayout(t *testing.T) {
+	var m DiT
+	full := m.layout(MaxPromptTokens, MaxImageTokens)
+	for _, shape := range [][2]int{{26, 3072}, {MaxPromptTokens, 16}, {1, MaxImageTokens}} {
+		text, patches := shape[0], shape[1]
+		n := m.layout(text, patches)
+		rows := text + patches
+		taps := text * txtLayers
+		if n > full || (text == 26 && n >= full*3/4) {
+			t.Fatalf("working size %d vs max %d", n, full)
+		}
+		if int(m.n-m.x) < max(taps*txtWidth, rows*ditWidth) ||
+			int(m.table-m.scratch) < max(rows*2*ditFFN, taps*2*txtFFN, taps*5*txtWidth) ||
+			int(m.loraT-m.half) < rows*ditFFN/2 || n-int(m.loraT) < max(rows, taps)*loraMaxGroup {
+			t.Fatalf("too little space for %d tokens and %d patches", text, patches)
+		}
+	}
+}

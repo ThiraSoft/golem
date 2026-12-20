@@ -188,29 +188,11 @@ func OpenDiT(d *vk.Device, path string) (*DiT, error) {
 		}
 	}
 
-	var a arena
-	m.temb = a.take(ditTDim)
-	m.tA = a.take(ditWidth)
-	m.t = a.take(ditWidth)
-	m.tg = a.take(ditWidth)
-	m.tvec = a.take(6 * ditWidth)
-	m.ctx[0] = a.take(MaxPromptTokens * ditWidth)
-	m.ctx[1] = a.take(MaxPromptTokens * ditWidth)
-	N := MaxPromptTokens + MaxImageTokens
-	R := MaxPromptTokens * txtLayers
-	m.x = a.take(max(N*ditWidth, R*txtWidth))
-	m.n = a.take(max(N*ditWidth, R*txtWidth))
-	m.scratch = a.take(max(N*2*ditFFN, R*2*txtFFN, R*5*txtWidth))
-	m.table = a.take(N * ditHeadDim)
-	m.img = a.take(MaxImageTokens * ditIn)
-	m.out = a.take(MaxImageTokens * ditIn)
-	m.half = a.take(N * ditFFN / 2)
-	m.loraT = a.take(max(N, R) * loraMaxGroup)
-
-	if m.k, err = vk.NewK2(d, a.n, par.data); err != nil {
+	size := m.layout(MaxPromptTokens, MaxImageTokens)
+	if m.k, err = vk.NewK2(d, size, par.data); err != nil {
 		return fail(err)
 	}
-	m.k.ReserveAttention(N, ditKVHeads)
+	m.k.ReserveAttention(MaxPromptTokens+MaxImageTokens, ditKVHeads)
 	up := func(h *int, name string, rows, cols int) {
 		if err == nil {
 			*h, err = ck.fp8(m.k, name, rows, cols)
@@ -256,6 +238,32 @@ func OpenDiT(d *vk.Device, path string) (*DiT, error) {
 		return fail(err)
 	}
 	return m, nil
+}
+
+// layout packs the working buffers for the longest conditioning and largest
+// image in one generation. A ramp can reuse them all the way to full size.
+// Only change offsets between generations, after Trim has dropped programs.
+func (m *DiT) layout(text, patches int) int {
+	var a arena
+	m.temb = a.take(ditTDim)
+	m.tA = a.take(ditWidth)
+	m.t = a.take(ditWidth)
+	m.tg = a.take(ditWidth)
+	m.tvec = a.take(6 * ditWidth)
+	m.ctx[0] = a.take(text * ditWidth)
+	m.ctx[1] = a.take(text * ditWidth)
+	N := text + patches
+	R := text * txtLayers
+	m.x = a.take(max(N*ditWidth, R*txtWidth))
+	m.n = a.take(max(N*ditWidth, R*txtWidth))
+	m.scratch = a.take(max(N*2*ditFFN, R*2*txtFFN, R*5*txtWidth))
+	m.table = a.take(N * ditHeadDim)
+	m.img = a.take(patches * ditIn)
+	m.out = a.take(patches * ditIn)
+	m.half = a.take(N * ditFFN / 2)
+	m.loraT = a.take(max(N, R) * loraMaxGroup)
+
+	return a.n
 }
 
 func (m *DiT) mm(r *vk.Recorder, w int, outs, ins, cols, x, y, bias, mode uint32) {
@@ -419,9 +427,9 @@ func (m *DiT) Step(slot int, latent []float32, h, w int, sigma float32) ([]float
 	if err := m.k.Write(int(m.table), m.ropeTable); err != nil {
 		return nil, err
 	}
-	for _, prog := range progs {
+	for i, prog := range progs {
 		if err := prog.Run(); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("krea2: DiT block %d at %dx%d: %w", i*blocksASubmission, w*8, h*8, err)
 		}
 	}
 	out, err := m.k.Read(int(m.out), img*ditIn)
@@ -432,10 +440,11 @@ func (m *DiT) Step(slot int, latent []float32, h, w int, sigma float32) ([]float
 }
 
 // blocksASubmission is how many blocks one submission of a step holds. The
-// driver gives a submission two seconds before it declares the card hung, and
-// a step at 768 × 1024 takes longer than that; four blocks there take a
-// fraction of a second.
-const blocksASubmission = 4
+// driver declares the card hung after about two seconds of one submission,
+// and a buffer the driver moved to system memory under VRAM pressure makes a
+// block several times slower. One block keeps the margin. Against four it
+// costs 0.6 % at 768 × 1024 (7.08 against 7.04 s of sampling, 2026-12-20).
+const blocksASubmission = 1
 
 // stepPrograms records a step as several submissions, run one after the
 // other.

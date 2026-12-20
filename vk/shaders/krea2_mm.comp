@@ -1,4 +1,12 @@
 #version 450
+#ifdef K2_NATIVE
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_float_e4m3 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#if !defined(XH) || !defined(FP8)
+#error K2_NATIVE needs FP8 and XH
+#endif
+#endif
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_cooperative_matrix : require
@@ -108,8 +116,10 @@ layout(push_constant) uniform Push {
 #define XS (BN * 8)  // vec4, eight a column
 #endif
 
+#ifndef K2_NATIVE
 shared float16_t sa[BM * SA];
 shared float16_t sb[BN * SA];
+#endif
 shared float stage[WM * (BN / 64) * 16 * ST];
 
 #ifdef FP8
@@ -153,6 +163,9 @@ void load(uint k0, uint row0, uint col0, uint t, out uvec4 wn[PER(WS)], out XN x
     }
 }
 
+#ifdef K2_NATIVE
+#include "krea2_native.glsl"
+#else
 // The rows of W as halves: eight from a uvec4 of them at row r, k.
 void rowHalves(uint r, uint k, uvec4 v) {
     f16vec2 c0 = unpackFloat2x16(v.x), c1 = unpackFloat2x16(v.y);
@@ -242,6 +255,7 @@ void stash(uint t, uvec4 wn[PER(WS)], XN xn[PER(XS)]) {
     }
 }
 
+#endif
 void main() {
     uint t = gl_LocalInvocationID.x;
     // The tiles run down the rows first, so that neighbouring workgroups read
@@ -283,12 +297,40 @@ void main() {
     for (uint k0 = 0u; k0 < kEnd; k0 += uint(BK)) {
         if (k0 < p.inputs) {
             stash(t, wn, xn);
+#ifndef K2_NATIVE
         } else {
             loraTile(k0 - p.inputs, row0, col0, t);
+#endif
         }
         barrier();
         if (k0 + uint(BK) < p.inputs) load(k0 + uint(BK), row0, col0, t, wn, xn);
 
+#ifdef K2_NATIVE
+        coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0[4],b1[4];
+        [[unroll]] for (uint j=0; j<4; j++) {
+            uint at = (wc + j*16) * SA;
+            coopMatLoad(b0[j],sb,at,SA,gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1[j],sb,at+16,SA,gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        [[unroll]] for (uint i=0; i<4; i++) {
+            coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0,a1;
+            uint at = (wr + i*16) * (SA/4);
+            coopMatLoad(a0,sa,at,SA/4,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1,sa,at+4,SA/4,gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j=0; j<4; j++) {
+#ifdef DYNAMIC
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> part =
+                    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+                part = coopMatMulAdd(a0,b0[j],part);
+                part = coopMatMulAdd(a1,b1[j],part);
+                acc[i][j] += part * scales[wc/16+j];
+#else
+                acc[i][j] = coopMatMulAdd(a0,b0[j],acc[i][j]);
+                acc[i][j] = coopMatMulAdd(a1,b1[j],acc[i][j]);
+#endif
+            }
+        }
+#else
         [[unroll]] for (uint kk = 0u; kk < uint(BK); kk += 16u) {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[4];
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb[4];
@@ -300,6 +342,7 @@ void main() {
                 [[unroll]] for (uint j = 0u; j < 4u; j++) acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
             }
         }
+#endif
         barrier();
     }
 
