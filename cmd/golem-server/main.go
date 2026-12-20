@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ThiraSoft/golem/cmd/golem-server/speech"
 	"github.com/ThiraSoft/golem/cmd/golem-server/studio"
 	"github.com/ThiraSoft/golem/engine"
 	"github.com/ThiraSoft/golem/flux3"
@@ -39,6 +40,9 @@ import (
 func main() {
 	model := flag.String("model", os.Getenv("GOLEM_MODEL"), "GGUF file, gemma4, qwen3, qwen35 or qwen4exp (or GOLEM_MODEL)")
 	sttDir := flag.String("stt", os.Getenv("GOLEM_STT"), "directory holding a Kyutai STT checkpoint (or GOLEM_STT)")
+	ttsDir := flag.String("tts", os.Getenv("GOLEM_TTS"), "directory holding a Pocket TTS or a Qwen3-TTS checkpoint, to answer /v1/audio/speech with (or GOLEM_TTS)")
+	ttsLanguage := flag.String("tts-language", os.Getenv("GOLEM_TTS_LANGUAGE"), "Pocket TTS: which of the checkpoint's languages, french_24l among several; Qwen3-TTS: the language a request names none of, french by default (or GOLEM_TTS_LANGUAGE)")
+	ttsVoice := flag.String("tts-voice", "", "Pocket TTS: the voice a request names none of; the first of the checkpoint's by default")
 	embedPath := flag.String("embed", os.Getenv("GOLEM_EMBED"), "nomic-bert-moe GGUF to answer /v1/embeddings and ollama's /api/embed with (or GOLEM_EMBED)")
 	mmproj := flag.String("mmproj", os.Getenv("GOLEM_MMPROJ"), "projector GGUF, which is what lets a model see (or GOLEM_MMPROJ)")
 	assistant := flag.String("assistant", os.Getenv("GOLEM_ASSISTANT"), "drafter in a file of its own: a gemma4-assistant GGUF for a Gemma 4 model, or the mtp-*.gguf prediction block of a plain (non-UD) Qwen4 quant (or GOLEM_ASSISTANT)")
@@ -98,8 +102,9 @@ func main() {
 		}
 		return
 	}
-	if *model == "" && *sttDir == "" && *embedPath == "" && *krea2Dir == "" && *flux3Dir == "" && *layaDir == "" && *yue2Dir == "" && *wanDir == "" && *talkDir == "" {
-		fail(fmt.Errorf("no model: pass -models to serve a directory of models on demand, or one of -model, -stt, -embed, -krea2, -flux3, -laya, -yue2, -wan or -talk, or set GOLEM_MODELS, GOLEM_MODEL, GOLEM_STT, GOLEM_EMBED, GOLEM_KREA2, GOLEM_FLUX3, GOLEM_LAYA, GOLEM_YUE2, GOLEM_WAN or GOLEM_TALK"))
+	ttsSource, ttsOptions = *ttsDir, speech.Options{Language: *ttsLanguage, Voice: *ttsVoice, Vulkan: *vulkan}
+	if *model == "" && *sttDir == "" && *ttsDir == "" && *embedPath == "" && *krea2Dir == "" && *flux3Dir == "" && *layaDir == "" && *yue2Dir == "" && *wanDir == "" && *talkDir == "" {
+		fail(fmt.Errorf("no model: pass -models to serve a directory of models on demand, or one of -model, -stt, -tts, -embed, -krea2, -flux3, -laya, -yue2, -wan or -talk, or set GOLEM_MODELS, GOLEM_MODEL, GOLEM_STT, GOLEM_TTS, GOLEM_EMBED, GOLEM_KREA2, GOLEM_FLUX3, GOLEM_LAYA, GOLEM_YUE2, GOLEM_WAN or GOLEM_TALK"))
 	}
 	if (*wanDir != "" || *talkDir != "") && (*model != "" || *krea2Dir != "" || *flux3Dir != "" || *yue2Dir != "") {
 		fail(fmt.Errorf("cannot combine -wan or -talk with -model, -krea2, -flux3 or -yue2 on the card"))
@@ -224,6 +229,11 @@ func main() {
 			server.SetSTTGroup(group)
 		}
 	}
+	if ttsSource != "" {
+		e := openTTS()
+		defer e.Close()
+		server.SetTTS(e)
+	}
 	if *embedPath != "" {
 		e := openEmbedder(*embedPath, *vulkan)
 		defer e.Close()
@@ -313,6 +323,32 @@ func sttOnVulkan(m *stt.Model, vulkan bool, streams int) {
 // both, and no conversation. Server.Handler registers the conversation route
 // only when there is a pool, so what this listens on is /v1/models and the
 // routes of what it carries.
+// ttsSource is -tts's directory, ttsOptions the flags that go with it.
+var (
+	ttsSource  string
+	ttsOptions speech.Options
+)
+
+// openTTS opens -tts's checkpoint and says what it holds.
+func openTTS() speech.Engine {
+	start := time.Now()
+	e, err := speech.Open(ttsSource, ttsOptions)
+	if err != nil {
+		fail(fmt.Errorf("tts: %w", err))
+	}
+	info := e.Info()
+	kind, _ := speech.Detect(ttsSource)
+	what := fmt.Sprintf("%d voices", len(info.Voices))
+	if info.Clone {
+		what += ", cloning"
+	}
+	fmt.Fprintf(os.Stderr, "tts: %s from %s in %s, %s, %s\n", kind, ttsSource, time.Since(start).Round(time.Millisecond), strings.Join(info.Languages, " "), what)
+	if kind == "qwen" && !ttsOptions.Vulkan {
+		fmt.Fprintln(os.Stderr, "tts: Qwen3-TTS on the processor runs far below real time; pass -vulkan")
+	}
+	return e
+}
+
 // wanSource is -wan's directory.
 var wanSource, talkSource string
 
@@ -345,6 +381,15 @@ func serveWithoutConversation(dir, embedPath, krea2Dir string, krea2Keep bool, f
 		}
 		carries = append(carries, "transcriptions "+carrying)
 		fmt.Fprintf(os.Stderr, "%s: speech to text, trunk in %s\n", name, model.Quant())
+	}
+	if ttsSource != "" {
+		e := openTTS()
+		defer e.Close()
+		server.SetTTS(e)
+		if name == "" {
+			name = filepath.Base(filepath.Clean(ttsSource))
+		}
+		carries = append(carries, "speech")
 	}
 	if embedPath != "" {
 		e := openEmbedder(embedPath, vulkan)
@@ -557,7 +602,7 @@ func modelsConflict(set map[string]bool) error {
 	if !set["models"] {
 		via = "-models (here GOLEM_MODELS)"
 	}
-	for _, f := range []string{"model", "stt", "embed", "mmproj", "assistant", "krea2", "flux3", "laya", "yue2", "wan", "talk"} {
+	for _, f := range []string{"model", "stt", "tts", "embed", "mmproj", "assistant", "krea2", "flux3", "laya", "yue2", "wan", "talk"} {
 		if set[f] {
 			return fmt.Errorf("%s serves the models of its directory on demand: drop -%s", via, f)
 		}
@@ -578,7 +623,7 @@ func modelsRoot(dir string, set map[string]bool) string {
 	if set["models"] {
 		return dir
 	}
-	for _, f := range []string{"model", "stt", "embed", "krea2", "flux3", "laya", "yue2", "wan", "talk"} {
+	for _, f := range []string{"model", "stt", "tts", "embed", "krea2", "flux3", "laya", "yue2", "wan", "talk"} {
 		if set[f] {
 			return ""
 		}

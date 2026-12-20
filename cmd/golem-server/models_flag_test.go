@@ -9,7 +9,7 @@ func TestModelsRefusesFamilyFlag(t *testing.T) {
 	if err := modelsConflict(map[string]bool{"models": true, "addr": true, "vulkan": true}); err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range []string{"model", "stt", "embed", "krea2", "flux3", "laya", "yue2", "wan", "talk", "mmproj"} {
+	for _, f := range []string{"model", "stt", "embed", "krea2", "flux3", "laya", "yue2", "wan", "talk", "mmproj", "tts"} {
 		if err := modelsConflict(map[string]bool{"models": true, f: true}); err == nil {
 			t.Errorf("-models with -%s accepted", f)
 		}
@@ -21,6 +21,9 @@ func TestModelsRefusesFamilyFlag(t *testing.T) {
 func TestModelsDirFromEnvYieldsToFamilyFlag(t *testing.T) {
 	if got := modelsRoot("/m", map[string]bool{"model": true}); got != "" {
 		t.Errorf("env with -model: %q", got)
+	}
+	if got := modelsRoot("/m", map[string]bool{"tts": true}); got != "" {
+		t.Errorf("env with -tts: %q", got)
 	}
 	if got := modelsRoot("/m", map[string]bool{"addr": true}); got != "/m" {
 		t.Errorf("env alone: %q", got)

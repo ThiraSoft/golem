@@ -22,6 +22,9 @@ The endpoints:
 |---|---|
 | `POST /v1/chat/completions` | a conversation, streamed or not, tool declarations included |
 | `POST /v1/audio/transcriptions` | audio transcription (WAV, MP3, FLAC), streamed or not, using Kyutai STT (requires `-stt`) |
+| `POST /v1/audio/transcriptions/stream` | live transcription: raw PCM in as it is spoken, text out as it is heard (requires `-stt`) |
+| `POST /v1/audio/speech` | speech synthesis in OpenAI's shape, WAV or PCM, streamed or not, a shipped voice or one cloned from a clip (requires `-tts`) |
+| `GET /v1/audio/voices` | the checkpoint's voices and whether it clones (requires `-tts`) |
 | `POST /v1/embeddings` | OpenAI's embeddings, float or base64 (requires `-embed`) |
 | `POST /api/embed`, `POST /api/embeddings` | ollama's two embedding endpoints, so a client pointed at ollama needs only the port changed (requires `-embed`) |
 | `POST /v1/systemone` | typed questions about a state in Jev's shape, so a Jev or laya-serve client needs only its base URL changed: answered by Laya with `-laya`, by the chat model otherwise |
@@ -31,8 +34,8 @@ The endpoints:
 | `GET /health` | server health check (requires `-yue2`) |
 | `GET /props` | server capabilities, model context and request defaults (requires `-yue2`) |
 | `GET /v1/models` | the loaded models, for clients that probe at startup |
-| `GET /busy` | whether work outlives the requests in flight, `{"busy", "why"}`: a song generating, or finished and not fetched |
-| `POST /busy/cancel` | give that work up: the songs generating, or when none is, the unfetched results |
+| `GET /busy` | what holds the server, `{"busy", "why"}`: a song generating, or finished and not fetched; a synthesis ("speaking") or a live transcription ("transcribing") |
+| `POST /busy/cancel` | give that work up: the songs generating, or when none is, the unfetched results; the synthesis and the live transcription |
 
 ## Models on demand
 
@@ -454,6 +457,55 @@ curl -s http://localhost:8080/v1/audio/transcriptions \
   -F "stream=true"
 ```
 
+### Live
+
+`POST /v1/audio/transcriptions/stream` reads its body as it comes: raw
+16-bit little-endian mono PCM at 24 kHz (`?rate=` other than 24000 is
+refused), sent as the person speaks. The answer is NDJSON written as the
+model hears: `{"text": …}` a segment, then `{"final": …}` once the body ends,
+or `{"error": …}`. One at a time: a second waits two seconds for the first
+to end (one just cancelled takes a moment to close), then gets a 409.
+
+```bash
+ffmpeg -loglevel error -i clip.wav -f s16le -ar 24000 -ac 1 - |
+  curl -sN -T - -H 'Content-Type: application/octet-stream' \
+    http://localhost:8080/v1/audio/transcriptions/stream
+```
+
+A browser cannot send a request body as a stream over HTTP/1.1; the studio
+page goes through `/studio/api/listen` instead (see the studio).
+
+## Text to speech
+
+Started with `-tts <dir>` (or `GOLEM_TTS`), `golem-server` speaks. The
+directory is told by its files: Pocket TTS (`languages/<language>/…`, as
+Kyutai's repositories lay it out) or Qwen3-TTS 12 Hz 1.7B Base
+(`config.json`, `model.safetensors`, `speech_tokenizer/`).
+
+```bash
+curl -s http://localhost:8080/v1/audio/speech \
+  -d '{"input": "Bonjour tout le monde.", "voice": "estelle"}' -o out.wav
+```
+
+| field | |
+|---|---|
+| `input` | the text, required |
+| `voice` | a voice of `/v1/audio/voices`; an unknown name gets the default, and `X-Voice-Used` says which. Or a clip: base64 WAV, or a `data:` URL, any rate, 5 to 30 s (24 s for Qwen3-TTS), used for this request and kept nowhere |
+| `voice_text` | what the clip says; required by Qwen3-TTS, ignored by Pocket TTS |
+| `response_format` | `wav` (default) or `pcm` (16-bit mono, rate in `X-Sample-Rate`); anything else is a 400 rather than WAV under another name |
+| `speed` | 0.5 to 3, through ffmpeg's `atempo`; ffmpeg must be on `PATH` for any speed but 1 |
+| `stream` | `true`: audio sent as it is made; a WAV then has the unknown-length header |
+| `lang_code` | Qwen3-TTS: `french`, `english`… or `fr`, `en`…; Pocket TTS speaks its one language |
+
+Pocket TTS runs on the processor, faster than real time. Cloning needs the
+weights of `kyutai/pocket-tts` (gated); `kyutai/pocket-tts-without-voice-cloning`
+speaks its shipped voices only. Qwen3-TTS has no shipped voice: every request
+carries its clip and transcript, and it wants `-vulkan` to keep up.
+Its frame cap, which ends an utterance the model never ends, shows as
+`X-Capped: true`.
+
+One utterance at a time; the next waits.
+
 ## Embeddings
 
 With `-embed <file>` (or `GOLEM_EMBED`), a nomic-embed-text-v2-moe GGUF — the
@@ -704,6 +756,9 @@ with `-model`, `-krea2`, or `-flux3` on the card.
 | `-yue2` | directory holding YuE2 GGUF files (YuE2-3B-Q8_0.gguf, YuE2-Vae-F32.gguf), or `GOLEM_YUE2` |
 | `-yue2-context` | positions to keep in YuE2's KV cache; 24576 by default |
 | `-stt` | directory holding the Kyutai STT model, or `GOLEM_STT`; a server may carry it alone, and then answers `/v1/models` and `/v1/audio/transcriptions` and nothing else |
+| `-tts` | directory holding a Pocket TTS or Qwen3-TTS checkpoint, or `GOLEM_TTS`; a server may carry it alone |
+| `-tts-language` | Pocket TTS: which of the checkpoint's languages (`french_24l` among several); Qwen3-TTS: the language of a request that names none, `french` by default; or `GOLEM_TTS_LANGUAGE` |
+| `-tts-voice` | Pocket TTS: the voice of a request that names none; the first of the checkpoint's by default |
 | `-embed` | a nomic-embed-text-v2-moe GGUF, or `GOLEM_EMBED`, for the embedding endpoints; a server may carry it alone |
 | `-laya` | a Laya checkpoint directory, or `GOLEM_LAYA`, to answer `/v1/systemone` instead of the chat model; a server may carry it alone |
 | `-mmproj` | the projector GGUF, which is what lets a model see and hear, or `GOLEM_MMPROJ` |

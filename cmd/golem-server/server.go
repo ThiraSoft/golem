@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ThiraSoft/golem/chat"
+	"github.com/ThiraSoft/golem/cmd/golem-server/speech"
 	"github.com/ThiraSoft/golem/engine"
 	"github.com/ThiraSoft/golem/grammar"
 	"github.com/ThiraSoft/golem/sample"
@@ -44,6 +45,11 @@ type Server struct {
 	talker   *talkMaker
 	decider  Decider
 	yue2     *yue2Queue
+	tts      speech.Engine
+	ttsTurn  chan struct{} // one utterance at a time
+	// act is the work in flight /busy reports besides songs: a synthesis, a
+	// live transcription.
+	act activity
 	// tokens is what a grammar reads the vocabulary through. It is built on
 	// the first request that asks for one and shared by every request after:
 	// a quarter of a million pieces is not something to decode twice, nor to
@@ -155,6 +161,10 @@ func (s *Server) Handler() http.Handler {
 	if s.decider != nil || s.pool != nil {
 		mux.HandleFunc("POST /v1/systemone", s.systemone)
 	}
+	if s.tts != nil {
+		mux.HandleFunc("POST /v1/audio/speech", s.speak)
+		mux.HandleFunc("GET /v1/audio/voices", s.voices)
+	}
 	mux.HandleFunc("GET /busy", s.busy)
 	mux.HandleFunc("POST /busy/cancel", s.cancelBusy)
 	if s.yue2 != nil {
@@ -167,13 +177,18 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// busy says whether work outlives the requests in flight: a song still
-// generating, or one finished and not fetched yet. A supervisor that
-// swaps models asks before it stops this server.
+// busy says what holds this server: a song still generating, or one
+// finished and not fetched yet, which outlive their requests; a synthesis or
+// a live transcription, which do not but may last minutes. A supervisor
+// that swaps models asks before it stops this server, and can offer to end
+// it through /busy/cancel.
 func (s *Server) busy(w http.ResponseWriter, r *http.Request) {
 	why := ""
 	if s.yue2 != nil {
 		why = s.yue2.busyWhy()
+	}
+	if why == "" {
+		why = s.act.why()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"busy": why != "", "why": why})
 }
@@ -183,6 +198,7 @@ func (s *Server) cancelBusy(w http.ResponseWriter, r *http.Request) {
 	if s.yue2 != nil {
 		s.yue2.cancelBusy()
 	}
+	s.act.cancel()
 	s.busy(w, r)
 }
 
