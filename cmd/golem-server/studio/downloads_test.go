@@ -202,3 +202,50 @@ func TestDownloadsStrayPartNotCredited(t *testing.T) {
 		t.Fatalf("1 MB on 2 GB free: %v", err)
 	}
 }
+
+// A file the Hugging Face cache holds is linked; the origin serves only the
+// other one.
+func TestDownloadsLinksFromCache(t *testing.T) {
+	o := &origin{body: randomBody(1000)}
+	srv := httptest.NewServer(o)
+	defer srv.Close()
+	cache, root, held := t.TempDir(), t.TempDir(), randomBody(500)
+	hfFile(t, cache, "o--r", "held.bin", sumOf(held), held)
+	a := Entry{ID: "a", Files: []File{
+		{URL: hfURL("o/r", "held.bin"), Dest: "models/held.bin", Size: 500, SHA256: sumOf(held)},
+		fileFor(srv.URL, o.body, "models/fetched.bin"),
+	}}
+	d := NewDownloads(root, catalogOf(a), NewHub(), srv.Client(), "")
+	defer d.Close()
+	d.UseCache(cache)
+	if err := d.Start("a"); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, d, "a", "done")
+	if o.gets != 1 {
+		t.Fatalf("%d GETs, want 1 (the cached file is linked)", o.gets)
+	}
+	if st, err := os.Lstat(filepath.Join(root, "models", "held.bin")); err != nil || st.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("not a link: %v %v", st, err)
+	}
+	if !Scan(root, a).Present {
+		t.Fatal("not present after the link")
+	}
+}
+
+// Linked bytes take no space: an entry whose large file is cached passes
+// the free-space check on what it fetches.
+func TestDownloadsCachedNotCountedAgainstSpace(t *testing.T) {
+	cache, root, held := t.TempDir(), t.TempDir(), randomBody(500)
+	hfFile(t, cache, "o--r", "held.bin", sumOf(held), held)
+	big := File{URL: hfURL("o/r", "held.bin"), Dest: "held.bin", Size: 500, SHA256: sumOf(held)}
+	small := File{URL: "http://127.0.0.1:1/s", Dest: "s", Size: 1 << 20, SHA256: strings.Repeat("0", 64)}
+	a := Entry{ID: "a", Files: []File{big, small}}
+	d := NewDownloads(root, catalogOf(a), NewHub(), http.DefaultClient, "")
+	defer d.Close()
+	d.UseCache(cache)
+	d.freeSpace = func(string) (uint64, error) { return spaceMargin + 1<<20 + 100, nil }
+	if err := d.Start("a"); err != nil {
+		t.Fatalf("refused though only 1 MiB is fetched: %v", err)
+	}
+}

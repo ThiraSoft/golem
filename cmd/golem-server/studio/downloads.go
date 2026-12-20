@@ -39,6 +39,7 @@ type Downloads struct {
 	hub    *Hub
 	client *http.Client
 	token  string
+	cache  string // the Hugging Face cache, read for files to link
 
 	freeSpace func(string) (uint64, error)
 	// OnDone is told of each entry whose files all arrived.
@@ -82,6 +83,10 @@ func diskFree(path string) (uint64, error) {
 	}
 }
 
+// UseCache makes the downloads link the files dir, a Hugging Face hub
+// cache, holds instead of fetching them.
+func (d *Downloads) UseCache(dir string) { d.cache = dir }
+
 // Start queues the files of id that are missing. An entry already present,
 // queued or running is left as it is.
 func (d *Downloads) Start(id string) error {
@@ -95,7 +100,8 @@ func (d *Downloads) Start(id string) error {
 	}
 	// What this entry still needs (its parts are already on disk), and what
 	// the downloads before it will take of the same free space.
-	need := s.MissingBytes
+	CacheStatus(d.cache, d.root, e, &s)
+	need := s.MissingBytes - s.CachedBytes // linked bytes take no space
 	missing := map[string]bool{}
 	for _, m := range s.Missing {
 		missing[m] = true
@@ -251,6 +257,17 @@ func (d *Downloads) fetchEntry(ctx context.Context, id string, st *DownloadState
 		d.mu.Lock()
 		st.File = f.Dest
 		d.mu.Unlock()
+		if held, ok := CachedFile(d.cache, f); ok {
+			if err := Link(d.root, f, held); err != nil {
+				return err
+			}
+			before += f.Size
+			d.mu.Lock()
+			st.Done = before
+			d.publish(st)
+			d.mu.Unlock()
+			continue
+		}
 		err := Fetch(ctx, d.client, d.root, f, d.token, func(done, total int64) {
 			d.mu.Lock()
 			defer d.mu.Unlock()

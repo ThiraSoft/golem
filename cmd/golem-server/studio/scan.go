@@ -22,6 +22,9 @@ type Status struct {
 	Present      bool     `json:"present"`
 	Missing      []string `json:"missing,omitempty"` // dests
 	MissingBytes int64    `json:"missing_bytes"`
+	// Of the missing, what the Hugging Face cache holds: linked, not fetched.
+	CachedFiles int   `json:"cached_files,omitempty"`
+	CachedBytes int64 `json:"cached_bytes,omitempty"`
 }
 
 // Scan checks sizes only: hashing tens of gigabytes at every listing would

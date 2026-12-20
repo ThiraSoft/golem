@@ -28,6 +28,9 @@ type Config struct {
 	Overrides     Overrides
 	Token         string
 	SwitchTimeout time.Duration
+	// HFCache is the Hugging Face hub cache whose files are linked rather
+	// than fetched; Run finds it when empty.
+	HFCache string
 }
 
 // DownloadsAllowed says whether the server may write models to disk for a
@@ -93,7 +96,9 @@ func Handler(cfg Config, c *Catalog, d *Downloads, s *Supervisor, r *Router, h *
 		r.Rescan()
 		items := []catalogItem{}
 		for _, e := range append(append([]Entry(nil), c.Entries...), FoundGGUF(cfg.Root, c)...) {
-			items = append(items, catalogItem{Entry: e, Status: Scan(cfg.Root, e)})
+			s := Scan(cfg.Root, e)
+			CacheStatus(cfg.HFCache, cfg.Root, e, &s)
+			items = append(items, catalogItem{Entry: e, Status: s})
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"entries": items, "downloads_allowed": cfg.Downloads, "root": cfg.Root})
 	})
@@ -230,7 +235,12 @@ func Run(cfg Config) error {
 	hub := NewHub()
 	sup := NewSupervisor(exe, cfg.Root, cfg.Overrides, hub)
 	router := NewRouter(cfg.Root, c, sup, hub, cfg.SwitchTimeout)
+	if cfg.HFCache == "" {
+		home, _ := os.UserHomeDir()
+		cfg.HFCache = HFCacheDir(os.Getenv, home)
+	}
 	d := NewDownloads(cfg.Root, c, hub, &http.Client{}, cfg.Token)
+	d.UseCache(cfg.HFCache)
 	d.OnDone = func(string) { router.Rescan() }
 	defer d.Close()
 	hub.SetSnapshot(func() []Event { return snapshot(sup, d, router) })

@@ -230,3 +230,34 @@ func TestSnapshotTellsBusy(t *testing.T) {
 	}
 	t.Fatal("no busy event in the snapshot")
 }
+
+func TestCatalogRouteShowsCached(t *testing.T) {
+	f := newRouterFixture(t, time.Minute)
+	cache, held := t.TempDir(), randomBody(300)
+	hfFile(t, cache, "o--r", "held.bin", sumOf(held), held)
+	f.r.cat.Entries = append(f.r.cat.Entries, Entry{ID: "h", Family: "embed", Files: []File{
+		{URL: hfURL("o/r", "held.bin"), Dest: "gguf/held.bin", Size: 300, SHA256: sumOf(held)}}})
+	hub := NewHub()
+	d := NewDownloads(f.s.root, f.r.cat, hub, http.DefaultClient, "")
+	t.Cleanup(d.Close)
+	h := Handler(Config{Addr: "127.0.0.1:0", Root: f.s.root, Downloads: true, HFCache: cache}, f.r.cat, d, f.s, f.r, hub)
+	rec := do(t, h, "GET", "/studio/api/catalog", "")
+	var got struct {
+		Entries []struct {
+			ID     string `json:"id"`
+			Status Status `json:"status"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range got.Entries {
+		if e.ID == "h" {
+			if e.Status.CachedBytes != 300 || e.Status.CachedFiles != 1 {
+				t.Fatalf("status %+v", e.Status)
+			}
+			return
+		}
+	}
+	t.Fatalf("no entry h: %s", rec.Body)
+}

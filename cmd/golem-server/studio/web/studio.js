@@ -128,7 +128,11 @@ function modelRow(e, chosen) {
   } else if (d && (d.state === "running" || d.state === "queued")) {
     acts.append(el("button", { class: "quiet", onclick: () => api(`/studio/api/download/${e.id}`, { method: "DELETE" }) }, "Cancel"));
   } else if (state.downloadsAllowed && !e.id.startsWith("found:")) {
-    acts.append(el("button", { class: "act", onclick: () => download(e) }, `Download ${gb(e.status.missing_bytes)}`));
+    const rest = e.status.missing_bytes - (e.status.cached_bytes || 0);
+    acts.append(el("button", { class: "act", onclick: () => download(e) }, rest > 0 ? `Download ${gb(rest)}` : "Link from the cache"));
+  }
+  if (!present && e.status.cached_files) {
+    note.push(el("div", { class: "note" }, `${e.status.cached_files === 1 ? "One file" : `${e.status.cached_files} files`} (${gb(e.status.cached_bytes)}) already in the Hugging Face cache, linked instead of downloaded.`));
   }
   if (d && d.state === "running") {
     note.push(el("progress", { max: d.total || 1, value: d.done }),
