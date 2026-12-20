@@ -2,6 +2,7 @@ package studio
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -91,7 +92,7 @@ func TestEmbeddedSpeechEntries(t *testing.T) {
 		}
 		// The voice the page shows as the default is the one the child
 		// takes for a request that names none.
-		if e.DefaultVoice != "" && !strings.Contains(strings.Join(e.Args, " "), "-tts-voice "+e.DefaultVoice) {
+		if i := slices.Index(e.Args, "-tts-voice"); e.DefaultVoice != "" && (i < 0 || i+1 >= len(e.Args) || e.Args[i+1] != e.DefaultVoice) {
 			t.Errorf("%s: default voice %q not passed to the child: %v", e.ID, e.DefaultVoice, e.Args)
 		}
 		if e.ID == "qwen3-tts" && (!e.NeedsVoiceText || e.Args[len(e.Args)-1] != "-vulkan") {

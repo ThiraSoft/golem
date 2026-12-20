@@ -21,6 +21,9 @@ function mount(work) {
   let finalText = "";
 
   const send = async (s, pcm) => {
+    // A session ended (from the studio, by an error, by Stop) sends nothing
+    // more: its leftover posts would only bring back 404s.
+    if (session !== s || s.cut) return;
     const r = await fetch(`/studio/api/listen/${s.id}/audio`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: pcm });
     if (!r.ok && r.status !== 410) throw new Error(`${r.status} ${r.statusText}`);
   };
@@ -88,7 +91,22 @@ function mount(work) {
       s.sent += pcm.length;
       s.chain = s.chain.then(() => send(s, pcm));
     }
-    s.chain = s.chain.catch((err) => finish(err.message));
+    s.chain = s.chain.catch((err) => { if (session === s) finish(err.message); });
+    return s.chain;
+  };
+
+  // queueFile sends a file a second at a time, each second converted only
+  // when its turn comes: an hour of audio is not copied three times over.
+  const queueFile = (s, samples) => {
+    for (let i = 0; i < samples.length; i += RATE) {
+      s.chain = s.chain.then(() => {
+        if (session !== s || s.cut) return;
+        const pcm = toInt16(samples.subarray(i, Math.min(i + RATE, samples.length)));
+        s.sent += pcm.length;
+        return send(s, pcm);
+      });
+    }
+    s.chain = s.chain.catch((err) => { if (session === s) finish(err.message); });
     return s.chain;
   };
 
@@ -117,8 +135,10 @@ function mount(work) {
       return;
     }
     status.textContent = `Listening; waiting for ${entry.name}…`;
-    const ok = await open(s, entry, (audio) => el("p", { class: "figure" }, `${((performance.now() - s.stopAt) / 1000).toFixed(2)} s`,
-      el("small", {}, `from the end of speech to the final text, for ${audio.toFixed(1)} s of audio`)));
+    const ok = await open(s, entry, (audio) => s.stopAt
+      ? el("p", { class: "figure" }, `${((performance.now() - s.stopAt) / 1000).toFixed(2)} s`,
+        el("small", {}, `from the end of speech to the final text, for ${audio.toFixed(1)} s of audio`))
+      : el("p", { class: "empty" }, `${audio.toFixed(1)} s of audio`));
     if (!ok) return;
     const begun = performance.now();
     s.flush = () => { const runs = s.pending; s.pending = []; return runs.length ? queue(s, runs) : s.chain; };
@@ -134,6 +154,15 @@ function mount(work) {
     const s = session;
     if (!s || !s.id) return;
     stop.hidden = true;
+    if (s.file) {
+      // A file stops where it is: what was sent is transcribed, the rest
+      // is not sent.
+      s.cut = true;
+      await s.chain;
+      status.textContent = "Finishing the last words…";
+      await fetch(`/studio/api/listen/${s.id}/end`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      return;
+    }
     clearInterval(s.timer);
     s.stream.getTracks().forEach((t) => t.stop());
     await s.flush();
@@ -149,6 +178,7 @@ function mount(work) {
     file.value = "";
     if (!entry || !f || session) return;
     const s = begin(entry);
+    s.file = true;
     status.textContent = `Reading ${f.name}…`;
     let samples;
     try { samples = await decode24k(f); } catch (err) { finish(`Unreadable recording: ${err.message}`); return; }
@@ -161,8 +191,9 @@ function mount(work) {
     if (!ok) return;
     s.begun = performance.now();
     status.textContent = `Transcribing ${f.name}…`;
-    await queue(s, [samples]);
-    if (session === s) await fetch(`/studio/api/listen/${s.id}/end`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    stop.hidden = false;
+    await queueFile(s, samples);
+    if (session === s && !s.cut) await fetch(`/studio/api/listen/${s.id}/end`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
   });
 
   save.addEventListener("click", () => downloadBlob(new Blob([finalText + "\n"], { type: "text/plain" }), `golem-transcript-${Date.now()}.txt`));
