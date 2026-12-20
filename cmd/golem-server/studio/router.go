@@ -196,6 +196,12 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		refuse(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if probesMusic(req) {
+		if st := r.sup.State(); st.State != "ready" || r.familyOf(st.ID) != "music" {
+			refuse(w, http.StatusServiceUnavailable, "no music model is loaded: a song request (/synth) loads one")
+			return
+		}
+	}
 	e, err := r.resolve(req.URL.Path, requestModel(req.Header.Get("Content-Type"), body))
 	if err != nil {
 		refuse(w, http.StatusNotFound, err.Error())
@@ -367,4 +373,26 @@ func (r *Router) Warm(ctx context.Context, e Entry) (status int, err error) {
 	}
 	release()
 	return http.StatusOK, nil
+}
+
+// probesMusic is a request of YuE2's routes that only reads: a health
+// check, the server's properties, a job's state. It never loads YuE2.
+func probesMusic(req *http.Request) bool {
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		return false
+	}
+	switch req.URL.Path {
+	case "/health", "/props", "/job":
+		return true
+	}
+	return false
+}
+
+func (r *Router) familyOf(id string) string {
+	for _, e := range r.Present() {
+		if e.ID == id {
+			return e.Family
+		}
+	}
+	return ""
 }

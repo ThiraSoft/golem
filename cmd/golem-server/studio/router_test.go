@@ -268,3 +268,34 @@ func TestRouterBodyTooLarge(t *testing.T) {
 		t.Fatalf("%d", rec.Code)
 	}
 }
+
+// A probe of /health or a poll of /job must not swap the card's model for
+// YuE2: only /synth and POST /job load it.
+func TestMusicProbesDoNotLoad(t *testing.T) {
+	f := newRouterFixture(t, time.Minute)
+	m := fakeEntry(t, "m")
+	m.Family = "music"
+	m.Files = []File{{Dest: "files/m", Size: 1}}
+	writeSized(t, filepath.Join(f.s.root, "files/m"), 1)
+	f.r.cat = catalogOf(f.a, f.b, f.c, m)
+	f.r.Rescan()
+	call(t, f.r, "/v1/chat/completions", `{"model":"a"}`)
+	for _, path := range []string{"/health", "/props", "/job"} {
+		rec := httptest.NewRecorder()
+		f.r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Errorf("GET %s: %d", path, rec.Code)
+		}
+	}
+	if st := f.s.State(); st.ID != "a" || st.State != "ready" {
+		t.Fatalf("a probe moved the card: %+v", st)
+	}
+	if rec := call(t, f.r, "/synth", `{}`); rec.Header().Get("X-Fake-Entry") != "m" {
+		t.Fatalf("/synth: %d %s", rec.Code, rec.Body)
+	}
+	rec := httptest.NewRecorder()
+	f.r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if rec.Header().Get("X-Fake-Entry") != "m" {
+		t.Fatalf("/health with YuE2 in: %d", rec.Code)
+	}
+}
