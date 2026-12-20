@@ -1,0 +1,141 @@
+package studio
+
+import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// slowOrigin serves a body slowly, so that a test can see a download run.
+type slowOrigin struct {
+	origin
+	delay time.Duration
+}
+
+func (o *slowOrigin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	time.Sleep(o.delay)
+	o.origin.ServeHTTP(w, r)
+}
+
+func waitState(t *testing.T, d *Downloads, id, state string) DownloadState {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, s := range d.States() {
+			if s.ID == id && s.State == state {
+				return s
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("%s never %s: %+v", id, state, d.States())
+	return DownloadState{}
+}
+
+func catalogOf(entries ...Entry) *Catalog { return &Catalog{Entries: entries} }
+
+func TestDownloadsQueueOrder(t *testing.T) {
+	o := &slowOrigin{origin: origin{body: randomBody(1000)}, delay: 100 * time.Millisecond}
+	srv := httptest.NewServer(o)
+	defer srv.Close()
+	root := t.TempDir()
+	a := Entry{ID: "a", Files: []File{fileFor(srv.URL, o.body, "a")}}
+	b := Entry{ID: "b", Files: []File{fileFor(srv.URL, o.body, "b")}}
+	d := NewDownloads(root, catalogOf(a, b), NewHub(), srv.Client(), "")
+	defer d.Close()
+	if err := d.Start("a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start("b"); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, d, "a", "running")
+	waitState(t, d, "b", "queued")
+	waitState(t, d, "a", "done")
+	waitState(t, d, "b", "done")
+	if !Scan(root, a).Present || !Scan(root, b).Present {
+		t.Fatal("not on disk")
+	}
+}
+
+func TestDownloadsSharedFileOnce(t *testing.T) {
+	o := &origin{body: randomBody(1000)}
+	srv := httptest.NewServer(o)
+	defer srv.Close()
+	shared := fileFor(srv.URL, o.body, "shared")
+	a := Entry{ID: "a", Files: []File{shared}}
+	b := Entry{ID: "b", Files: []File{shared}}
+	d := NewDownloads(t.TempDir(), catalogOf(a, b), NewHub(), srv.Client(), "")
+	defer d.Close()
+	d.Start("a")
+	d.Start("b")
+	waitState(t, d, "b", "done")
+	if o.gets != 1 {
+		t.Fatalf("%d GETs for one shared file", o.gets)
+	}
+}
+
+func TestDownloadsCancelKeepsPart(t *testing.T) {
+	// A body that arrives in pieces: the cancel lands in the middle.
+	var once sync.Once
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "2000")
+		w.Write(make([]byte, 1000))
+		w.(http.Flusher).Flush()
+		once.Do(func() { close(started) })
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	root := t.TempDir()
+	a := Entry{ID: "a", Files: []File{{URL: srv.URL + "/f", Dest: "f", Size: 2000, SHA256: strings.Repeat("0", 64)}}}
+	d := NewDownloads(root, catalogOf(a), NewHub(), srv.Client(), "")
+	defer d.Close()
+	d.Start("a")
+	<-started
+	time.Sleep(50 * time.Millisecond)
+	d.Cancel("a")
+	waitState(t, d, "a", "cancelled")
+	if st, err := os.Stat(filepath.Join(root, "f.part")); err != nil || st.Size() != 1000 {
+		t.Fatalf("part %v %v", st, err)
+	}
+}
+
+func TestDownloadsNoSpace(t *testing.T) {
+	a := Entry{ID: "a", Files: []File{{URL: "http://x/f", Dest: "f", Size: 10 << 30, SHA256: strings.Repeat("0", 64)}}}
+	d := NewDownloads(t.TempDir(), catalogOf(a), NewHub(), http.DefaultClient, "")
+	defer d.Close()
+	d.freeSpace = func(string) (uint64, error) { return 5 << 30, nil }
+	err := d.Start("a")
+	if !errors.Is(err, ErrNoSpace) || !strings.Contains(err.Error(), "GB") {
+		t.Fatalf("err %v", err)
+	}
+}
+
+func TestDownloadsUnknown(t *testing.T) {
+	d := NewDownloads(t.TempDir(), catalogOf(), NewHub(), http.DefaultClient, "")
+	defer d.Close()
+	if err := d.Start("nope"); !errors.Is(err, ErrUnknown) {
+		t.Fatalf("err %v", err)
+	}
+}
+
+func TestDownloadsGatedSetsLicence(t *testing.T) {
+	o := &origin{status: http.StatusUnauthorized}
+	srv := httptest.NewServer(o)
+	defer srv.Close()
+	a := Entry{ID: "a", Licence: Licence{URL: "https://example/licence", Gated: true}, Files: []File{fileFor(srv.URL, []byte("x"), "f")}}
+	d := NewDownloads(t.TempDir(), catalogOf(a), NewHub(), srv.Client(), "")
+	defer d.Close()
+	d.Start("a")
+	s := waitState(t, d, "a", "failed")
+	if s.LicenceURL != "https://example/licence" || s.Error == "" {
+		t.Fatalf("%+v", s)
+	}
+}
