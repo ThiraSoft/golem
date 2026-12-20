@@ -1,0 +1,360 @@
+package studio
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+// maxBody is the most a request may carry: pictures and clips in base64.
+const maxBody = 256 << 20
+
+// ErrNotPresent is a request for an entry whose files are not on disk.
+type ErrNotPresent struct{ ID string }
+
+func (e *ErrNotPresent) Error() string {
+	return fmt.Sprintf("model %q is not downloaded: get it from the studio or put its files in the models directory", e.ID)
+}
+
+// ErrNoFamily is a request no model on disk can answer.
+type ErrNoFamily struct{ Family string }
+
+func (e *ErrNoFamily) Error() string {
+	return fmt.Sprintf("no %s model is downloaded", e.Family)
+}
+
+// FamilyOf is the family that answers path, "" for none.
+func FamilyOf(path string) string {
+	switch path {
+	case "/v1/chat/completions":
+		return "chat"
+	case "/v1/images/generations":
+		return "image"
+	case "/v1/videos/generations":
+		return "video"
+	case "/v1/videos/talk":
+		return "talk"
+	case "/v1/audio/transcriptions", "/v1/audio/transcriptions/stream":
+		return "listen"
+	case "/v1/embeddings", "/api/embed", "/api/embeddings":
+		return "embed"
+	case "/v1/systemone":
+		return "decide"
+	case "/synth", "/job", "/health", "/props":
+		return "music"
+	}
+	return ""
+}
+
+// want is a change of model some requests wait for.
+type want struct {
+	entry   Entry
+	waiters int
+	done    chan struct{} // closed once the child is ready or failed
+	err     error
+	grants  []func() // releases the driver acquired, one a waiter
+	addr    string
+}
+
+// Router answers every model route: it settles on the entry a request
+// wants, changes the child when it must, and forwards.
+type Router struct {
+	root    string
+	cat     *Catalog
+	sup     *Supervisor
+	hub     *Hub
+	timeout time.Duration
+
+	mu      sync.Mutex
+	queue   []*want
+	driving bool
+	scanned time.Time
+	present []Entry
+}
+
+func NewRouter(root string, c *Catalog, s *Supervisor, hub *Hub, timeout time.Duration) *Router {
+	return &Router{root: root, cat: c, sup: s, hub: hub, timeout: timeout}
+}
+
+// Present are the entries whose files are on disk, the catalogue's then the
+// GGUFs found, scanned again at most every two seconds.
+func (r *Router) Present() []Entry {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if time.Since(r.scanned) < 2*time.Second && r.present != nil {
+		return r.present
+	}
+	var out []Entry
+	for _, e := range r.cat.Entries {
+		if Scan(r.root, e).Present {
+			out = append(out, e)
+		}
+	}
+	out = append(out, FoundGGUF(r.root, r.cat)...)
+	r.present, r.scanned = out, time.Now()
+	return out
+}
+
+// Rescan forgets the last scan: a download just ended.
+func (r *Router) Rescan() {
+	r.mu.Lock()
+	r.scanned = time.Time{}
+	r.mu.Unlock()
+}
+
+// Resolve settles on the entry a request with this body wants.
+func (r *Router) Resolve(path string, body []byte) (Entry, error) {
+	return r.resolve(path, requestModel("application/json", body))
+}
+
+func (r *Router) resolve(path, model string) (Entry, error) {
+	present := r.Present()
+	if model != "" {
+		for _, e := range present {
+			if e.ID == model {
+				return e, nil
+			}
+		}
+		if _, ok := r.cat.Find(model); ok {
+			return Entry{}, &ErrNotPresent{ID: model}
+		}
+	}
+	family := FamilyOf(path)
+	if family == "" {
+		return Entry{}, fmt.Errorf("%s is no model's route", path)
+	}
+	loaded := r.sup.State().ID
+	var first *Entry
+	for i, e := range present {
+		if e.Family != family {
+			continue
+		}
+		if e.ID == loaded {
+			return e, nil
+		}
+		if first == nil {
+			first = &present[i]
+		}
+	}
+	if first == nil {
+		return Entry{}, &ErrNoFamily{Family: family}
+	}
+	return *first, nil
+}
+
+// requestModel is the model a body names: the JSON's top-level "model", or
+// a multipart form's "model" field (transcriptions).
+func requestModel(contentType string, body []byte) string {
+	mt, params, _ := mime.ParseMediaType(contentType)
+	if strings.HasPrefix(mt, "multipart/") {
+		mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+		for {
+			p, err := mr.NextPart()
+			if err != nil {
+				return ""
+			}
+			if p.FormName() == "model" {
+				b, _ := io.ReadAll(io.LimitReader(p, 256))
+				return strings.TrimSpace(string(b))
+			}
+		}
+	}
+	var v struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(body, &v) != nil {
+		return ""
+	}
+	return v.Model
+}
+
+func refuse(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": msg}})
+}
+
+func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, maxBody))
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			refuse(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("a request carries at most %d MB", maxBody>>20))
+			return
+		}
+		refuse(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	e, err := r.resolve(req.URL.Path, requestModel(req.Header.Get("Content-Type"), body))
+	if err != nil {
+		refuse(w, http.StatusNotFound, err.Error())
+		return
+	}
+	addr, release, status, err := r.ensure(req.Context(), e)
+	if err != nil {
+		if status != 0 {
+			refuse(w, status, err.Error())
+		}
+		return
+	}
+	defer release()
+	target := &url.URL{Scheme: "http", Host: addr}
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.Host = addr
+			pr.Out.Body = io.NopCloser(bytes.NewReader(body))
+			pr.Out.ContentLength = int64(len(body))
+		},
+		FlushInterval: -1,
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			refuse(w, http.StatusBadGateway, fmt.Sprintf("%s: %v", e.ID, err))
+		},
+	}
+	proxy.ServeHTTP(w, req)
+}
+
+// ensure returns the address of a ready child for e and a release to call
+// when the request is done. status is the HTTP answer when err is set; 0
+// when the client went away.
+func (r *Router) ensure(ctx context.Context, e Entry) (addr string, release func(), status int, err error) {
+	r.mu.Lock()
+	if len(r.queue) == 0 && r.sup.State().ID == e.ID {
+		if addr, release, ok := r.sup.Acquire(); ok {
+			r.mu.Unlock()
+			return addr, release, 0, nil
+		}
+	}
+	var w *want
+	for _, q := range r.queue {
+		if q.entry.ID == e.ID {
+			w = q
+			break
+		}
+	}
+	if w == nil {
+		w = &want{entry: e, done: make(chan struct{})}
+		r.queue = append(r.queue, w)
+	}
+	w.waiters++
+	if !r.driving {
+		r.driving = true
+		go r.drive()
+	}
+	r.mu.Unlock()
+
+	timer := time.NewTimer(r.timeout)
+	defer timer.Stop()
+	var gone error
+	select {
+	case <-w.done:
+	case <-timer.C:
+		gone = errors.New("timeout")
+	case <-ctx.Done():
+		gone = ctx.Err()
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	select {
+	case <-w.done:
+		// Ready, or failed, even if the wait ended at the same moment.
+		if w.err != nil {
+			return "", nil, http.StatusBadGateway, w.err
+		}
+		release, w.grants = w.grants[0], w.grants[1:]
+		return w.addr, release, 0, nil
+	default:
+	}
+	w.waiters--
+	if w.waiters == 0 && len(r.queue) > 0 && r.queue[0] != w {
+		r.dropLocked(w)
+	}
+	if ctx.Err() != nil {
+		return "", nil, 0, gone
+	}
+	var ids []string
+	for _, q := range r.queue {
+		ids = append(ids, q.entry.ID)
+	}
+	loaded := r.sup.State().ID
+	if loaded == "" {
+		loaded = "none"
+	}
+	return "", nil, http.StatusServiceUnavailable, fmt.Errorf("waited %s for %s: loaded %s, waiting %s",
+		r.timeout, e.ID, loaded, strings.Join(ids, ", "))
+}
+
+func (r *Router) dropLocked(w *want) {
+	for i, q := range r.queue {
+		if q == w {
+			r.queue = append(r.queue[:i], r.queue[i+1:]...)
+			return
+		}
+	}
+}
+
+// drive serves the queue's head until the queue is empty: once the child
+// has no request in flight, it is replaced by the head's entry, whose
+// waiters then go together.
+func (r *Router) drive() {
+	for {
+		r.mu.Lock()
+		if len(r.queue) == 0 {
+			r.driving = false
+			r.mu.Unlock()
+			return
+		}
+		w := r.queue[0]
+		r.mu.Unlock()
+
+		r.sup.WaitIdle(context.Background())
+		err := r.sup.Load(context.Background(), w.entry)
+
+		r.mu.Lock()
+		r.queue = r.queue[1:]
+		if err == nil {
+			for i := 0; i < w.waiters; i++ {
+				addr, release, ok := r.sup.Acquire()
+				if !ok {
+					for _, g := range w.grants {
+						g()
+					}
+					w.grants = nil
+					err = fmt.Errorf("%s stopped as it started", w.entry.ID)
+					break
+				}
+				w.addr = addr
+				w.grants = append(w.grants, release)
+			}
+		}
+		w.err = err
+		close(w.done)
+		r.mu.Unlock()
+	}
+}
+
+// Models is GET /v1/models: every model on disk, the loaded one marked.
+func (r *Router) Models(w http.ResponseWriter, req *http.Request) {
+	loaded := r.sup.State()
+	data := []map[string]any{}
+	for _, e := range r.Present() {
+		data = append(data, map[string]any{
+			"id": e.ID, "object": "model", "owned_by": "golem", "family": e.Family, "name": e.Name,
+			"loaded": loaded.ID == e.ID && loaded.State == "ready",
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
+}

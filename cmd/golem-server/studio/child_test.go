@@ -23,6 +23,7 @@ import (
 //	-fake-entry ID       answer every request with X-Fake-Entry: ID
 //	-fake-delay D        wait D before listening
 //	-fake-ignore-term    ignore SIGTERM
+//	-fake-fail           print "cannot open the model" and exit 1
 //	-fake-exit-after D   print "boom" and exit D after listening
 //	-fake-pidfile PATH   write the pid there
 //	-addr ADDR           as golem-server's
@@ -53,6 +54,9 @@ func TestHelperChild(t *testing.T) {
 			delay, _ = time.ParseDuration(args[i])
 		case "-fake-ignore-term":
 			ignoreTerm = true
+		case "-fake-fail":
+			fmt.Fprintln(os.Stderr, "cannot open the model")
+			os.Exit(1)
 		case "-fake-exit-after":
 			i++
 			exitAfter, _ = time.ParseDuration(args[i])

@@ -1,0 +1,270 @@
+package studio
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// routerFixture has entries a (chat) and b (image) on disk, c (video) not.
+type routerFixture struct {
+	r       *Router
+	s       *Supervisor
+	a, b, c Entry
+}
+
+func newRouterFixture(t *testing.T, timeout time.Duration, bArgs ...string) *routerFixture {
+	t.Helper()
+	s := newFakeSupervisor(t)
+	root := s.root
+	a := fakeEntry(t, "a")
+	b := fakeEntry(t, "b", bArgs...)
+	b.Family = "image"
+	c := fakeEntry(t, "c")
+	c.Family = "video"
+	for _, e := range []*Entry{&a, &b, &c} {
+		e.Files = []File{{Dest: "files/" + e.ID, Size: 1}}
+	}
+	writeSized(t, filepath.Join(root, "files/a"), 1)
+	writeSized(t, filepath.Join(root, "files/b"), 1)
+	r := NewRouter(root, catalogOf(a, b, c), s, NewHub(), timeout)
+	return &routerFixture{r: r, s: s, a: a, b: b, c: c}
+}
+
+func TestFamilyOf(t *testing.T) {
+	for path, want := range map[string]string{
+		"/v1/chat/completions":            "chat",
+		"/v1/images/generations":          "image",
+		"/v1/videos/generations":          "video",
+		"/v1/videos/talk":                 "talk",
+		"/v1/audio/transcriptions":        "listen",
+		"/v1/audio/transcriptions/stream": "listen",
+		"/v1/embeddings":                  "embed",
+		"/api/embed":                      "embed",
+		"/api/embeddings":                 "embed",
+		"/v1/systemone":                   "decide",
+		"/synth":                          "music",
+		"/job":                            "music",
+		"/health":                         "music",
+		"/props":                          "music",
+		"/v1/unknown":                     "",
+	} {
+		if got := FamilyOf(path); got != want {
+			t.Errorf("%s: %q want %q", path, got, want)
+		}
+	}
+}
+
+func TestResolve(t *testing.T) {
+	f := newRouterFixture(t, time.Minute)
+	check := func(path, body, want string) {
+		t.Helper()
+		e, err := f.r.Resolve(path, []byte(body))
+		if err != nil || e.ID != want {
+			t.Errorf("%s %s: %v %v, want %s", path, body, e.ID, err, want)
+		}
+	}
+	check("/v1/chat/completions", `{"model":"b"}`, "b")
+	check("/v1/images/generations", `{"model":"nope"}`, "b")
+	check("/v1/chat/completions", ``, "a")
+	var np *ErrNotPresent
+	if _, err := f.r.Resolve("/v1/videos/generations", []byte(`{"model":"c"}`)); !errors.As(err, &np) || np.ID != "c" {
+		t.Errorf("absent entry: %v", err)
+	}
+	var nf *ErrNoFamily
+	if _, err := f.r.Resolve("/v1/videos/generations", nil); !errors.As(err, &nf) || nf.Family != "video" {
+		t.Errorf("no family: %v", err)
+	}
+}
+
+func TestResolveMultipartModel(t *testing.T) {
+	f := newRouterFixture(t, time.Minute)
+	var body bytes.Buffer
+	body.WriteString("--x\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nb\r\n--x--\r\n")
+	if got := requestModel("multipart/form-data; boundary=x", body.Bytes()); got != "b" {
+		t.Fatalf("model %q", got)
+	}
+	if got := requestModel("application/json", []byte(`{"model":"a","x":1}`)); got != "a" {
+		t.Fatalf("model %q", got)
+	}
+	_ = f
+}
+
+func call(t *testing.T, h http.Handler, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestRouterLoadsOnDemand(t *testing.T) {
+	f := newRouterFixture(t, time.Minute)
+	if rec := call(t, f.r, "/v1/chat/completions", `{"model":"a"}`); rec.Header().Get("X-Fake-Entry") != "a" {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, f.r, "/v1/chat/completions", `{"model":"b"}`); rec.Header().Get("X-Fake-Entry") != "b" {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, f.r, "/v1/videos/generations", `{}`); rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "video") {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestSchedulerNoStarvation(t *testing.T) {
+	f := newRouterFixture(t, time.Minute)
+	srv := httptest.NewServer(f.r)
+	defer srv.Close()
+	post := func(path, body string) (*http.Response, error) {
+		return http.Post(srv.URL+path, "application/json", strings.NewReader(body))
+	}
+	resp, err := post("/v1/chat/completions", `{"model":"a"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if resp, err := post("/slow?ms=200", `{"model":"a"}`); err == nil {
+					resp.Body.Close()
+				}
+			}
+		}()
+	}
+	time.Sleep(100 * time.Millisecond)
+	start := time.Now()
+	resp, err = post("/v1/images/generations", `{"model":"b"}`)
+	close(stop)
+	wg.Wait()
+	if err != nil || resp.Header.Get("X-Fake-Entry") != "b" {
+		t.Fatalf("%v %v", resp, err)
+	}
+	resp.Body.Close()
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("b waited %v", d)
+	}
+}
+
+func TestSchedulerTimeout(t *testing.T) {
+	f := newRouterFixture(t, 300*time.Millisecond)
+	srv := httptest.NewServer(f.r)
+	defer srv.Close()
+	resp, _ := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"a"}`))
+	resp.Body.Close()
+	held := make(chan struct{})
+	go func() {
+		resp, err := http.Post(srv.URL+"/slow?ms=1000", "application/json", strings.NewReader(`{"model":"a"}`))
+		if err == nil {
+			resp.Body.Close()
+		}
+		close(held)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	resp, err := http.Post(srv.URL+"/v1/images/generations", "application/json", strings.NewReader(`{"model":"b"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(b), `a`) {
+		t.Fatalf("%d %s", resp.StatusCode, b)
+	}
+	<-held
+}
+
+func TestRouterFailedStart(t *testing.T) {
+	f := newRouterFixture(t, time.Minute, "-fake-fail")
+	rec := call(t, f.r, "/v1/images/generations", `{"model":"b"}`)
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "cannot open the model") {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, f.r, "/v1/chat/completions", `{"model":"a"}`); rec.Header().Get("X-Fake-Entry") != "a" {
+		t.Fatalf("after a failure: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestRouterStreamsPieces(t *testing.T) {
+	f := newRouterFixture(t, time.Minute)
+	srv := httptest.NewServer(f.r)
+	defer srv.Close()
+	resp, _ := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"a"}`))
+	resp.Body.Close()
+	start := time.Now()
+	resp, err := http.Post(srv.URL+"/stream", "application/json", strings.NewReader(`{"model":"a"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	if err != nil || line != "chunk 0\n" {
+		t.Fatalf("%q %v", line, err)
+	}
+	if d := time.Since(start); d > 300*time.Millisecond {
+		t.Fatalf("first chunk after %v", d)
+	}
+}
+
+func TestModelsListsPresent(t *testing.T) {
+	f := newRouterFixture(t, time.Minute)
+	call(t, f.r, "/v1/chat/completions", `{"model":"b"}`)
+	rec := httptest.NewRecorder()
+	f.r.Models(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	var list struct {
+		Data []struct {
+			ID     string `json:"id"`
+			Family string `json:"family"`
+			Loaded bool   `json:"loaded"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Data) != 2 || list.Data[0].ID != "a" || list.Data[0].Loaded || list.Data[1].ID != "b" || !list.Data[1].Loaded || list.Data[1].Family != "image" {
+		t.Fatalf("%+v", list)
+	}
+}
+
+// zeros is n zero bytes, made as they are read.
+type zeros struct{ n int64 }
+
+func (z *zeros) Read(p []byte) (int, error) {
+	if z.n <= 0 {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > z.n {
+		p = p[:z.n]
+	}
+	clear(p)
+	z.n -= int64(len(p))
+	return len(p), nil
+}
+
+func TestRouterBodyTooLarge(t *testing.T) {
+	f := newRouterFixture(t, time.Minute)
+	rec := httptest.NewRecorder()
+	f.r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", &zeros{n: 257 << 20}))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("%d", rec.Code)
+	}
+}
