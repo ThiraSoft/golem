@@ -66,14 +66,14 @@ func FamilyOf(path string) string {
 
 // want is a change of model some requests wait for.
 type want struct {
-	entry   Entry
+	entry     Entry
 	waiters   int
 	done      chan struct{} // closed once the child is ready or failed
 	err       error
-	status    int  // the answer for err: 502 for a failed start, 503 for a stop
-	cancelled bool // the card was freed while it waited
-	grants  []func() // releases the driver acquired, one a waiter
-	addr    string
+	status    int      // the answer for err: 502 for a failed start, 503 for a stop
+	cancelled bool     // the card was freed while it waited
+	grants    []func() // releases the driver acquired, one a waiter
+	addr      string
 }
 
 // Router answers every model route: it settles on the entry a request
@@ -90,6 +90,7 @@ type Router struct {
 	driving bool
 	scanned time.Time
 	present []Entry
+	rescans int // Rescans so far: a scan begun before one is stale
 }
 
 func NewRouter(root string, c *Catalog, s *Supervisor, hub *Hub, timeout time.Duration) *Router {
@@ -99,13 +100,13 @@ func NewRouter(root string, c *Catalog, s *Supervisor, hub *Hub, timeout time.Du
 // Present are the entries whose files are on disk, the catalogue's then the
 // GGUFs found, scanned again at most every two seconds.
 func (r *Router) Present() []Entry {
-	r.mu.Lock()
-	if time.Since(r.scanned) < 2*time.Second && r.present != nil {
+	if r.fresh() {
+		r.mu.Lock()
 		defer r.mu.Unlock()
 		return r.present
 	}
-	r.mu.Unlock()
 	// The scan runs outside the lock: the requests already decided go on.
+	gen := r.scanGen()
 	var out []Entry
 	for _, e := range r.cat.Entries {
 		if Scan(r.root, e).Present {
@@ -113,16 +114,40 @@ func (r *Router) Present() []Entry {
 		}
 	}
 	out = append(out, FoundGGUF(r.root, r.cat)...)
-	r.mu.Lock()
-	r.present, r.scanned = out, time.Now()
-	r.mu.Unlock()
+	r.storeScan(out, gen)
 	return out
+}
+
+func (r *Router) fresh() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.present != nil && time.Since(r.scanned) < 2*time.Second
+}
+
+func (r *Router) scanGen() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.rescans
+}
+
+// storeScan keeps a scan's list, as fresh only if no Rescan came since it
+// began: a download that ended meanwhile must show at the next listing.
+func (r *Router) storeScan(out []Entry, gen int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.present = out
+	if gen == r.rescans {
+		r.scanned = time.Now()
+	} else {
+		r.scanned = time.Time{}
+	}
 }
 
 // Rescan forgets the last scan: a download just ended.
 func (r *Router) Rescan() {
 	r.mu.Lock()
 	r.scanned = time.Time{}
+	r.rescans++
 	r.mu.Unlock()
 }
 

@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -214,11 +216,14 @@ func (w *progressWriter) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// rangeStarts says a Content-Range ("bytes 100-199/200") begins at at.
+// rangeStarts says a Content-Range ("bytes 100-199/200", or "/*" when the
+// total is unknown) begins at at.
 func rangeStarts(cr string, at int64) bool {
-	var start, end, total int64
-	if _, err := fmt.Sscanf(cr, "bytes %d-%d/%d", &start, &end, &total); err != nil {
+	rest, ok := strings.CutPrefix(cr, "bytes ")
+	if !ok {
 		return false
 	}
-	return start == at
+	first, _, ok := strings.Cut(rest, "-")
+	start, err := strconv.ParseInt(first, 10, 64)
+	return ok && err == nil && start == at
 }

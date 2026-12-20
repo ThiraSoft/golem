@@ -439,3 +439,22 @@ func TestStopDropsQueue(t *testing.T) {
 		t.Fatalf("the card was taken again: %+v", st)
 	}
 }
+
+// A Rescan during a scan wins: the scan that began before it does not
+// store its older list as fresh.
+func TestRescanDuringScanWins(t *testing.T) {
+	f := newRouterFixture(t, time.Minute)
+	f.r.Present()
+	gen := f.r.scanGen()
+	f.r.Rescan()
+	f.r.storeScan(nil, gen) // a scan begun before the Rescan ends now
+	if f.r.fresh() {
+		t.Fatal("a scan older than the Rescan was stored as fresh")
+	}
+}
+
+func TestContentRangeWithoutTotal(t *testing.T) {
+	if !rangeStarts("bytes 100-199/*", 100) || rangeStarts("bytes 0-199/200", 100) || rangeStarts("", 100) {
+		t.Fatal("rangeStarts")
+	}
+}

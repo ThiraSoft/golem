@@ -57,7 +57,7 @@ type Supervisor struct {
 	cancelStart context.CancelFunc
 	log         []string
 	inflight    int
-	gen         int // counts Stop and Close: a Load asked before one is void
+	gen         int           // counts Stop and Close: a Load asked before one is void
 	idle        chan struct{} // closed when inflight drops to 0
 }
 

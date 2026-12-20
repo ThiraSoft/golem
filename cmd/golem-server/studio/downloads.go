@@ -96,7 +96,14 @@ func (d *Downloads) Start(id string) error {
 	// What this entry still needs (its parts are already on disk), and what
 	// the downloads before it will take of the same free space.
 	need := s.MissingBytes
+	missing := map[string]bool{}
+	for _, m := range s.Missing {
+		missing[m] = true
+	}
 	for _, f := range e.Files {
+		if !missing[f.Dest] {
+			continue // there already: a part beside it is no credit
+		}
 		if st, err := os.Stat(filepath.Join(d.root, filepath.FromSlash(f.Dest)) + ".part"); err == nil && st.Size() <= f.Size {
 			need -= st.Size()
 		}

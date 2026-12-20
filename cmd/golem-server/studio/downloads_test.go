@@ -178,3 +178,27 @@ func TestDownloadsSpaceCountsParts(t *testing.T) {
 		t.Fatalf("1 GB left to fetch on 3 GB free: %v", err)
 	}
 }
+
+// A part left beside a complete file is not credited: the space needed
+// cannot go below zero and refuse every download.
+func TestDownloadsStrayPartNotCredited(t *testing.T) {
+	root := t.TempDir()
+	sparse := func(name string, n int64) {
+		f, err := os.Create(filepath.Join(root, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Truncate(n)
+		f.Close()
+	}
+	done := File{URL: "http://127.0.0.1:1/x", Dest: "x", Size: 10 << 30, SHA256: strings.Repeat("0", 64)}
+	missing := File{URL: "http://127.0.0.1:1/y", Dest: "y", Size: 1 << 20, SHA256: strings.Repeat("0", 64)}
+	sparse("x", 10<<30)     // complete
+	sparse("x.part", 9<<30) // left from before it completed
+	d := NewDownloads(root, catalogOf(Entry{ID: "a", Files: []File{done, missing}}), NewHub(), http.DefaultClient, "")
+	defer d.Close()
+	d.freeSpace = func(string) (uint64, error) { return 2 << 30, nil }
+	if err := d.Start("a"); err != nil {
+		t.Fatalf("1 MB on 2 GB free: %v", err)
+	}
+}
