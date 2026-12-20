@@ -93,10 +93,30 @@ func (d *Downloads) Start(id string) error {
 	if s.Present {
 		return nil
 	}
+	// What this entry still needs (its parts are already on disk), and what
+	// the downloads before it will take of the same free space.
+	need := s.MissingBytes
+	for _, f := range e.Files {
+		if st, err := os.Stat(filepath.Join(d.root, filepath.FromSlash(f.Dest)) + ".part"); err == nil && st.Size() <= f.Size {
+			need -= st.Size()
+		}
+	}
+	d.mu.Lock()
+	if st := d.states[id]; st != nil && (st.State == "queued" || st.State == "running") {
+		d.mu.Unlock()
+		return nil
+	}
+	var ahead int64
+	for _, st := range d.states {
+		if st.State == "queued" || st.State == "running" {
+			ahead += st.Total - st.Done
+		}
+	}
+	d.mu.Unlock()
 	free, err := d.freeSpace(d.root)
-	if err == nil && free < uint64(s.MissingBytes)+spaceMargin {
-		return fmt.Errorf("%w: %s needs %.1f GB and %.1f GB are free in %s", ErrNoSpace, e.Name,
-			float64(s.MissingBytes)/1e9, float64(free)/1e9, d.root)
+	if err == nil && free < uint64(need+ahead)+spaceMargin {
+		return fmt.Errorf("%w: %s needs %.1f GB, the downloads before it %.1f GB, and %.1f GB are free in %s",
+			ErrNoSpace, e.Name, float64(need)/1e9, float64(ahead)/1e9, float64(free)/1e9, d.root)
 	}
 	d.mu.Lock()
 	if st := d.states[id]; st != nil && (st.State == "queued" || st.State == "running") {

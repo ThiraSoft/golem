@@ -139,3 +139,42 @@ func TestDownloadsGatedSetsLicence(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 }
+
+// The space a download needs counts what the queue before it will take,
+// so that the second of two big downloads is refused now, not after hours.
+func TestDownloadsNoSpaceCountsQueue(t *testing.T) {
+	block := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-block }))
+	defer srv.Close()
+	defer close(block)
+	big := func(id string) Entry {
+		return Entry{ID: id, Files: []File{{URL: srv.URL + "/" + id, Dest: id, Size: 10 << 30, SHA256: strings.Repeat("0", 64)}}}
+	}
+	d := NewDownloads(t.TempDir(), catalogOf(big("a"), big("b")), NewHub(), srv.Client(), "")
+	defer d.Close()
+	d.freeSpace = func(string) (uint64, error) { return 15 << 30, nil }
+	if err := d.Start("a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start("b"); !errors.Is(err, ErrNoSpace) {
+		t.Fatalf("second 10 GB on 15 GB free: %v", err)
+	}
+}
+
+// A part already on disk is space already taken.
+func TestDownloadsSpaceCountsParts(t *testing.T) {
+	root := t.TempDir()
+	a := Entry{ID: "a", Files: []File{{URL: "http://127.0.0.1:1/a", Dest: "a", Size: 10 << 30, SHA256: strings.Repeat("0", 64)}}}
+	part, err := os.Create(filepath.Join(root, "a.part"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	part.Truncate(9 << 30) // sparse: no real space
+	part.Close()
+	d := NewDownloads(root, catalogOf(a), NewHub(), http.DefaultClient, "")
+	defer d.Close()
+	d.freeSpace = func(string) (uint64, error) { return 3 << 30, nil }
+	if err := d.Start("a"); err != nil {
+		t.Fatalf("1 GB left to fetch on 3 GB free: %v", err)
+	}
+}
