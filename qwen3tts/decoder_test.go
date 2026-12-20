@@ -98,6 +98,9 @@ func TestEncoder(t *testing.T) {
 	if dir == "" {
 		dir = Locate()
 	}
+	if dir == "" {
+		t.Skip("no Qwen3-TTS checkpoint")
+	}
 	c, err := OpenCodec(filepath.Join(dir, "speech_tokenizer", "model.safetensors"))
 	if err != nil {
 		t.Fatal(err)
