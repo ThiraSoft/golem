@@ -3,6 +3,7 @@ package studio
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -73,7 +74,7 @@ func TestResolve(t *testing.T) {
 			t.Errorf("%s %s: %v %v, want %s", path, body, e.ID, err, want)
 		}
 	}
-	check("/v1/chat/completions", `{"model":"b"}`, "b")
+	check("/v1/images/generations", `{"model":"b"}`, "b")
 	check("/v1/images/generations", `{"model":"nope"}`, "b")
 	check("/v1/chat/completions", ``, "a")
 	var np *ErrNotPresent
@@ -113,7 +114,7 @@ func TestRouterLoadsOnDemand(t *testing.T) {
 	if rec := call(t, f.r, "/v1/chat/completions", `{"model":"a"}`); rec.Header().Get("X-Fake-Entry") != "a" {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
-	if rec := call(t, f.r, "/v1/chat/completions", `{"model":"b"}`); rec.Header().Get("X-Fake-Entry") != "b" {
+	if rec := call(t, f.r, "/v1/images/generations", `{"model":"b"}`); rec.Header().Get("X-Fake-Entry") != "b" {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
 	if rec := call(t, f.r, "/v1/videos/generations", `{}`); rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "video") {
@@ -227,7 +228,7 @@ func TestRouterStreamsPieces(t *testing.T) {
 
 func TestModelsListsPresent(t *testing.T) {
 	f := newRouterFixture(t, time.Minute)
-	call(t, f.r, "/v1/chat/completions", `{"model":"b"}`)
+	call(t, f.r, "/v1/images/generations", `{"model":"b"}`)
 	rec := httptest.NewRecorder()
 	f.r.Models(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
 	var list struct {
@@ -297,5 +298,57 @@ func TestMusicProbesDoNotLoad(t *testing.T) {
 	f.r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
 	if rec.Header().Get("X-Fake-Entry") != "m" {
 		t.Fatalf("/health with YuE2 in: %d", rec.Code)
+	}
+}
+
+// A change whose clients all went away is not made: the loaded model
+// stays for those still using it.
+func TestAbandonedChangeNotLoaded(t *testing.T) {
+	f := newRouterFixture(t, time.Minute)
+	srv := httptest.NewServer(f.r)
+	defer srv.Close()
+	resp, _ := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"a"}`))
+	resp.Body.Close()
+	slow := make(chan struct{})
+	go func() {
+		resp, err := http.Post(srv.URL+"/slow?ms=600", "application/json", strings.NewReader(`{"model":"a"}`))
+		if err == nil {
+			resp.Body.Close()
+		}
+		close(slow)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"/v1/images/generations", strings.NewReader(`{"model":"b"}`))
+	req.Header.Set("Content-Type", "application/json")
+	if resp, err := http.DefaultClient.Do(req); err == nil {
+		resp.Body.Close()
+	}
+	cancel()
+	<-slow
+	time.Sleep(300 * time.Millisecond)
+	if st := f.s.State(); st.ID != "a" || pidOf(t, f.b) != 0 {
+		t.Fatalf("an abandoned change was made: %+v", st)
+	}
+}
+
+// A model of another family than the route's is refused before anything
+// is loaded.
+func TestModelOfOtherFamilyRefused(t *testing.T) {
+	f := newRouterFixture(t, time.Minute)
+	rec := call(t, f.r, "/v1/images/generations", `{"model":"a"}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "chat") {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if pidOf(t, f.a) != 0 {
+		t.Fatal("loaded a model for a route it cannot answer")
+	}
+}
+
+// Jev's decision route is answered by Laya or by a chat model.
+func TestSystemoneTakesChatModel(t *testing.T) {
+	f := newRouterFixture(t, time.Minute)
+	if e, err := f.r.Resolve("/v1/systemone", []byte(`{"model":"a"}`)); err != nil || e.ID != "a" {
+		t.Fatalf("%v %v", e.ID, err)
 	}
 }

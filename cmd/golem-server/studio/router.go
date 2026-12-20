@@ -34,6 +34,13 @@ func (e *ErrNoFamily) Error() string {
 	return fmt.Sprintf("no %s model is downloaded", e.Family)
 }
 
+// ErrWrongFamily is a model named on a route its family does not serve.
+type ErrWrongFamily struct{ ID, Family, Path string }
+
+func (e *ErrWrongFamily) Error() string {
+	return fmt.Sprintf("%s is of the %s family, which %s does not serve", e.ID, e.Family, e.Path)
+}
+
 // FamilyOf is the family that answers path, "" for none.
 func FamilyOf(path string) string {
 	switch path {
@@ -123,6 +130,9 @@ func (r *Router) resolve(path, model string) (Entry, error) {
 	if model != "" {
 		for _, e := range present {
 			if e.ID == model {
+				if f := FamilyOf(path); f != "" && f != e.Family && !(f == "decide" && e.Family == "chat") {
+					return Entry{}, &ErrWrongFamily{ID: e.ID, Family: e.Family, Path: path}
+				}
 				return e, nil
 			}
 		}
@@ -203,6 +213,11 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 	e, err := r.resolve(req.URL.Path, requestModel(req.Header.Get("Content-Type"), body))
+	var wrong *ErrWrongFamily
+	if errors.As(err, &wrong) {
+		refuse(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err != nil {
 		refuse(w, http.StatusNotFound, err.Error())
 		return
@@ -326,6 +341,17 @@ func (r *Router) drive() {
 		r.mu.Unlock()
 
 		r.sup.WaitIdle(context.Background())
+		r.mu.Lock()
+		if w.waiters == 0 {
+			// Everyone who wanted it went away while the card drained: the
+			// loaded model stays for those still using it.
+			r.queue = r.queue[1:]
+			w.err = errors.New("abandoned")
+			close(w.done)
+			r.mu.Unlock()
+			continue
+		}
+		r.mu.Unlock()
 		err := r.sup.Load(context.Background(), w.entry)
 
 		r.mu.Lock()
