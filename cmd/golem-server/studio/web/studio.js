@@ -65,7 +65,7 @@ function el(tag, props = {}, ...kids) {
     else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
     else if (v !== undefined && v !== null && v !== false) n.setAttribute(k, v === true ? "" : v);
   }
-  for (const k of kids.flat()) if (k !== null && k !== undefined && k !== false) n.append(k);
+  for (const k of kids.flat(Infinity)) if (k !== null && k !== undefined && k !== false) n.append(k);
   return n;
 }
 const gb = (bytes) => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`;

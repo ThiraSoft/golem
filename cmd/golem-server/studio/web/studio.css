@@ -132,3 +132,13 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
 .picture { display: grid; grid-template-columns: minmax(0, 32rem) minmax(0, 1fr); gap: 1.5rem; align-items: start; margin-top: 1rem; }
 .picture img { width: 100%; border-radius: var(--radius); }
 @media (max-width: 720px) { .picture { grid-template-columns: 1fr; } }
+
+/* The comparison grid: speeds down, precisions across. */
+.compare { display: grid; grid-template-columns: auto repeat(3, minmax(0, 1fr)); gap: .6rem; align-items: start; }
+.compare .head { color: var(--dim); font-size: .9rem; align-self: end; }
+.compare figure { margin: 0; min-height: 6rem; }
+.compare img { width: 100%; border-radius: 6px; display: block; }
+.compare figcaption { margin-top: .2rem; }
+.compare .figure { font-size: 1.1rem; }
+.picture:has(.compare) { grid-template-columns: 1fr; }
+.compare .side { align-self: center; }
