@@ -15,6 +15,7 @@ import (
 
 	"github.com/ThiraSoft/golem/audio/wav"
 	"github.com/ThiraSoft/golem/internal/kyutai/mimi"
+	"github.com/ThiraSoft/golem/tensors"
 )
 
 // MaxCloneSeconds is the longest recording worth listening to.
@@ -49,12 +50,29 @@ func (m *Engine) VoiceFromWAV(path string) (*Voice, error) {
 
 // CanClone says whether these weights carry the encoder cloning needs: the
 // build without voice cloning does not.
-func (m *Engine) CanClone() bool { return m.trans.CanClone() }
+func (m *Engine) CanClone() bool { return m.trans.CanClone() && encoderShipped(m.model) }
+
+// encoderShipped says whether the Mimi encoder's first convolution holds
+// anything. Kyutai's build without voice cloning keeps the tensors and zeroes
+// them, so their presence alone would take it for one that clones, and a
+// clone from it would be a voice made of nothing.
+func encoderShipped(m *tensors.Model) bool {
+	t, err := m.Get("mimi.encoder.model.0.conv.weight")
+	if err != nil {
+		return false
+	}
+	for _, b := range t.Raw {
+		if b != 0 {
+			return true
+		}
+	}
+	return false
+}
 
 // VoiceFromSamples is VoiceFromWAV for a recording already in memory, in
 // [-1, 1] at SampleRate.
 func (m *Engine) VoiceFromSamples(samples []float32) (*Voice, error) {
-	if !m.trans.CanClone() {
+	if !m.CanClone() {
 		return nil, fmt.Errorf("these weights cannot clone a voice: they are the build without voice cloning")
 	}
 	if len(samples) < mimi.SamplesPerFrame {
