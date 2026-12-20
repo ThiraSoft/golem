@@ -19,8 +19,10 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ThiraSoft/golem/internal/version"
 	"github.com/ThiraSoft/golem/yue2"
@@ -55,6 +57,8 @@ type yue2Job struct {
 	resultBody []byte
 	mimeType   string
 	err        string
+	doneAt     time.Time
+	fetched    bool
 }
 
 type yue2Queue struct {
@@ -69,7 +73,13 @@ type yue2Queue struct {
 	active     *yue2Job
 	stopped    bool
 	workerDone chan struct{}
+	// grace is how long a finished song nobody fetched keeps the
+	// server busy.
+	grace time.Duration
 }
+
+// unfetchedGrace is how long an unfetched song holds the card by default.
+const unfetchedGrace = 10 * time.Minute
 
 func newYuE2Queue(p YuE2Pipeline, model string) *yue2Queue {
 	q := &yue2Queue{
@@ -77,6 +87,7 @@ func newYuE2Queue(p YuE2Pipeline, model string) *yue2Queue {
 		model:      model,
 		jobs:       make(map[string]*yue2Job),
 		workerDone: make(chan struct{}),
+		grace:      unfetchedGrace,
 	}
 	q.cond = sync.NewCond(&q.mu)
 	go q.worker()
@@ -182,6 +193,7 @@ func (q *yue2Queue) runJob(job *yue2Job) {
 	job.resultBody = multipartBody
 	job.mimeType = mimeType
 	job.status = statusDone
+	job.doneAt = time.Now()
 	q.mu.Unlock()
 }
 
@@ -269,6 +281,9 @@ func (q *yue2Queue) getJob(w http.ResponseWriter, r *http.Request) {
 	errMsg := job.err
 	resultBody := job.resultBody
 	mimeType := job.mimeType
+	if hasResult && status == statusDone {
+		job.fetched = true
+	}
 	q.mu.Unlock()
 
 	if !hasResult {
@@ -313,6 +328,60 @@ func (q *yue2Queue) postJob(w http.ResponseWriter, r *http.Request) {
 	q.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": string(status)})
+}
+
+// busyLocked counts the songs still generating and the finished ones
+// nobody fetched within the grace period.
+func (q *yue2Queue) busyLocked() (running, unfetched int) {
+	for _, job := range q.jobs {
+		switch {
+		case job.status == statusRunning:
+			running++
+		case job.status == statusDone && !job.fetched && time.Since(job.doneAt) < q.grace:
+			unfetched++
+		}
+	}
+	return running, unfetched
+}
+
+// busyWhy says what holds the card, or "" when nothing does.
+func (q *yue2Queue) busyWhy() string {
+	q.mu.Lock()
+	running, unfetched := q.busyLocked()
+	q.mu.Unlock()
+	var parts []string
+	if running > 0 {
+		parts = append(parts, plural(running, "song running", "songs running"))
+	}
+	if unfetched > 0 {
+		parts = append(parts, plural(unfetched, "result not fetched", "results not fetched"))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// cancelBusy cancels every song still generating; when none is, it drops
+// the finished results nobody fetched instead.
+func (q *yue2Queue) cancelBusy() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	running, _ := q.busyLocked()
+	for _, job := range q.jobs {
+		switch {
+		case running > 0 && job.status == statusRunning:
+			job.cancel.Store(true)
+			job.status = statusCancelled
+		case running == 0 && job.status == statusDone && !job.fetched:
+			job.fetched = true
+			job.resultBody = nil
+		}
+	}
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
 }
 
 func (q *yue2Queue) health(w http.ResponseWriter, r *http.Request) {

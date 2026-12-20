@@ -155,6 +155,8 @@ func (s *Server) Handler() http.Handler {
 	if s.decider != nil || s.pool != nil {
 		mux.HandleFunc("POST /v1/systemone", s.systemone)
 	}
+	mux.HandleFunc("GET /busy", s.busy)
+	mux.HandleFunc("POST /busy/cancel", s.cancelBusy)
 	if s.yue2 != nil {
 		mux.HandleFunc("POST /synth", s.yue2.synth)
 		mux.HandleFunc("GET /job", s.yue2.getJob)
@@ -163,6 +165,25 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("GET /props", s.yue2.props)
 	}
 	return mux
+}
+
+// busy says whether work outlives the requests in flight: a song still
+// generating, or one finished and not fetched yet. A supervisor that
+// swaps models asks before it stops this server.
+func (s *Server) busy(w http.ResponseWriter, r *http.Request) {
+	why := ""
+	if s.yue2 != nil {
+		why = s.yue2.busyWhy()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"busy": why != "", "why": why})
+}
+
+// cancelBusy gives up whatever busy reports.
+func (s *Server) cancelBusy(w http.ResponseWriter, r *http.Request) {
+	if s.yue2 != nil {
+		s.yue2.cancelBusy()
+	}
+	s.busy(w, r)
 }
 
 // Close stops background workers the server owns.
