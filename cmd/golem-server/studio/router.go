@@ -98,10 +98,12 @@ func NewRouter(root string, c *Catalog, s *Supervisor, hub *Hub, timeout time.Du
 // GGUFs found, scanned again at most every two seconds.
 func (r *Router) Present() []Entry {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if time.Since(r.scanned) < 2*time.Second && r.present != nil {
+		defer r.mu.Unlock()
 		return r.present
 	}
+	r.mu.Unlock()
+	// The scan runs outside the lock: the requests already decided go on.
 	var out []Entry
 	for _, e := range r.cat.Entries {
 		if Scan(r.root, e).Present {
@@ -109,7 +111,9 @@ func (r *Router) Present() []Entry {
 		}
 	}
 	out = append(out, FoundGGUF(r.root, r.cat)...)
+	r.mu.Lock()
 	r.present, r.scanned = out, time.Now()
+	r.mu.Unlock()
 	return out
 }
 

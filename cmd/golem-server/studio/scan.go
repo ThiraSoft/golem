@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/ThiraSoft/golem/engine"
 	"github.com/ThiraSoft/golem/tensors"
@@ -99,12 +101,43 @@ func FoundGGUF(root string, c *Catalog) []Entry {
 	return out
 }
 
-func chatGGUF(path string) bool {
+// readArch reads a GGUF's general.architecture; a test counts the calls.
+var readArch = func(path string) (string, error) {
 	g, err := tensors.OpenGGUF(path)
+	if err != nil {
+		return "", err
+	}
+	defer g.Close()
+	return g.String("general.architecture")
+}
+
+type archKey struct {
+	path  string
+	size  int64
+	mtime time.Time
+}
+
+// archs remembers the architecture of each file as long as it does not
+// change, so that listing the models does not reopen them all.
+var archs = struct {
+	sync.Mutex
+	m map[archKey]string
+}{m: map[archKey]string{}}
+
+func chatGGUF(path string) bool {
+	st, err := os.Stat(path)
 	if err != nil {
 		return false
 	}
-	defer g.Close()
-	arch, err := g.String("general.architecture")
-	return err == nil && engine.Supports(arch)
+	k := archKey{path, st.Size(), st.ModTime()}
+	archs.Lock()
+	arch, ok := archs.m[k]
+	archs.Unlock()
+	if !ok {
+		arch, _ = readArch(path) // "" for a file that is no GGUF
+		archs.Lock()
+		archs.m[k] = arch
+		archs.Unlock()
+	}
+	return engine.Supports(arch)
 }

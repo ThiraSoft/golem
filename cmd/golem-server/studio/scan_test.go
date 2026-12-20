@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ThiraSoft/golem/tensors"
 )
@@ -76,5 +77,37 @@ func TestFoundGGUF(t *testing.T) {
 	}
 	if !Scan(root, f).Present {
 		t.Fatal("a found file is not present")
+	}
+}
+
+// A GGUF's header is read once while the file does not change: listing the
+// models every two seconds must not reopen every file.
+func TestFoundGGUFReadsHeaderOnce(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "gguf"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "gguf", "m.gguf")
+	if err := tensors.WriteGGUF(path, map[string]any{"general.architecture": "qwen3"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	opens := 0
+	old := readArch
+	readArch = func(p string) (string, error) { opens++; return old(p) }
+	defer func() { readArch = old }()
+	for i := 0; i < 3; i++ {
+		if n := len(FoundGGUF(root, &Catalog{})); n != 1 {
+			t.Fatalf("found %d", n)
+		}
+	}
+	if opens != 1 {
+		t.Fatalf("header read %d times", opens)
+	}
+	// A rewritten file is read again.
+	future := time.Now().Add(time.Hour)
+	os.Chtimes(path, future, future)
+	FoundGGUF(root, &Catalog{})
+	if opens != 2 {
+		t.Fatalf("a changed file was not read again (%d)", opens)
 	}
 }
