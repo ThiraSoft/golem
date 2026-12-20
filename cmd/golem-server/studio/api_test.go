@@ -40,7 +40,11 @@ type apiFixture struct {
 
 func newAPIFixture(t *testing.T, downloads bool) *apiFixture {
 	t.Helper()
-	f := newRouterFixture(t, time.Minute)
+	return newAPIFixtureOn(t, downloads, newRouterFixture(t, time.Minute))
+}
+
+func newAPIFixtureOn(t *testing.T, downloads bool, f *routerFixture) *apiFixture {
+	t.Helper()
 	hub := NewHub()
 	d := NewDownloads(f.s.root, f.r.cat, hub, http.DefaultClient, "")
 	t.Cleanup(d.Close)
@@ -186,4 +190,43 @@ func TestVerifyFoundHasNothingToCheck(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), `"checked":0`) {
 		t.Fatalf("checked count missing: %s", rec.Body)
 	}
+}
+
+// The page's cancel reaches the child, and the change that waited goes on.
+func TestBusyCancelRoute(t *testing.T) {
+	a := newAPIFixtureOn(t, true, newRouterFixtureArgs(t, time.Minute, []string{"-fake-busy", "1m"}, nil))
+	srv := httptest.NewServer(a.h)
+	defer srv.Close()
+	defer a.f.r.Stop()
+	call(t, a.f.r, "/v1/chat/completions", `{"model":"a"}`)
+	got := postAsync(srv.URL+"/v1/images/generations", `{"model":"b"}`)
+	waitWaiting(t, a.f.r)
+	if rec := do(t, a.h, "POST", "/studio/api/busy/cancel", ``); rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	select {
+	case resp := <-got:
+		if resp == nil || resp.Header.Get("X-Fake-Entry") != "b" {
+			t.Fatalf("b: %v", resp)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the change still waits after the cancel")
+	}
+}
+
+// A page opened while a change waits learns it from the first events.
+func TestSnapshotTellsBusy(t *testing.T) {
+	f := newRouterFixtureArgs(t, time.Minute, []string{"-fake-busy", "1m"}, nil)
+	srv := httptest.NewServer(f.r)
+	defer srv.Close()
+	defer f.r.Stop()
+	call(t, f.r, "/v1/chat/completions", `{"model":"a"}`)
+	postAsync(srv.URL+"/v1/images/generations", `{"model":"b"}`)
+	waitWaiting(t, f.r)
+	for _, e := range snapshot(f.s, nil, f.r) {
+		if st, ok := e.Data.(BusyState); ok && e.Kind == "busy" && st.Why == "1 song running" {
+			return
+		}
+	}
+	t.Fatal("no busy event in the snapshot")
 }

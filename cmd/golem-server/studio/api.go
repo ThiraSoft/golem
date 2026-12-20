@@ -119,6 +119,13 @@ func Handler(cfg Config, c *Catalog, d *Downloads, s *Supervisor, r *Router, h *
 		r.Stop()
 		writeJSON(w, http.StatusOK, s.State())
 	})
+	mux.HandleFunc("POST /studio/api/busy/cancel", func(w http.ResponseWriter, req *http.Request) {
+		if err := r.CancelBusy(); err != nil {
+			refuse(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, r.Busy())
+	})
 	mux.HandleFunc("GET /studio/api/log", func(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"lines": s.Log()})
 	})
@@ -189,6 +196,18 @@ func sameSite(next http.Handler) http.Handler {
 	})
 }
 
+// snapshot is what a page learns first: the child, the change waiting for
+// it if any, the downloads.
+func snapshot(sup *Supervisor, d *Downloads, r *Router) []Event {
+	events := []Event{{Kind: "child", Data: sup.State()}, {Kind: "busy", Data: r.Busy()}}
+	if d != nil {
+		for _, st := range d.States() {
+			events = append(events, Event{Kind: "download", Data: st})
+		}
+	}
+	return events
+}
+
 // Run serves models on demand from cfg.Root until SIGINT or SIGTERM, and
 // puts the child away before returning.
 func Run(cfg Config) error {
@@ -209,13 +228,7 @@ func Run(cfg Config) error {
 	d := NewDownloads(cfg.Root, c, hub, &http.Client{}, cfg.Token)
 	d.OnDone = func(string) { router.Rescan() }
 	defer d.Close()
-	hub.SetSnapshot(func() []Event {
-		events := []Event{{Kind: "child", Data: sup.State()}}
-		for _, st := range d.States() {
-			events = append(events, Event{Kind: "download", Data: st})
-		}
-		return events
-	})
+	hub.SetSnapshot(func() []Event { return snapshot(sup, d, router) })
 
 	ln, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {
