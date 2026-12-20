@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestModelsRefusesFamilyFlag(t *testing.T) {
 	if err := modelsConflict(map[string]bool{"models": true, "addr": true, "vulkan": true}); err != nil {
@@ -39,5 +42,14 @@ func TestModelsRefusesIgnoredFlag(t *testing.T) {
 		if err := modelsConflict(map[string]bool{"models": true, f: true}); err != nil {
 			t.Errorf("-models with -%s refused: %v", f, err)
 		}
+	}
+}
+
+// With -models coming from GOLEM_MODELS, a refused flag's message says so:
+// the user never typed -models.
+func TestModelsConflictNamesTheVariable(t *testing.T) {
+	err := modelsConflict(map[string]bool{"n": true})
+	if err == nil || !strings.Contains(err.Error(), "GOLEM_MODELS") {
+		t.Fatalf("%v", err)
 	}
 }

@@ -553,16 +553,20 @@ func vulkanLine(m *engine.Model) string {
 // flag (on demand, the request names the model) or one the children do not
 // get, which would otherwise be ignored without a word.
 func modelsConflict(set map[string]bool) error {
+	via := "-models"
+	if !set["models"] {
+		via = "-models (here GOLEM_MODELS)"
+	}
 	for _, f := range []string{"model", "stt", "embed", "mmproj", "assistant", "krea2", "flux3", "laya", "yue2", "wan", "talk"} {
 		if set[f] {
-			return fmt.Errorf("-models serves the models of its directory on demand: drop -%s", f)
+			return fmt.Errorf("%s serves the models of its directory on demand: drop -%s", via, f)
 		}
 	}
 	used := map[string]bool{"models": true, "addr": true, "downloads": true, "switch-timeout": true,
 		"vulkan": true, "context": true, "parallel": true}
 	for f := range set {
 		if !used[f] {
-			return fmt.Errorf("-%s has no effect with -models, which passes on -vulkan, -context and -parallel only", f)
+			return fmt.Errorf("-%s has no effect with %s, which passes on -vulkan, -context and -parallel only", f, via)
 		}
 	}
 	return nil
