@@ -50,6 +50,10 @@ type Server struct {
 	// act is the work in flight /busy reports besides songs: a synthesis, a
 	// live transcription.
 	act activity
+	// live is the live transcription, set with the model; liveTurn lets
+	// one stream at a time.
+	live     streamTranscriber
+	liveTurn chan struct{}
 	// tokens is what a grammar reads the vocabulary through. It is built on
 	// the first request that asks for one and shared by every request after:
 	// a quarter of a million pieces is not something to decode twice, nor to
@@ -68,13 +72,19 @@ func NewServer(pool *Pool, v Vocabulary, name string, tpl chat.Template, default
 func (s *Server) SetVision(v engine.Media) { s.vision = v }
 
 // SetSTT lets this server answer speech-to-text transcriptions.
-func (s *Server) SetSTT(m *stt.Model) { s.stt = m }
+func (s *Server) SetSTT(m *stt.Model) {
+	s.stt = m
+	s.live = liveOnModel(m)
+}
 
 // SetSTTGroup makes those transcriptions share one pass: the streams of the
 // group are stepped together, so the trunk's weights are read once for all of
 // them rather than once each. Without it every request runs on its own, which
 // is right for a server that carries one.
-func (s *Server) SetSTTGroup(g *stt.Group) { s.sttGroup = g }
+func (s *Server) SetSTTGroup(g *stt.Group) {
+	s.sttGroup = g
+	s.live = liveOnGroup(g)
+}
 
 // look runs the tower over every picture the conversation carries, in the
 // order the turns carry them, which is the order the markers appear in the
@@ -141,6 +151,12 @@ func (s *Server) Handler() http.Handler {
 	}
 	if s.stt != nil {
 		mux.HandleFunc("POST /v1/audio/transcriptions", s.transcriptions)
+	}
+	if s.live != nil {
+		if s.liveTurn == nil {
+			s.liveTurn = make(chan struct{}, 1)
+		}
+		mux.HandleFunc("POST /v1/audio/transcriptions/stream", s.transcribeLive)
 	}
 	if s.embed != nil {
 		mux.HandleFunc("POST /v1/embeddings", s.embeddings)
