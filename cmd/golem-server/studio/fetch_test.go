@@ -79,9 +79,14 @@ func TestFetchResumes(t *testing.T) {
 	srv := httptest.NewServer(o)
 	defer srv.Close()
 	root := t.TempDir()
+	f := fileFor(srv.URL, o.body, "f")
 	writeBytes(t, filepath.Join(root, "f.part"), o.body[:1<<20])
-	if err := Fetch(context.Background(), srv.Client(), root, fileFor(srv.URL, o.body, "f"), "", nil); err != nil {
+	writeBytes(t, filepath.Join(root, "f.part.sha256"), []byte(f.SHA256))
+	if err := Fetch(context.Background(), srv.Client(), root, f, "", nil); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "f.part.sha256")); !os.IsNotExist(err) {
+		t.Fatal("hash file left behind")
 	}
 	if o.ranges[0] != "bytes=1048576-" {
 		t.Fatalf("range %q", o.ranges[0])
@@ -240,11 +245,45 @@ func TestFetchCompletePart(t *testing.T) {
 	srv := httptest.NewServer(o)
 	defer srv.Close()
 	root := t.TempDir()
+	f := fileFor(srv.URL, o.body, "f")
 	writeBytes(t, filepath.Join(root, "f.part"), o.body)
-	if err := Fetch(context.Background(), srv.Client(), root, fileFor(srv.URL, o.body, "f"), "", nil); err != nil {
+	writeBytes(t, filepath.Join(root, "f.part.sha256"), []byte(f.SHA256))
+	if err := Fetch(context.Background(), srv.Client(), root, f, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	if o.gets != 0 {
 		t.Fatalf("%d requests for a whole part", o.gets)
+	}
+}
+
+// A part left by another revision of the file (the catalogue's hash has
+// changed since) cannot be its beginning: it is dropped before any request.
+func TestFetchDiscardsPartOfOtherHash(t *testing.T) {
+	o := &origin{body: randomBody(3 << 20)}
+	srv := httptest.NewServer(o)
+	defer srv.Close()
+	root := t.TempDir()
+	writeBytes(t, filepath.Join(root, "f.part"), o.body[:1<<20])
+	writeBytes(t, filepath.Join(root, "f.part.sha256"), []byte(strings.Repeat("1", 64)))
+	if err := Fetch(context.Background(), srv.Client(), root, fileFor(srv.URL, o.body, "f"), "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if o.ranges[0] != "" {
+		t.Fatalf("resumed a part of another revision: %q", o.ranges[0])
+	}
+}
+
+// A part with no hash beside it comes from nobody knows where: dropped.
+func TestFetchDiscardsPartWithoutHash(t *testing.T) {
+	o := &origin{body: randomBody(3 << 20)}
+	srv := httptest.NewServer(o)
+	defer srv.Close()
+	root := t.TempDir()
+	writeBytes(t, filepath.Join(root, "f.part"), o.body[:1<<20])
+	if err := Fetch(context.Background(), srv.Client(), root, fileFor(srv.URL, o.body, "f"), "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if o.ranges[0] != "" {
+		t.Fatalf("resumed an unlabelled part: %q", o.ranges[0])
 	}
 }

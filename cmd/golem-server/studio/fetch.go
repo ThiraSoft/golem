@@ -53,6 +53,15 @@ func Fetch(ctx context.Context, client *http.Client, root string, f File, token 
 		return err
 	}
 
+	// A part is resumed only if the hash it was started for is the one the
+	// catalogue asks for now: a part of another revision is not its start.
+	label := part + ".sha256"
+	if b, err := os.ReadFile(label); err != nil || string(b) != f.SHA256 {
+		os.Remove(part)
+		if err := os.WriteFile(label, []byte(f.SHA256), 0o644); err != nil {
+			return err
+		}
+	}
 	h := sha256.New()
 	have, err := resumePart(part, f.Size, h)
 	if err != nil {
@@ -131,6 +140,7 @@ func Fetch(ctx context.Context, client *http.Client, root string, f File, token 
 	if pw.done != f.Size {
 		if pw.done > f.Size {
 			os.Remove(part)
+			os.Remove(part + ".sha256")
 		}
 		return fmt.Errorf("%s: %d bytes, the catalogue says %d", f.Dest, pw.done, f.Size)
 	}
@@ -142,9 +152,14 @@ func Fetch(ctx context.Context, client *http.Client, root string, f File, token 
 func finish(part, target string, f File, h hash.Hash) error {
 	if sum := hex.EncodeToString(h.Sum(nil)); sum != f.SHA256 {
 		os.Remove(part)
+		os.Remove(part + ".sha256")
 		return fmt.Errorf("%s: SHA-256 %s, the catalogue says %s", f.Dest, sum, f.SHA256)
 	}
-	return os.Rename(part, target)
+	if err := os.Rename(part, target); err != nil {
+		return err
+	}
+	os.Remove(part + ".sha256")
+	return nil
 }
 
 // resumePart hashes what a part already holds and returns its length; a part
