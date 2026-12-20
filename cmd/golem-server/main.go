@@ -76,9 +76,10 @@ func main() {
 		return
 	}
 
-	if *modelsDir != "" {
-		set := map[string]bool{}
-		flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	set := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if dir := modelsRoot(*modelsDir, set); dir != "" {
+		*modelsDir = dir
 		if err := modelsConflict(set); err != nil {
 			fail(err)
 		}
@@ -558,4 +559,18 @@ func modelsConflict(set map[string]bool) error {
 		}
 	}
 	return nil
+}
+
+// modelsRoot is the directory to serve on demand: -models, or GOLEM_MODELS
+// unless a family flag says the server is started on one model.
+func modelsRoot(dir string, set map[string]bool) string {
+	if set["models"] {
+		return dir
+	}
+	for _, f := range []string{"model", "stt", "embed", "krea2", "flux3", "laya", "yue2", "wan", "talk"} {
+		if set[f] {
+			return ""
+		}
+	}
+	return dir
 }

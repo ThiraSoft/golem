@@ -12,3 +12,17 @@ func TestModelsRefusesFamilyFlag(t *testing.T) {
 		}
 	}
 }
+
+// GOLEM_MODELS exported in the shell must not take over a server started
+// on one model: an explicit family flag wins over the variable.
+func TestModelsDirFromEnvYieldsToFamilyFlag(t *testing.T) {
+	if got := modelsRoot("/m", map[string]bool{"model": true}); got != "" {
+		t.Errorf("env with -model: %q", got)
+	}
+	if got := modelsRoot("/m", map[string]bool{"addr": true}); got != "/m" {
+		t.Errorf("env alone: %q", got)
+	}
+	if got := modelsRoot("/m", map[string]bool{"models": true, "krea2": true}); got != "/m" {
+		t.Errorf("-models given: %q (the conflict is reported later)", got)
+	}
+}
