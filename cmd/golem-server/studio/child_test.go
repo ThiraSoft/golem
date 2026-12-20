@@ -365,3 +365,32 @@ func TestLoadAfterCloseRefused(t *testing.T) {
 		t.Fatal("a child was started after Close")
 	}
 }
+
+// Stop while a change is putting the old child away: the new one never
+// starts, and Stop does not wait for it to load.
+func TestStopDuringSwitch(t *testing.T) {
+	s := newFakeSupervisor(t)
+	s.termGrace = time.Second
+	a := fakeEntry(t, "a", "-fake-ignore-term")
+	b := fakeEntry(t, "b", "-fake-delay", "2s")
+	if err := s.Load(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error)
+	go func() { done <- s.Load(context.Background(), b) }()
+	time.Sleep(200 * time.Millisecond) // a is being stopped, b not yet started
+	start := time.Now()
+	s.Stop()
+	if d := time.Since(start); d > 1500*time.Millisecond {
+		t.Fatalf("Stop took %v", d)
+	}
+	if err := <-done; err == nil {
+		t.Fatal("b loaded after Stop")
+	}
+	if pidOf(t, b) != 0 {
+		t.Fatal("b was started after Stop")
+	}
+	if st := s.State(); st.State != "stopped" {
+		t.Fatalf("%+v", st)
+	}
+}

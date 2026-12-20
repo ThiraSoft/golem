@@ -157,11 +157,21 @@ func (s *Supervisor) Load(ctx context.Context, e Entry) error {
 		s.mu.Unlock()
 		return ErrBusy
 	}
-	s.mu.Unlock()
-	s.stopChild()
-
+	// Stop may come while the old child is put away: it cancels this
+	// start before the new child exists.
 	ctx, cancel := context.WithTimeout(ctx, readyDeadline)
-	defer cancel()
+	s.cancelStart = cancel
+	s.mu.Unlock()
+	defer func() {
+		cancel()
+		s.mu.Lock()
+		s.cancelStart = nil
+		s.mu.Unlock()
+	}()
+	s.stopChild()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%s not started: %w", e.ID, err)
+	}
 	argv := append(append([]string(nil), s.argv0...), e.Command(s.root, s.o)...)
 	if len(s.argv0) == 0 {
 		argv = append([]string{s.exe}, argv...)
@@ -180,7 +190,6 @@ func (s *Supervisor) Load(ctx context.Context, e Entry) error {
 	s.mu.Lock()
 	s.log = nil
 	s.stopping = false
-	s.cancelStart = cancel
 	s.setState(ChildState{ID: e.ID, State: "starting"})
 	s.mu.Unlock()
 
@@ -277,7 +286,6 @@ func (s *Supervisor) Load(ctx context.Context, e Entry) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.cancelStart = nil
 	if s.cmd != cmd {
 		return fmt.Errorf("%s stopped while starting", e.ID)
 	}
