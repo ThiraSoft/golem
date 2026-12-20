@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ThiraSoft/golem/cmd/golem-server/studio"
 	"github.com/ThiraSoft/golem/engine"
 	"github.com/ThiraSoft/golem/flux3"
 	"github.com/ThiraSoft/golem/internal/version"
@@ -61,6 +62,9 @@ func main() {
 	krea2Keep := flag.Bool("krea2-keep", false, "keep Krea 2's twelve-gigabyte DiT on the card between pictures")
 	flux3Keep := flag.Bool("flux3-keep", false, "keep FLUX 3's DiT on the card between pictures")
 	showVersion := flag.Bool("version", false, "print the version and exit")
+	modelsDir := flag.String("models", os.Getenv("GOLEM_MODELS"), "serve every model of this directory on demand: a request names its model, the server changes model when it must, and the studio page is at / (or GOLEM_MODELS)")
+	downloads := flag.Bool("downloads", false, "with -models, allow downloading models from the page even when not listening on the loopback")
+	switchTimeout := flag.Duration("switch-timeout", 10*time.Minute, "with -models, how long a request waits for its model to be loaded")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: %s [options]\n", filepath.Base(os.Args[0]))
 		flag.PrintDefaults()
@@ -72,8 +76,29 @@ func main() {
 		return
 	}
 
+	if *modelsDir != "" {
+		set := map[string]bool{}
+		flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
+		if err := modelsConflict(set); err != nil {
+			fail(err)
+		}
+		o := studio.Overrides{NoVulkan: set["vulkan"] && !*vulkan}
+		if set["context"] {
+			o.Context = *context
+		}
+		if set["parallel"] {
+			o.Parallel = *parallel
+		}
+		if err := studio.Run(studio.Config{
+			Addr: *addr, Root: *modelsDir, Downloads: studio.DownloadsAllowed(*addr, *downloads),
+			Overrides: o, Token: os.Getenv("HF_TOKEN"), SwitchTimeout: *switchTimeout,
+		}); err != nil {
+			fail(err)
+		}
+		return
+	}
 	if *model == "" && *sttDir == "" && *embedPath == "" && *krea2Dir == "" && *flux3Dir == "" && *layaDir == "" && *yue2Dir == "" && *wanDir == "" && *talkDir == "" {
-		fail(fmt.Errorf("no model: pass -model, -stt, -embed, -krea2, -flux3, -laya, -yue2, -wan or -talk, or set GOLEM_MODEL, GOLEM_STT, GOLEM_EMBED, GOLEM_KREA2, GOLEM_FLUX3, GOLEM_LAYA, GOLEM_YUE2, GOLEM_WAN or GOLEM_TALK"))
+		fail(fmt.Errorf("no model: pass -models to serve a directory of models on demand, or one of -model, -stt, -embed, -krea2, -flux3, -laya, -yue2, -wan or -talk, or set GOLEM_MODELS, GOLEM_MODEL, GOLEM_STT, GOLEM_EMBED, GOLEM_KREA2, GOLEM_FLUX3, GOLEM_LAYA, GOLEM_YUE2, GOLEM_WAN or GOLEM_TALK"))
 	}
 	if (*wanDir != "" || *talkDir != "") && (*model != "" || *krea2Dir != "" || *flux3Dir != "" || *yue2Dir != "") {
 		fail(fmt.Errorf("cannot combine -wan or -talk with -model, -krea2, -flux3 or -yue2 on the card"))
@@ -521,4 +546,16 @@ func vulkanLine(m *engine.Model) string {
 		return "head on vulkan"
 	}
 	return "all on cpu"
+}
+
+// modelsConflict refuses a family flag given with -models: on demand, the
+// request names the model. Families set by environment only are ignored
+// there, and kept from the children.
+func modelsConflict(set map[string]bool) error {
+	for _, f := range []string{"model", "stt", "embed", "mmproj", "assistant", "krea2", "flux3", "laya", "yue2", "wan", "talk"} {
+		if set[f] {
+			return fmt.Errorf("-models serves the models of its directory on demand: drop -%s", f)
+		}
+	}
+	return nil
 }

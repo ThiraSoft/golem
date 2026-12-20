@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"regexp"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -163,6 +165,7 @@ func (s *Supervisor) Load(ctx context.Context, e Entry) error {
 	argv = append(argv, "-addr", "127.0.0.1:0")
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.SysProcAttr = childAttr()
+	cmd.Env = childEnv(os.Environ())
 	out, err := cmd.StderrPipe()
 	if err != nil {
 		return err
@@ -317,4 +320,23 @@ func (s *Supervisor) stopChild() {
 	s.mu.Lock()
 	s.setState(ChildState{State: "stopped"})
 	s.mu.Unlock()
+}
+
+// familyEnv are the variables golem-server reads a family from. A child
+// gets its family from its flags only.
+var familyEnv = []string{"GOLEM_MODEL", "GOLEM_STT", "GOLEM_EMBED", "GOLEM_MMPROJ", "GOLEM_ASSISTANT",
+	"GOLEM_KREA2", "GOLEM_FLUX3", "GOLEM_LAYA", "GOLEM_YUE2", "GOLEM_WAN", "GOLEM_TALK", "GOLEM_MODELS"}
+
+func childEnv(env []string) []string {
+	out := env[:0:0]
+	for _, kv := range env {
+		drop := false
+		for _, k := range familyEnv {
+			drop = drop || strings.HasPrefix(kv, k+"=")
+		}
+		if !drop {
+			out = append(out, kv)
+		}
+	}
+	return out
 }

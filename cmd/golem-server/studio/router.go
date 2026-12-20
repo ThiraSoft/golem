@@ -358,3 +358,13 @@ func (r *Router) Models(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
 }
+
+// Warm loads e ahead of any request, the way a request for it would.
+func (r *Router) Warm(ctx context.Context, e Entry) (status int, err error) {
+	_, release, status, err := r.ensure(ctx, e)
+	if err != nil {
+		return status, err
+	}
+	release()
+	return http.StatusOK, nil
+}

@@ -41,6 +41,8 @@ type Downloads struct {
 	token  string
 
 	freeSpace func(string) (uint64, error)
+	// OnDone is told of each entry whose files all arrived.
+	OnDone func(id string)
 
 	mu      sync.Mutex
 	states  map[string]*DownloadState
@@ -197,6 +199,9 @@ func (d *Downloads) work() {
 		}
 		cancel()
 		d.publish(st)
+		if err == nil && d.OnDone != nil {
+			d.OnDone(id)
+		}
 		if err == nil && d.hub != nil {
 			d.hub.Publish(Event{Kind: "catalog", Data: id})
 		}

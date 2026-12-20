@@ -1,0 +1,131 @@
+package studio
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ThiraSoft/golem/tensors"
+)
+
+func TestDownloadsAllowed(t *testing.T) {
+	for addr, want := range map[string]bool{
+		"127.0.0.1:8080":  true,
+		"127.1.2.3:80":    true,
+		"[::1]:80":        true,
+		"localhost:1":     true,
+		"0.0.0.0:8080":    false,
+		":8080":           false,
+		"100.64.1.2:9000": false,
+	} {
+		if got := DownloadsAllowed(addr, false); got != want {
+			t.Errorf("%s: %v", addr, got)
+		}
+	}
+	if !DownloadsAllowed("0.0.0.0:1", true) {
+		t.Error("forced refused")
+	}
+}
+
+type apiFixture struct {
+	h    http.Handler
+	root string
+	f    *routerFixture
+}
+
+func newAPIFixture(t *testing.T, downloads bool) *apiFixture {
+	t.Helper()
+	f := newRouterFixture(t, time.Minute)
+	hub := NewHub()
+	d := NewDownloads(f.s.root, f.r.cat, hub, http.DefaultClient, "")
+	t.Cleanup(d.Close)
+	cfg := Config{Addr: "127.0.0.1:0", Root: f.s.root, Downloads: downloads}
+	return &apiFixture{h: Handler(cfg, f.r.cat, d, f.s, f.r, hub), root: f.s.root, f: f}
+}
+
+func do(t *testing.T, h http.Handler, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+	return rec
+}
+
+func TestDownloadRoute403WhenNotAllowed(t *testing.T) {
+	a := newAPIFixture(t, false)
+	if rec := do(t, a.h, "POST", "/studio/api/download", `{"id":"c"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestLoadRoute(t *testing.T) {
+	a := newAPIFixture(t, true)
+	if rec := do(t, a.h, "POST", "/studio/api/load", `{"id":"nope"}`); rec.Code != http.StatusNotFound {
+		t.Errorf("unknown: %d", rec.Code)
+	}
+	if rec := do(t, a.h, "POST", "/studio/api/load", `{"id":"c"}`); rec.Code != http.StatusFailedDependency {
+		t.Errorf("absent: %d", rec.Code)
+	}
+	rec := do(t, a.h, "POST", "/studio/api/load", `{"id":"a"}`)
+	var st ChildState
+	if json.Unmarshal(rec.Body.Bytes(), &st); rec.Code != http.StatusOK || st.ID != "a" || st.State != "ready" {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if rec := do(t, a.h, "POST", "/studio/api/stop", ``); rec.Code != http.StatusOK || a.f.s.State().State != "stopped" {
+		t.Fatalf("stop: %d %+v", rec.Code, a.f.s.State())
+	}
+}
+
+func TestCatalogRouteListsFound(t *testing.T) {
+	a := newAPIFixture(t, true)
+	if err := os.MkdirAll(filepath.Join(a.root, "gguf"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := tensors.WriteGGUF(filepath.Join(a.root, "gguf", "stray.gguf"), map[string]any{"general.architecture": "gemma4"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	rec := do(t, a.h, "GET", "/studio/api/catalog", "")
+	var got struct {
+		Entries []struct {
+			ID     string `json:"id"`
+			Status Status `json:"status"`
+		} `json:"entries"`
+		DownloadsAllowed bool   `json:"downloads_allowed"`
+		Root             string `json:"root"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{}
+	for _, e := range got.Entries {
+		ids = append(ids, e.ID)
+	}
+	if strings.Join(ids, ",") != "a,b,c,found:stray.gguf" || !got.DownloadsAllowed || got.Root != a.root {
+		t.Fatalf("%s", rec.Body)
+	}
+	if !got.Entries[0].Status.Present || got.Entries[2].Status.Present {
+		t.Fatalf("statuses %s", rec.Body)
+	}
+}
+
+func TestStaticServed(t *testing.T) {
+	a := newAPIFixture(t, true)
+	rec := do(t, a.h, "GET", "/", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "<title>golem studio</title>") {
+		t.Fatalf("%d", rec.Code)
+	}
+}
+
+func TestModelRoutesGoThroughRouter(t *testing.T) {
+	a := newAPIFixture(t, true)
+	if rec := do(t, a.h, "POST", "/v1/chat/completions", `{"model":"a"}`); rec.Header().Get("X-Fake-Entry") != "a" {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if rec := do(t, a.h, "GET", "/v1/models", ""); !strings.Contains(rec.Body.String(), `"loaded":true`) {
+		t.Fatalf("%s", rec.Body)
+	}
+}

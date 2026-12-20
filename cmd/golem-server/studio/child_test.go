@@ -332,3 +332,15 @@ func TestShutdownKillsChild(t *testing.T) {
 		t.Fatal("child alive after Stop")
 	}
 }
+
+// A child of the on-demand server must not pick up a family from the
+// environment the parent ignores: GOLEM_MODEL with -krea2 would refuse.
+func TestChildEnvWithoutFamilies(t *testing.T) {
+	t.Setenv("GOLEM_MODEL", "/some/model.gguf")
+	t.Setenv("GOLEM_KEEP_ME", "1")
+	env := childEnv(os.Environ())
+	joined := strings.Join(env, "\n")
+	if strings.Contains(joined, "GOLEM_MODEL=") || !strings.Contains(joined, "GOLEM_KEEP_ME=1") {
+		t.Fatalf("%v", env)
+	}
+}
