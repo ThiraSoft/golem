@@ -129,15 +129,10 @@ const ICONS = {
   json: "M9 4c-2 0-3 1-3 3v2c0 1.5-1 3-2 3 1 0 2 1.5 2 3v2c0 2 1 3 3 3M15 4c2 0 3 1 3 3v2c0 1.5 1 3 2 3-1 0-2 1.5-2 3v2c0 2-1 3-3 3",
 };
 export function icon(name, cls = "icon") {
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("class", cls);
-  svg.setAttribute("aria-hidden", "true");
-  const path = document.createElementNS(ns, "path");
-  path.setAttribute("d", ICONS[name]);
-  svg.append(path);
-  return svg;
+  // Parsed as HTML, an <svg> lands in the SVG namespace by itself.
+  const t = document.createElement("template");
+  t.innerHTML = `<svg viewBox="0 0 24 24" class="${cls}" aria-hidden="true"><path d="${ICONS[name]}"/></svg>`;
+  return t.content.firstChild;
 }
 
 // The families whose model card lists other families' entries too: a
