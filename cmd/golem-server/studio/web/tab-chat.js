@@ -1,0 +1,83 @@
+import { registerTab, withModel, chosenModel, api, sse, downloadBlob, el } from "./studio.js";
+
+const messages = [];
+let busy = false;
+
+function mount(work) {
+  const log = el("div", { class: "chat" });
+  const text = el("textarea", { id: "chat-text", rows: 3, placeholder: "Ask something. Enter sends, Shift+Enter starts a new line." });
+  const picture = el("input", { type: "file", accept: "image/*", id: "chat-picture" });
+  const pictureRow = el("div", {}, el("label", { for: "chat-picture" }, "A picture to look at"), picture);
+  const send = el("button", { class: "act" }, "Send");
+  const figures = el("p", { class: "empty" });
+  const actions = el("div", { class: "row" },
+    el("button", { class: "quiet", onclick: saveMarkdown }, "Download as Markdown"),
+    el("button", { class: "quiet", onclick: () => { messages.length = 0; draw(); figures.textContent = ""; } }, "Clear"));
+
+  const sees = () => { const e = chosenModel("chat"); return e && e.args.includes("-mmproj"); };
+  const draw = () => {
+    log.replaceChildren(...messages.map((m) => el("div", { class: `msg ${m.role}` },
+      m.reasoning ? el("details", {}, el("summary", {}, "Reasoning"), el("p", {}, m.reasoning)) : null,
+      m.image ? el("img", { src: m.image, alt: "The picture sent" }) : null,
+      el("p", {}, m.text || (m.role === "assistant" && busy ? "…" : "")))));
+    pictureRow.hidden = !sees();
+    log.scrollTop = log.scrollHeight;
+  };
+
+  async function go() {
+    const prompt = text.value.trim();
+    if (!prompt || busy || !chosenModel("chat")) return;
+    const file = sees() && picture.files[0];
+    const image = file ? await new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(file); }) : null;
+    messages.push({ role: "user", text: prompt, image });
+    const answer = { role: "assistant", text: "", reasoning: "" };
+    messages.push(answer);
+    text.value = ""; picture.value = "";
+    busy = true; send.disabled = true; draw();
+    const body = withModel("chat", {
+      stream: true, stream_options: { include_usage: true },
+      messages: messages.slice(0, -1).map((m) => ({
+        role: m.role,
+        content: m.image ? [{ type: "text", text: m.text }, { type: "image_url", image_url: { url: m.image } }] : m.text,
+      })),
+    });
+    const start = performance.now();
+    let first = 0, tokens = 0;
+    try {
+      const resp = await api("/v1/chat/completions", { body });
+      for await (const { data } of sse(resp)) {
+        if (data === "[DONE]") break;
+        const chunk = JSON.parse(data);
+        if (chunk.usage) tokens = chunk.usage.completion_tokens;
+        const d = chunk.choices && chunk.choices[0] && chunk.choices[0].delta;
+        if (!d) continue;
+        if ((d.content || d.reasoning_content) && !first) first = performance.now();
+        answer.text += d.content || "";
+        answer.reasoning += d.reasoning_content || "";
+        draw();
+      }
+      const end = performance.now();
+      const rate = tokens > 1 && end > first ? (tokens - 1) / ((end - first) / 1000) : 0;
+      figures.replaceChildren(
+        el("span", { class: "figure" }, rate ? `${rate.toFixed(1)} tokens a second` : `${tokens} tokens`),
+        ` First token after ${((first - start) / 1000).toFixed(2)} s, model loading and prompt included; measured by this page.`);
+    } catch (err) {
+      answer.text = "";
+      figures.replaceChildren(el("span", { class: "error" }, err.message));
+    }
+    busy = false; send.disabled = false; draw();
+  }
+
+  send.addEventListener("click", go);
+  text.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); go(); } });
+  work.append(log, el("div", { class: "row" }, el("div", { class: "wide" }, text)), pictureRow,
+    el("div", { class: "row" }, send), figures, actions);
+  draw();
+}
+
+function saveMarkdown() {
+  const md = messages.map((m) => `**${m.role === "user" ? "You" : "golem"}**\n\n${m.text}\n`).join("\n");
+  downloadBlob(new Blob([md], { type: "text/markdown" }), "conversation.md");
+}
+
+registerTab({ id: "chat", family: "chat", mount });

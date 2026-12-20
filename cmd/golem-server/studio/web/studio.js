@@ -233,3 +233,28 @@ function listen() {
 $("stop").addEventListener("click", () => api("/studio/api/stop", { body: {} }));
 listen();
 loadCatalog().catch((err) => { $("shelf").replaceChildren(el("p", { class: "error" }, `The server did not answer: ${err.message}`)); });
+
+// sse reads a streamed answer as server-sent events: {event, data}.
+export async function* sse(resp) {
+  const reader = resp.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let cut;
+    while ((cut = buf.indexOf("\n\n")) >= 0) {
+      const block = buf.slice(0, cut);
+      buf = buf.slice(cut + 2);
+      let event = "message", data = "";
+      for (const line of block.split("\n")) {
+        if (line.startsWith("event:")) event = line.slice(6).trim();
+        else if (line.startsWith("data:")) data += line.slice(5).trim();
+      }
+      if (data) yield { event, data };
+    }
+  }
+}
+
+export { el };

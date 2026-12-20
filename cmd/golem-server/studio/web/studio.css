@@ -115,3 +115,20 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
   .model .acts { grid-column: 2; justify-content: flex-start; }
   .model .note, .model progress { grid-column: 2; }
 }
+
+/* Chat. */
+.chat { display: flex; flex-direction: column; gap: .75rem; max-height: 60vh; overflow-y: auto; }
+.msg { max-width: 48rem; }
+.msg p { margin: 0; white-space: pre-wrap; }
+.msg.user { align-self: flex-end; background: var(--stone); border-radius: var(--radius); padding: .5rem .8rem; }
+.msg.assistant { color: #fff; }
+.msg img { max-width: 14rem; border-radius: 6px; display: block; margin-bottom: .4rem; }
+.msg details { color: var(--dim); font-size: .9rem; margin-bottom: .3rem; }
+
+/* Pictures. */
+.work > progress { width: 100%; height: 4px; appearance: none; border: 0; background: var(--stone); }
+.work > progress::-webkit-progress-value { background: var(--seam); }
+.work > progress::-moz-progress-bar { background: var(--seam); }
+.picture { display: grid; grid-template-columns: minmax(0, 32rem) minmax(0, 1fr); gap: 1.5rem; align-items: start; margin-top: 1rem; }
+.picture img { width: 100%; border-radius: var(--radius); }
+@media (max-width: 720px) { .picture { grid-template-columns: 1fr; } }
