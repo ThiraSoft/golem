@@ -3,7 +3,27 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>golem studio</title>
+<link rel="icon" href="/static/mark.svg">
+<link rel="stylesheet" href="/static/studio.css">
 </head>
-<body></body>
+<body>
+<header class="top">
+  <a class="brand" href="/"><img src="/static/mark.svg" alt="" width="28" height="28"><span>golem</span></a>
+  <p class="card" id="card" aria-live="polite">The card is free.</p>
+  <button class="quiet" id="stop" hidden>Free the card</button>
+</header>
+<div class="seam" id="seam" aria-hidden="true"></div>
+<div class="frame">
+  <nav class="families" id="families" aria-label="Model families"></nav>
+  <main id="main">
+    <section class="shelf" id="shelf" aria-label="Models"></section>
+    <section class="work" id="work"></section>
+  </main>
+</div>
+<dialog id="log"><form method="dialog"><pre id="log-lines"></pre><button>Close</button></form></dialog>
+<script type="module" src="/static/studio.js"></script>
+<script type="module" src="/static/tabs.js"></script>
+</body>
 </html>

@@ -1,0 +1,117 @@
+:root {
+  --ink: #11151b;
+  --stone: #2d3440;
+  --slate: #4a5568;
+  --mist: #c8d2de;
+  --dim: #8995a5;
+  --seam: #7fe3d4;
+  --seam-deep: #3aa8c9;
+  --warn: #f0b36a;
+  --bad: #f08a8a;
+  --radius: 10px;
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--mist);
+  background: var(--ink);
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; }
+button, input, select, textarea { font: inherit; color: inherit; }
+a { color: var(--seam); }
+:focus-visible { outline: 2px solid var(--seam); outline-offset: 2px; }
+
+/* The header: the brand, what holds the card. */
+.top {
+  display: flex; align-items: center; gap: 1rem;
+  padding: .75rem 1.25rem;
+}
+.brand {
+  display: flex; align-items: center; gap: .5rem;
+  color: #fff; text-decoration: none; font-weight: 650; font-size: 1.15rem;
+}
+.card { margin: 0 0 0 auto; color: var(--dim); text-align: right; }
+.card strong { color: var(--mist); font-weight: 600; }
+
+/* The seam: lit while a model holds the card, pulsing while one loads. */
+.seam { height: 3px; background: var(--stone); }
+.seam.on { background: linear-gradient(90deg, var(--seam), var(--seam-deep)); }
+.seam.loading {
+  background: linear-gradient(90deg, transparent, var(--seam), var(--seam-deep), transparent) 0 0 / 40% 100% no-repeat, var(--stone);
+  animation: travel 1.4s ease-in-out infinite;
+}
+.seam.failed { background: var(--bad); }
+@keyframes travel { from { background-position: -40% 0; } to { background-position: 140% 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .seam.loading { animation: none; background: var(--seam-deep); }
+}
+
+.frame { display: grid; grid-template-columns: 12rem minmax(0, 1fr); min-height: calc(100vh - 4rem); }
+
+/* The families, a rail. */
+.families { display: flex; flex-direction: column; padding: 1rem .5rem; gap: 2px; border-right: 1px solid var(--stone); }
+.families button {
+  text-align: left; background: none; border: 0; border-radius: 6px;
+  padding: .45rem .75rem; color: var(--dim); cursor: pointer;
+}
+.families button:hover { color: var(--mist); }
+.families button[aria-current="page"] { color: #fff; background: var(--stone); }
+.families button .live { color: var(--seam); margin-left: .35rem; }
+
+main { padding: 1.25rem clamp(1rem, 3vw, 2.5rem) 3rem; max-width: 70rem; }
+
+/* The shelf: the models of a family. */
+.shelf { display: grid; gap: 0; margin-bottom: 2rem; border-top: 1px solid var(--stone); }
+.model {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: .25rem 1rem; align-items: center;
+  padding: .7rem .25rem; border-bottom: 1px solid var(--stone);
+}
+.model input[type=radio] { accent-color: var(--seam); width: 1.05rem; height: 1.05rem; }
+.model .name { font-weight: 600; color: #fff; }
+.model .about { color: var(--dim); font-size: .9rem; }
+.model .about a { color: var(--dim); }
+.model .acts { display: flex; gap: .5rem; align-items: center; justify-content: flex-end; flex-wrap: wrap; }
+.model .note { grid-column: 2 / 4; font-size: .9rem; color: var(--dim); overflow-wrap: anywhere; }
+.model .note.bad { color: var(--bad); }
+.model .note code { color: var(--mist); }
+.model progress { grid-column: 2 / 4; width: 100%; height: 4px; appearance: none; border: 0; background: var(--stone); border-radius: 2px; }
+.model progress::-webkit-progress-bar { background: var(--stone); }
+.model progress::-webkit-progress-value { background: var(--seam); }
+.model progress::-moz-progress-bar { background: var(--seam); }
+.present { color: var(--seam); font-size: .9rem; }
+
+button.act, button.quiet {
+  border-radius: 6px; padding: .35rem .8rem; cursor: pointer; white-space: nowrap;
+}
+button.act { background: var(--seam); color: var(--ink); border: 0; font-weight: 600; }
+button.act:hover { background: #a3efe3; }
+button.act:disabled { background: var(--slate); color: var(--dim); cursor: default; }
+button.quiet { background: none; border: 1px solid var(--slate); color: var(--mist); }
+button.quiet:hover { border-color: var(--mist); }
+
+/* The work area a tab fills. */
+.work label { display: block; color: var(--dim); font-size: .9rem; margin-bottom: .25rem; }
+.work textarea, .work input, .work select {
+  background: var(--stone); border: 1px solid var(--slate); border-radius: 6px; padding: .5rem .65rem; width: 100%;
+}
+.work textarea { resize: vertical; min-height: 4.5rem; }
+.row { display: flex; flex-wrap: wrap; gap: .75rem 1rem; align-items: end; margin: .75rem 0; }
+.row > div { flex: 1 1 8rem; }
+.row > .wide { flex: 3 1 16rem; }
+.figure { font-variant-numeric: tabular-nums; color: var(--seam); font-size: 1.6rem; font-weight: 650; line-height: 1.1; }
+.figure small { display: block; color: var(--dim); font-size: .85rem; font-weight: 400; }
+.error { color: var(--bad); }
+.empty { color: var(--dim); }
+
+dialog { background: var(--ink); color: var(--mist); border: 1px solid var(--slate); border-radius: var(--radius); max-width: min(60rem, 92vw); }
+dialog pre { white-space: pre-wrap; max-height: 60vh; overflow: auto; font-size: .85rem; }
+dialog::backdrop { background: rgb(0 0 0 / .6); }
+
+@media (max-width: 720px) {
+  .frame { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+  .families { flex-direction: row; align-items: center; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--stone); padding: .5rem; }
+  .families button { white-space: nowrap; }
+  .card { font-size: .85rem; }
+  .model { grid-template-columns: auto minmax(0, 1fr); }
+  .model .acts { grid-column: 2; justify-content: flex-start; }
+  .model .note, .model progress { grid-column: 2; }
+}

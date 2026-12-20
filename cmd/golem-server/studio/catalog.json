@@ -106,7 +106,7 @@
    "family": "image",
    "name": "Krea 2 Turbo",
    "card_gb": 14,
-   "notes": "about 9 s a picture at 768 x 1024 on an RX 9070 XT",
+   "notes": "About 9 s a picture at 768 x 1024 on an RX 9070 XT",
    "licence": {
     "name": "Krea 2 Community License",
     "url": "https://huggingface.co/krea/Krea-2-Turbo/blob/main/LICENSE.pdf",
@@ -161,7 +161,7 @@
    "family": "image",
    "name": "FLUX 3 Image Klein",
    "card_gb": 14,
-   "notes": "about 8 s a picture at 1024 x 1024, 16 steps, on an RX 9070 XT",
+   "notes": "About 8 s a picture at 1024 x 1024, 16 steps, on an RX 9070 XT",
    "licence": {
     "name": "FLUX Kommunity License",
     "url": "https://huggingface.co/black-forest-labs/flux-3-image-klein-comfy",
@@ -216,7 +216,7 @@
    "family": "video",
    "name": "Wan 2.2 image to video, 14B, four steps",
    "card_gb": 15,
-   "notes": "a five-second video in about 131 s at 832 x 480 on an RX 9070 XT",
+   "notes": "A five-second video in about 131 s at 832 x 480 on an RX 9070 XT",
    "licence": {
     "name": "Apache 2.0",
     "url": "https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
@@ -352,7 +352,7 @@
    "family": "listen",
    "name": "Kyutai STT 1B, English and French",
    "card_gb": 3,
-   "notes": "twice real time on eight processor cores",
+   "notes": "Twice real time on eight processor cores",
    "licence": {
     "name": "CC BY 4.0",
     "url": "https://huggingface.co/kyutai/stt-1b-en_fr",
