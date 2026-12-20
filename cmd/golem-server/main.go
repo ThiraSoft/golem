@@ -92,7 +92,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "serving the models in %s (the default; -models or GOLEM_MODELS to choose another)\n", dir)
 		}
 		*modelsDir = dir
-		if err := modelsConflict(set); err != nil {
+		if err := modelsConflict(set, isDefault); err != nil {
 			fail(err)
 		}
 		o := studio.Overrides{NoVulkan: set["vulkan"] && !*vulkan}
@@ -109,6 +109,10 @@ func main() {
 			fail(err)
 		}
 		return
+	}
+	if !anyFamily {
+		// No home and no XDG_DATA_HOME: no default directory to serve.
+		fail(fmt.Errorf("no model: pass -models to serve a directory of models on demand, or one of -model, -stt, -tts, -embed, -krea2, -flux3, -laya, -yue2, -wan or -talk, or set GOLEM_MODELS or XDG_DATA_HOME"))
 	}
 	ttsSource, ttsOptions = *ttsDir, speech.Options{Language: *ttsLanguage, Voice: *ttsVoice, Vulkan: *vulkan}
 	if (*wanDir != "" || *talkDir != "") && (*model != "" || *krea2Dir != "" || *flux3Dir != "" || *yue2Dir != "") {
@@ -602,9 +606,12 @@ func vulkanLine(m *engine.Model) string {
 // modelsConflict refuses, with -models, a flag it would not use: a family
 // flag (on demand, the request names the model) or one the children do not
 // get, which would otherwise be ignored without a word.
-func modelsConflict(set map[string]bool) error {
+func modelsConflict(set map[string]bool, isDefault bool) error {
 	via := "-models"
-	if !set["models"] {
+	switch {
+	case isDefault:
+		via = "the default models directory, served when no model is given,"
+	case !set["models"]:
 		via = "-models (here GOLEM_MODELS)"
 	}
 	for _, f := range []string{"model", "stt", "tts", "embed", "mmproj", "assistant", "krea2", "flux3", "laya", "yue2", "wan", "talk"} {
@@ -629,6 +636,9 @@ func defaultModelsRoot(getenv func(string) string, home string) string {
 	if d := getenv("XDG_DATA_HOME"); filepath.IsAbs(d) {
 		return filepath.Join(d, "golem", "models")
 	}
+	if home == "" {
+		return "" // not a directory relative to wherever the server started
+	}
 	return filepath.Join(home, ".local", "share", "golem", "models")
 }
 
@@ -641,7 +651,10 @@ func pickModelsRoot(dir string, set map[string]bool, anyFamily bool, getenv func
 	if anyFamily {
 		return "", false
 	}
-	return defaultModelsRoot(getenv, home), true
+	if d := defaultModelsRoot(getenv, home); d != "" {
+		return d, true
+	}
+	return "", false
 }
 
 // modelsRoot is the directory to serve on demand: -models, or GOLEM_MODELS

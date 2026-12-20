@@ -6,11 +6,11 @@ import (
 )
 
 func TestModelsRefusesFamilyFlag(t *testing.T) {
-	if err := modelsConflict(map[string]bool{"models": true, "addr": true, "vulkan": true}); err != nil {
+	if err := modelsConflict(map[string]bool{"models": true, "addr": true, "vulkan": true}, false); err != nil {
 		t.Fatal(err)
 	}
 	for _, f := range []string{"model", "stt", "embed", "krea2", "flux3", "laya", "yue2", "wan", "talk", "mmproj", "tts"} {
-		if err := modelsConflict(map[string]bool{"models": true, f: true}); err == nil {
+		if err := modelsConflict(map[string]bool{"models": true, f: true}, false); err == nil {
 			t.Errorf("-models with -%s accepted", f)
 		}
 	}
@@ -37,12 +37,12 @@ func TestModelsDirFromEnvYieldsToFamilyFlag(t *testing.T) {
 // -krea2-keep or -n given in good faith would otherwise do nothing.
 func TestModelsRefusesIgnoredFlag(t *testing.T) {
 	for _, f := range []string{"krea2-keep", "flux3-keep", "n", "stt-parallel", "cache-ttl"} {
-		if err := modelsConflict(map[string]bool{"models": true, f: true}); err == nil {
+		if err := modelsConflict(map[string]bool{"models": true, f: true}, false); err == nil {
 			t.Errorf("-models with -%s accepted", f)
 		}
 	}
 	for _, f := range []string{"addr", "downloads", "switch-timeout", "vulkan", "context", "parallel"} {
-		if err := modelsConflict(map[string]bool{"models": true, f: true}); err != nil {
+		if err := modelsConflict(map[string]bool{"models": true, f: true}, false); err != nil {
 			t.Errorf("-models with -%s refused: %v", f, err)
 		}
 	}
@@ -51,7 +51,7 @@ func TestModelsRefusesIgnoredFlag(t *testing.T) {
 // With -models coming from GOLEM_MODELS, a refused flag's message says so:
 // the user never typed -models.
 func TestModelsConflictNamesTheVariable(t *testing.T) {
-	err := modelsConflict(map[string]bool{"n": true})
+	err := modelsConflict(map[string]bool{"n": true}, false)
 	if err == nil || !strings.Contains(err.Error(), "GOLEM_MODELS") {
 		t.Fatalf("%v", err)
 	}
@@ -94,5 +94,26 @@ func TestPickExplicitModelsWins(t *testing.T) {
 	}
 	if root, def := pickModelsRoot("/env", map[string]bool{}, false, none, "/home/u"); root != "/env" || def {
 		t.Fatalf("GOLEM_MODELS: got %q, default %v", root, def)
+	}
+}
+
+// Serving the default directory, a refused flag's message says so rather
+// than naming a -models or a GOLEM_MODELS nobody gave.
+func TestModelsConflictNamesTheDefault(t *testing.T) {
+	err := modelsConflict(map[string]bool{"n": true}, true)
+	if err == nil || !strings.Contains(err.Error(), "default") || strings.Contains(err.Error(), "GOLEM_MODELS") {
+		t.Fatalf("err %v", err)
+	}
+}
+
+// Without a home and without XDG_DATA_HOME there is no default: not a
+// directory relative to wherever the server was started.
+func TestDefaultModelsRootNoHome(t *testing.T) {
+	none := func(string) string { return "" }
+	if got := defaultModelsRoot(none, ""); got != "" {
+		t.Fatalf("got %q", got)
+	}
+	if root, def := pickModelsRoot("", map[string]bool{}, false, none, ""); root != "" || def {
+		t.Fatalf("got %q, default %v", root, def)
 	}
 }
