@@ -78,7 +78,8 @@ served too, as `found:<file name>`.
 At `/` the studio, a page, lists the models by family, downloads the missing
 ones (resumed after a cut, checked against the catalogue's hash), and tries
 chat, pictures, speech (a shipped voice or a clip, played as it streams) and
-live transcription from the microphone. A browser cannot stream a request
+transcription, live from the microphone or from a file sent as fast as the
+model takes it, which is how the tab measures its speed. A browser cannot stream a request
 body over HTTP/1.1, so the page feeds the live route through
 `/studio/api/listen`: it opens a session, posts the microphone every 200 ms,
 and reads the words as server-sent events; a session no audio reaches for ten
