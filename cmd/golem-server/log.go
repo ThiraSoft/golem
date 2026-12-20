@@ -42,6 +42,11 @@ func (r *recorder) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// Unwrap lets http.ResponseController reach the connection's writer: a live
+// transcription turns on full duplex through it, and without it the first
+// line written ends the reading of the body.
+func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
 // Flush passes the flush through, which server-sent events depend on.
 func (r *recorder) Flush() {
 	if f, ok := r.ResponseWriter.(http.Flusher); ok {

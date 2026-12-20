@@ -468,7 +468,7 @@ to end (one just cancelled takes a moment to close), then gets a 409.
 
 ```bash
 ffmpeg -loglevel error -i clip.wav -f s16le -ar 24000 -ac 1 - |
-  curl -sN -T - -H 'Content-Type: application/octet-stream' \
+  curl -sN -X POST -T - -H 'Content-Type: application/octet-stream' \
     http://localhost:8080/v1/audio/transcriptions/stream
 ```
 

@@ -343,3 +343,27 @@ func TestLiveAdapterRefusesTooLong(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+// Behind the request log, as main serves it: the log's writer must let the
+// handler turn on full duplex, or the first line written ends the body.
+func TestLiveThroughTheRequestLog(t *testing.T) {
+	s := NewServer(nil, nil, "x", nil, sample.Params{})
+	s.live = &fakeLive{}
+	srv := httptest.NewServer(logging(io.Discard, s.Handler()))
+	defer srv.Close()
+	pw, resp := openLive(t, context.Background(), srv.URL+liveRoute)
+	defer resp.Body.Close()
+	r := bufio.NewReader(resp.Body)
+	pw.Write([]byte("one"))
+	if m := line(t, r); m["text"] != " one" {
+		t.Fatalf("line %v", m)
+	}
+	pw.Write([]byte("two"))
+	if m := line(t, r); m["text"] != " two" {
+		t.Fatalf("line %v", m)
+	}
+	pw.Close()
+	if m := line(t, r); m["final"] != "one two" {
+		t.Fatalf("line %v", m)
+	}
+}
