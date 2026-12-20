@@ -158,10 +158,24 @@ func (s *Server) transcribeLive(w http.ResponseWriter, r *http.Request) {
 	defer func() { <-s.liveTurn }()
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	defer s.act.begin("transcribing", cancel)()
+	rc := http.NewResponseController(w)
+	// The body reaches the model through a pipe, so that a cancel from
+	// /busy/cancel ends the stream at once: a client holding its body open
+	// in silence would otherwise keep it, and the card, until it next
+	// sends. The copy left waiting on such a client is cut once the answer
+	// is written.
+	body, feed := io.Pipe()
+	go func() {
+		_, err := io.Copy(feed, r.Body)
+		feed.CloseWithError(err)
+	}()
+	defer func() { _ = rc.SetReadDeadline(time.Now()) }()
+	defer s.act.begin("transcribing", func() {
+		cancel()
+		body.CloseWithError(context.Canceled)
+	})()
 
 	// HTTP/1: without it, writing the answer would end reading the body.
-	rc := http.NewResponseController(w)
 	_ = rc.EnableFullDuplex()
 	// A client that asked to be told to go on (curl -T does) is told now:
 	// once the answer's headers are out, the server would otherwise take
@@ -182,7 +196,7 @@ func (s *Server) transcribeLive(w http.ResponseWriter, r *http.Request) {
 			_ = rc.Flush()
 		}
 	}
-	text, err := s.live.TranscribeStream(ctx, r.Body, func(seg string) {
+	text, err := s.live.TranscribeStream(ctx, body, func(seg string) {
 		write(map[string]string{"text": seg})
 	})
 	if r.Context().Err() != nil {

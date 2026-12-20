@@ -395,3 +395,33 @@ func TestLiveWithExpectContinue(t *testing.T) {
 		t.Fatalf("line %v", m)
 	}
 }
+
+// A client that holds its body open in silence still gets ended by
+// /busy/cancel: the read waiting for it is cut, not left to the client.
+func TestBusyCancelEndsASilentStream(t *testing.T) {
+	srv := liveServer(&fakeLive{})
+	defer srv.Close()
+	pw, resp := openLive(t, context.Background(), srv.URL+liveRoute)
+	defer resp.Body.Close()
+	defer pw.Close()
+	r := bufio.NewReader(resp.Body)
+	pw.Write([]byte("one"))
+	line(t, r)
+	waitBusy(t, srv.URL, busyReply{Busy: true, Why: "transcribing"})
+	c, err := http.Post(srv.URL+"/busy/cancel", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Body.Close()
+	got := make(chan map[string]string, 1)
+	go func() { got <- line(t, r) }()
+	select {
+	case m := <-got:
+		if m["error"] != "cancelled" {
+			t.Fatalf("line %v", m)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the cancel waits for the silent client to send something")
+	}
+	waitBusy(t, srv.URL, busyReply{})
+}
