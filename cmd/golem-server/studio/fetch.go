@@ -28,14 +28,16 @@ func (e *GatedError) Error() string {
 	return fmt.Sprintf("%s: HTTP %d, the licence must be accepted on Hugging Face and HF_TOKEN set", e.URL, e.Status)
 }
 
-// The only host a token goes to. Tests point them at a local server.
+// The only place a token goes: huggingface.co over HTTPS. Tests point
+// them at a local server.
 var (
-	tokenHost = "huggingface.co"
-	tokenPort = ""
+	tokenScheme = "https"
+	tokenHost   = "huggingface.co"
+	tokenPort   = ""
 )
 
 func sendsToken(u *url.URL) bool {
-	return u.Hostname() == tokenHost && (tokenPort == "" || u.Port() == tokenPort)
+	return u.Scheme == tokenScheme && u.Hostname() == tokenHost && (tokenPort == "" || u.Port() == tokenPort)
 }
 
 // wrapPart lets a test fail the writes to a part.
@@ -102,6 +104,15 @@ func Fetch(ctx context.Context, client *http.Client, root string, f File, token 
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		return &GatedError{URL: f.URL, Status: resp.StatusCode}
 	case resp.StatusCode == http.StatusPartialContent && have > 0:
+		if !rangeStarts(resp.Header.Get("Content-Range"), have) {
+			// Another piece than the one asked for: start the part over
+			// rather than append bytes that do not follow it.
+			resp.Body.Close()
+			if err := os.Remove(part); err != nil {
+				return err
+			}
+			return Fetch(ctx, client, root, f, token, p)
+		}
 	case resp.StatusCode == http.StatusOK:
 		// The server ignored the range: start over.
 		have = 0
@@ -201,4 +212,13 @@ func (w *progressWriter) Write(b []byte) (int, error) {
 		w.p(w.done, w.total)
 	}
 	return len(b), nil
+}
+
+// rangeStarts says a Content-Range ("bytes 100-199/200") begins at at.
+func rangeStarts(cr string, at int64) bool {
+	var start, end, total int64
+	if _, err := fmt.Sscanf(cr, "bytes %d-%d/%d", &start, &end, &total); err != nil {
+		return false
+	}
+	return start == at
 }

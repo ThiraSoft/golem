@@ -159,6 +159,8 @@ func TestFetchTokenNotLeaked(t *testing.T) {
 	// Both test servers are 127.0.0.1: tell them apart by port.
 	tokenPort = u.Port()
 	defer func() { tokenPort = "" }()
+	tokenScheme = "http"
+	defer func() { tokenScheme = "https" }()
 
 	if err := Fetch(context.Background(), http.DefaultClient, t.TempDir(), fileFor(hubSrv.URL, cdn.body, "f"), "secret", nil); err != nil {
 		t.Fatal(err)
@@ -285,5 +287,50 @@ func TestFetchDiscardsPartWithoutHash(t *testing.T) {
 	}
 	if o.ranges[0] != "" {
 		t.Fatalf("resumed an unlabelled part: %q", o.ranges[0])
+	}
+}
+
+// The token goes over HTTPS only, even to the right host.
+func TestFetchTokenNotOverHTTP(t *testing.T) {
+	o := &origin{body: randomBody(100)}
+	srv := httptest.NewServer(o)
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	oldHost := tokenHost
+	tokenHost, tokenPort = u.Hostname(), u.Port()
+	defer func() { tokenHost, tokenPort = oldHost, "" }()
+	tokenScheme = "https"
+	if err := Fetch(context.Background(), srv.Client(), t.TempDir(), fileFor(srv.URL, o.body, "f"), "secret", nil); err != nil {
+		t.Fatal(err)
+	}
+	if o.auths[0] != "" {
+		t.Fatalf("token sent over http: %q", o.auths[0])
+	}
+}
+
+// A 206 for another range than the one asked is not appended to the part.
+func TestFetchWrongRangeRestarts(t *testing.T) {
+	body := randomBody(3000)
+	var ranges []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ranges = append(ranges, r.Header.Get("Range"))
+		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Range", "bytes 0-2999/3000")
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write(body)
+			return
+		}
+		w.Write(body)
+	}))
+	defer srv.Close()
+	root := t.TempDir()
+	f := fileFor(srv.URL, body, "f")
+	writeBytes(t, filepath.Join(root, "f.part"), body[:1000])
+	writeBytes(t, filepath.Join(root, "f.part.sha256"), []byte(f.SHA256))
+	if err := Fetch(context.Background(), srv.Client(), root, f, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(ranges) != 2 || ranges[1] != "" {
+		t.Fatalf("requests %q: want a ranged one, then the whole file", ranges)
 	}
 }
