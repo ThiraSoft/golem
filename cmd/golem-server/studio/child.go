@@ -1,0 +1,320 @@
+package studio
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os/exec"
+	"regexp"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// ChildState is what the card holds.
+type ChildState struct {
+	ID          string    `json:"id"`    // the entry, "" when stopped
+	State       string    `json:"state"` // stopped, starting, ready, stopping, failed
+	Addr        string    `json:"-"`
+	Since       time.Time `json:"since"`
+	Error       string    `json:"error,omitempty"`
+	LoadSeconds float64   `json:"load_seconds,omitempty"` // the last start, starting to ready
+}
+
+// ErrBusy is a change of model asked while requests are in flight.
+var ErrBusy = errors.New("the loaded model is answering requests")
+
+const (
+	logLines      = 200
+	readyDeadline = 15 * time.Minute
+)
+
+var listening = regexp.MustCompile(`^listening on http://([^/ ]+)/v1`)
+
+// Supervisor runs at most one child golem-server.
+type Supervisor struct {
+	exe  string
+	root string
+	o    Overrides
+	hub  *Hub
+
+	argv0     []string      // tests run the test binary as the child
+	termGrace time.Duration // between SIGTERM and SIGKILL
+
+	loads sync.Mutex // one Load or Stop at a time
+
+	mu          sync.Mutex
+	state       ChildState
+	cmd         *exec.Cmd
+	done        chan struct{} // closed when the child is reaped
+	stopping    bool
+	cancelStart context.CancelFunc
+	log         []string
+	inflight    int
+	idle        chan struct{} // closed when inflight drops to 0
+}
+
+func NewSupervisor(exe, root string, o Overrides, hub *Hub) *Supervisor {
+	s := &Supervisor{exe: exe, root: root, o: o, hub: hub, termGrace: 10 * time.Second}
+	s.state = ChildState{State: "stopped", Since: time.Now()}
+	return s
+}
+
+// State is the child's state now.
+func (s *Supervisor) State() ChildState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state
+}
+
+// Log is the last lines the children wrote.
+func (s *Supervisor) Log() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.log...)
+}
+
+// Acquire counts a request in flight to the ready child; release ends it.
+func (s *Supervisor) Acquire() (addr string, release func(), ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.State != "ready" {
+		return "", nil, false
+	}
+	if s.inflight == 0 {
+		s.idle = make(chan struct{})
+	}
+	s.inflight++
+	var once sync.Once
+	return s.state.Addr, func() {
+		once.Do(func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.inflight--
+			if s.inflight == 0 {
+				close(s.idle)
+			}
+		})
+	}, true
+}
+
+// WaitIdle returns once no request is in flight.
+func (s *Supervisor) WaitIdle(ctx context.Context) error {
+	s.mu.Lock()
+	if s.inflight == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+	idle := s.idle
+	s.mu.Unlock()
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// setState is called with s.mu held.
+func (s *Supervisor) setState(st ChildState) {
+	st.Since = time.Now()
+	s.state = st
+	if s.hub != nil {
+		s.hub.Publish(Event{Kind: "child", Data: st})
+	}
+}
+
+func (s *Supervisor) addLog(line string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.log = append(s.log, line)
+	if len(s.log) > logLines {
+		s.log = s.log[len(s.log)-logLines:]
+	}
+}
+
+// Load makes e the child, stopping the one before. It returns once e is
+// ready, has failed, or ctx is done.
+func (s *Supervisor) Load(ctx context.Context, e Entry) error {
+	s.loads.Lock()
+	defer s.loads.Unlock()
+
+	s.mu.Lock()
+	if s.state.ID == e.ID && s.state.State == "ready" {
+		s.mu.Unlock()
+		return nil
+	}
+	if s.inflight > 0 {
+		s.mu.Unlock()
+		return ErrBusy
+	}
+	s.mu.Unlock()
+	s.stopChild()
+
+	ctx, cancel := context.WithTimeout(ctx, readyDeadline)
+	defer cancel()
+	argv := append(append([]string(nil), s.argv0...), e.Command(s.root, s.o)...)
+	if len(s.argv0) == 0 {
+		argv = append([]string{s.exe}, argv...)
+	}
+	argv = append(argv, "-addr", "127.0.0.1:0")
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.SysProcAttr = childAttr()
+	out, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
+	cmd.Stdout = cmd.Stderr // both into the same pipe
+	start := time.Now()
+
+	s.mu.Lock()
+	s.log = nil
+	s.stopping = false
+	s.cancelStart = cancel
+	s.setState(ChildState{ID: e.ID, State: "starting"})
+	s.mu.Unlock()
+
+	if err := cmd.Start(); err != nil {
+		s.mu.Lock()
+		s.setState(ChildState{ID: e.ID, State: "failed", Error: err.Error()})
+		s.mu.Unlock()
+		return err
+	}
+	done := make(chan struct{})
+	addrs := make(chan string, 1)
+	s.mu.Lock()
+	s.cmd, s.done = cmd, done
+	s.mu.Unlock()
+
+	var lastLine string
+	var lines sync.WaitGroup
+	lines.Add(1)
+	go func() {
+		defer lines.Done()
+		sc := bufio.NewScanner(out)
+		sc.Buffer(make([]byte, 64<<10), 1<<20)
+		found := false
+		for sc.Scan() {
+			line := sc.Text()
+			s.addLog(line)
+			s.mu.Lock()
+			lastLine = line
+			s.mu.Unlock()
+			if m := listening.FindStringSubmatch(line); m != nil && !found {
+				found = true
+				addrs <- m[1]
+			}
+		}
+		io.Copy(io.Discard, out)
+	}()
+	go func() {
+		lines.Wait()
+		err := cmd.Wait()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		close(done)
+		if s.cmd != cmd {
+			return
+		}
+		s.cmd, s.done = nil, nil
+		if s.stopping {
+			return
+		}
+		msg := lastLine
+		if msg == "" && err != nil {
+			msg = err.Error()
+		}
+		s.setState(ChildState{ID: e.ID, State: "failed", Error: msg})
+	}()
+
+	fail := func(err error) error {
+		s.stopChild()
+		if errors.Is(err, context.Canceled) {
+			return err // asked to stop: stopped is the state, not failed
+		}
+		s.mu.Lock()
+		s.setState(ChildState{ID: e.ID, State: "failed", Error: err.Error()})
+		s.mu.Unlock()
+		return err
+	}
+	var addr string
+	select {
+	case addr = <-addrs:
+	case <-done:
+		return fmt.Errorf("%s exited while starting: %s", e.ID, s.State().Error)
+	case <-ctx.Done():
+		return fail(fmt.Errorf("%s did not start: %w", e.ID, ctx.Err()))
+	}
+	probe := "/v1/models"
+	if e.Family == "music" {
+		probe = "/health"
+	}
+	for {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+probe, nil)
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		select {
+		case <-done:
+			return fmt.Errorf("%s exited while starting: %s", e.ID, s.State().Error)
+		case <-ctx.Done():
+			return fail(fmt.Errorf("%s did not answer: %w", e.ID, ctx.Err()))
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cancelStart = nil
+	if s.cmd != cmd {
+		return fmt.Errorf("%s stopped while starting", e.ID)
+	}
+	s.setState(ChildState{ID: e.ID, State: "ready", Addr: addr, LoadSeconds: time.Since(start).Seconds()})
+	return nil
+}
+
+// Stop puts the child away, a start included, and frees the card.
+func (s *Supervisor) Stop() error {
+	s.mu.Lock()
+	if s.cancelStart != nil {
+		s.cancelStart()
+	}
+	s.mu.Unlock()
+	s.loads.Lock()
+	defer s.loads.Unlock()
+	s.stopChild()
+	return nil
+}
+
+// stopChild ends the child's process group and waits until it is reaped.
+func (s *Supervisor) stopChild() {
+	s.mu.Lock()
+	cmd, done := s.cmd, s.done
+	if cmd == nil {
+		if s.state.State != "failed" {
+			s.setState(ChildState{State: "stopped"})
+		}
+		s.mu.Unlock()
+		return
+	}
+	s.stopping = true
+	s.setState(ChildState{ID: s.state.ID, State: "stopping"})
+	s.mu.Unlock()
+
+	pid := cmd.Process.Pid
+	syscall.Kill(-pid, syscall.SIGTERM)
+	select {
+	case <-done:
+	case <-time.After(s.termGrace):
+		syscall.Kill(-pid, syscall.SIGKILL)
+		<-done
+	}
+	s.mu.Lock()
+	s.setState(ChildState{State: "stopped"})
+	s.mu.Unlock()
+}

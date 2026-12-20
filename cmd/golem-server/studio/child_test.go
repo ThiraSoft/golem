@@ -1,0 +1,330 @@
+package studio
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// TestHelperChild is not a test: run with GOLEM_STUDIO_FAKE_CHILD set, the
+// test binary plays a child golem-server. Its flags come after "--":
+//
+//	-fake-entry ID       answer every request with X-Fake-Entry: ID
+//	-fake-delay D        wait D before listening
+//	-fake-ignore-term    ignore SIGTERM
+//	-fake-exit-after D   print "boom" and exit D after listening
+//	-fake-pidfile PATH   write the pid there
+//	-addr ADDR           as golem-server's
+//
+// It serves /v1/models, /health, /slow?ms=N (answers after N ms) and
+// /stream (five chunks 100 ms apart).
+func TestHelperChild(t *testing.T) {
+	if os.Getenv("GOLEM_STUDIO_FAKE_CHILD") == "" {
+		t.Skip("the fake child, run by the supervisor tests")
+	}
+	args := os.Args
+	for i, a := range args {
+		if a == "--" {
+			args = args[i+1:]
+			break
+		}
+	}
+	var entry, pidfile, addr string
+	var delay, exitAfter time.Duration
+	ignoreTerm := false
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-fake-entry":
+			i++
+			entry = args[i]
+		case "-fake-delay":
+			i++
+			delay, _ = time.ParseDuration(args[i])
+		case "-fake-ignore-term":
+			ignoreTerm = true
+		case "-fake-exit-after":
+			i++
+			exitAfter, _ = time.ParseDuration(args[i])
+		case "-fake-pidfile":
+			i++
+			pidfile = args[i]
+		case "-addr":
+			i++
+			addr = args[i]
+		}
+	}
+	if ignoreTerm {
+		signal.Ignore(syscall.SIGTERM)
+	}
+	if pidfile != "" {
+		os.WriteFile(pidfile, []byte(strconv.Itoa(os.Getpid())), 0o644)
+	}
+	fmt.Fprintln(os.Stderr, "fake child starting")
+	time.Sleep(delay)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Fprintf(os.Stderr, "listening on http://%s/v1 - fake\n", ln.Addr())
+	if exitAfter > 0 {
+		go func() {
+			time.Sleep(exitAfter)
+			fmt.Fprintln(os.Stderr, "boom")
+			os.Exit(3)
+		}()
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+		ms, _ := strconv.Atoi(r.URL.Query().Get("ms"))
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+		w.Header().Set("X-Fake-Entry", entry)
+	})
+	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Fake-Entry", entry)
+		for i := 0; i < 5; i++ {
+			fmt.Fprintf(w, "chunk %d\n", i)
+			w.(http.Flusher).Flush()
+			time.Sleep(100 * time.Millisecond)
+		}
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Fake-Entry", entry)
+		fmt.Fprintf(w, `{"entry":%q,"path":%q}`, entry, r.URL.Path)
+	})
+	http.Serve(ln, mux)
+	os.Exit(0)
+}
+
+// fakeEntry is an entry whose child is the fake above.
+func fakeEntry(t *testing.T, id string, extra ...string) Entry {
+	pidfile := filepath.Join(t.TempDir(), id+".pid")
+	return Entry{ID: id, Family: "chat", Args: append([]string{"-fake-entry", id, "-fake-pidfile", pidfile}, extra...)}
+}
+
+func pidOf(t *testing.T, e Entry) int {
+	t.Helper()
+	for i, a := range e.Args {
+		if a == "-fake-pidfile" {
+			b, err := os.ReadFile(e.Args[i+1])
+			if err != nil {
+				return 0
+			}
+			pid, _ := strconv.Atoi(string(b))
+			return pid
+		}
+	}
+	return 0
+}
+
+func alive(pid int) bool { return pid > 0 && syscall.Kill(pid, 0) == nil }
+
+func newFakeSupervisor(t *testing.T) *Supervisor {
+	t.Helper()
+	t.Setenv("GOLEM_STUDIO_FAKE_CHILD", "1")
+	s := NewSupervisor(os.Args[0], t.TempDir(), Overrides{}, NewHub())
+	s.argv0 = []string{os.Args[0], "-test.run=^TestHelperChild$", "--"}
+	t.Cleanup(func() { s.Stop() })
+	return s
+}
+
+func TestLoadReady(t *testing.T) {
+	s := newFakeSupervisor(t)
+	a := fakeEntry(t, "a")
+	if err := s.Load(context.Background(), a); err != nil {
+		t.Fatalf("%v\n%s", err, strings.Join(s.Log(), "\n"))
+	}
+	st := s.State()
+	if st.State != "ready" || st.ID != "a" || st.LoadSeconds <= 0 {
+		t.Fatalf("%+v", st)
+	}
+	addr, release, ok := s.Acquire()
+	if !ok {
+		t.Fatal("not acquired")
+	}
+	defer release()
+	resp, err := http.Get("http://" + addr + "/x")
+	if err != nil || resp.Header.Get("X-Fake-Entry") != "a" {
+		t.Fatalf("%v %v", resp, err)
+	}
+	resp.Body.Close()
+	// The same entry again is no restart.
+	pid := pidOf(t, a)
+	release()
+	if err := s.Load(context.Background(), a); err != nil || pidOf(t, a) != pid {
+		t.Fatalf("reloaded: %v", err)
+	}
+}
+
+func TestSwitchReapsFirst(t *testing.T) {
+	s := newFakeSupervisor(t)
+	a, b := fakeEntry(t, "a"), fakeEntry(t, "b", "-fake-delay", "300ms")
+	if err := s.Load(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	pidA := pidOf(t, a)
+	done := make(chan error)
+	go func() { done <- s.Load(context.Background(), b) }()
+	for {
+		if pidOf(t, b) != 0 && alive(pidA) {
+			t.Fatal("b started while a was alive")
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+			if alive(pidA) {
+				t.Fatal("a alive")
+			}
+			return
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+func TestStopKillsStubbornChild(t *testing.T) {
+	s := newFakeSupervisor(t)
+	s.termGrace = 500 * time.Millisecond
+	a := fakeEntry(t, "a", "-fake-ignore-term")
+	if err := s.Load(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := s.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 2*time.Second || alive(pidOf(t, a)) {
+		t.Fatal("stubborn child not killed in time")
+	}
+	if st := s.State(); st.State != "stopped" {
+		t.Fatalf("%+v", st)
+	}
+}
+
+func TestStopWhileStarting(t *testing.T) {
+	s := newFakeSupervisor(t)
+	a := fakeEntry(t, "a", "-fake-delay", "1h")
+	done := make(chan error)
+	go func() { done <- s.Load(context.Background(), a) }()
+	for pidOf(t, a) == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	start := time.Now()
+	if err := s.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err == nil {
+		t.Fatal("Load succeeded")
+	}
+	if time.Since(start) > time.Second || alive(pidOf(t, a)) {
+		t.Fatal("not stopped at once")
+	}
+	if st := s.State(); st.State != "stopped" {
+		t.Fatalf("after a stop: %+v", st)
+	}
+}
+
+func TestChildCrashFails(t *testing.T) {
+	s := newFakeSupervisor(t)
+	a := fakeEntry(t, "a", "-fake-exit-after", "300ms")
+	if err := s.Load(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for s.State().State != "failed" {
+		if time.Now().After(deadline) {
+			t.Fatalf("%+v", s.State())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st := s.State(); st.Error != "boom" {
+		t.Fatalf("%+v", st)
+	}
+	if log := strings.Join(s.Log(), "\n"); !strings.Contains(log, "boom") {
+		t.Fatalf("log %q", log)
+	}
+	if _, _, ok := s.Acquire(); ok {
+		t.Fatal("acquired a dead child")
+	}
+}
+
+func TestLoadBusy(t *testing.T) {
+	s := newFakeSupervisor(t)
+	a, b := fakeEntry(t, "a"), fakeEntry(t, "b")
+	if err := s.Load(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	_, release, _ := s.Acquire()
+	if err := s.Load(context.Background(), b); !errors.Is(err, ErrBusy) {
+		t.Fatalf("err %v", err)
+	}
+	if st := s.State(); st.ID != "a" || st.State != "ready" {
+		t.Fatalf("%+v", st)
+	}
+	idle := make(chan error)
+	go func() { idle <- s.WaitIdle(context.Background()) }()
+	select {
+	case <-idle:
+		t.Fatal("idle while a request is in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	if err := <-idle; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Load(context.Background(), b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConcurrentLoadsOneChild(t *testing.T) {
+	s := newFakeSupervisor(t)
+	a, b := fakeEntry(t, "a"), fakeEntry(t, "b")
+	var wg sync.WaitGroup
+	for _, e := range []Entry{a, b, a, b} {
+		wg.Add(1)
+		go func() { defer wg.Done(); s.Load(context.Background(), e) }()
+	}
+	stop := make(chan struct{})
+	go func() { wg.Wait(); close(stop) }()
+	for {
+		if alive(pidOf(t, a)) && alive(pidOf(t, b)) {
+			// A pid file outlives its process: check the state is not a race
+			// with a reaped child whose pid was reused.
+			if s.State().State == "ready" {
+				t.Fatal("two children alive")
+			}
+		}
+		select {
+		case <-stop:
+			return
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
+}
+
+func TestShutdownKillsChild(t *testing.T) {
+	s := newFakeSupervisor(t)
+	a := fakeEntry(t, "a")
+	if err := s.Load(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if alive(pidOf(t, a)) {
+		t.Fatal("child alive after Stop")
+	}
+}
