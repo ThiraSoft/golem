@@ -163,6 +163,12 @@ func (s *Server) transcribeLive(w http.ResponseWriter, r *http.Request) {
 	// HTTP/1: without it, writing the answer would end reading the body.
 	rc := http.NewResponseController(w)
 	_ = rc.EnableFullDuplex()
+	// A client that asked to be told to go on (curl -T does) is told now:
+	// once the answer's headers are out, the server would otherwise take
+	// the body as refused and close it.
+	if strings.EqualFold(r.Header.Get("Expect"), "100-continue") {
+		w.WriteHeader(http.StatusContinue)
+	}
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.WriteHeader(http.StatusOK)
 	_ = rc.Flush() // the client has the headers before it is done sending

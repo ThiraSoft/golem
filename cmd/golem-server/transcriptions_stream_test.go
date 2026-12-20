@@ -367,3 +367,31 @@ func TestLiveThroughTheRequestLog(t *testing.T) {
 		t.Fatalf("line %v", m)
 	}
 }
+
+// curl -T sends "Expect: 100-continue": the answer's headers go before the
+// body is read, and the server must still read it.
+func TestLiveWithExpectContinue(t *testing.T) {
+	s := NewServer(nil, nil, "x", nil, sample.Params{})
+	s.live = &fakeLive{}
+	srv := httptest.NewServer(logging(io.Discard, s.Handler()))
+	defer srv.Close()
+	pr, pw := io.Pipe()
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+liveRoute, pr)
+	req.Header.Set("Expect", "100-continue")
+	go func() {
+		pw.Write([]byte("one"))
+		pw.Close()
+	}()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	r := bufio.NewReader(resp.Body)
+	if m := line(t, r); m["text"] != " one" {
+		t.Fatalf("line %v", m)
+	}
+	if m := line(t, r); m["final"] != "one" {
+		t.Fatalf("line %v", m)
+	}
+}
