@@ -81,11 +81,28 @@ way ComfyUI lays them out, so that pointing `-models` at a ComfyUI directory
 uses its files. Any other GGUF in `DIR/gguf/` whose architecture golem runs is
 served too, as `found:<file name>`.
 
+A catalogued file missing from `DIR` but already in the local Hugging Face
+cache (`HF_HUB_CACHE`, `HF_HOME/hub` or `~/.cache/huggingface/hub`) is linked
+rather than downloaded: a large file is recognised by its blob, which the
+cache names by its SHA-256, a small one (64 MiB at most) by hashing it. The
+cache is only read; the link is made inside `DIR`, and a broken one (the
+cache emptied) reads as missing.
+
 At `/` the studio, a page, lists the models by family, downloads the missing
 ones (resumed after a cut, checked against the catalogue's hash), and tries
-chat, pictures, speech (a shipped voice or a clip, played as it streams) and
-transcription, live from the microphone or from a file sent as fast as the
-model takes it, which is how the tab measures its speed. A browser cannot stream a request
+every family, each tab with the figures of the request just made: chat
+(tokens a second), pictures (sampling time, Krea 2's speed by precision),
+video and talking head (total and a sampling step), music (real-time
+factor), speech (a shipped voice or a clip, played as it streams; real-time
+factor), transcription, live from the microphone or from a file sent as fast
+as the model takes it, which is how the tab measures its speed, embeddings
+(milliseconds a text, the cosine of two texts) and decisions (Laya or a chat
+model, milliseconds and every option's probability). Pictures and video
+stack up to four LoRAs from `DIR/models/loras` (`GET /studio/api/loras`).
+The last 50 outputs are kept in the browser (IndexedDB), with their
+parameters: each can be downloaded, replayed (its tab filled, same seed) or,
+for a picture or a voice, used as the input of Video or Talking head.
+Nothing of it is kept on the server. A browser cannot stream a request
 body over HTTP/1.1, so the page feeds the live route through
 `/studio/api/listen`: it opens a session, posts the microphone every 200 ms,
 and reads the words as server-sent events; a session no audio reaches for ten

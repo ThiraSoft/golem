@@ -92,8 +92,12 @@ golem-server                     # then open http://127.0.0.1:8080/
 ```
 
 The server lists the models it knows, downloads the ones you pick, and loads
-whichever a request names, one at a time on the card. The page tries chat and
-pictures; any OpenAI client can pick a model from `/v1/models`. See
+whichever a request names, one at a time on the card. The page has a tab for
+every family, from chat to video and music, each with the figures of the
+request just made, and keeps your last outputs in the browser; any OpenAI
+client can pick a model from `/v1/models`. Without `-models` it serves
+`~/.local/share/golem/models`, and a model already in the Hugging Face cache
+is linked rather than downloaded again. See
 [`cmd/golem-server/README.md`](cmd/golem-server/README.md#models-on-demand).
 
 </details>
