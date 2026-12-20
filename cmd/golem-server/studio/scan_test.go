@@ -1,0 +1,80 @@
+package studio
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ThiraSoft/golem/tensors"
+)
+
+func writeSized(t *testing.T, path string, n int) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, make([]byte, n), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestScanPresentMissingWrongSize(t *testing.T) {
+	root := t.TempDir()
+	e := Entry{ID: "x", Files: []File{{Dest: "a/ok", Size: 4}, {Dest: "a/absent", Size: 7}, {Dest: "short", Size: 9}}}
+	writeSized(t, filepath.Join(root, "a/ok"), 4)
+	writeSized(t, filepath.Join(root, "short"), 3)
+	s := Scan(root, e)
+	if s.Present || s.ID != "x" || len(s.Missing) != 2 || s.Missing[0] != "a/absent" || s.Missing[1] != "short" || s.MissingBytes != 16 {
+		t.Fatalf("%+v", s)
+	}
+	writeSized(t, filepath.Join(root, "a/absent"), 7)
+	writeSized(t, filepath.Join(root, "short"), 9)
+	if s := Scan(root, e); !s.Present || len(s.Missing) != 0 || s.MissingBytes != 0 {
+		t.Fatalf("all there: %+v", s)
+	}
+}
+
+func TestVerifyNamesBadFile(t *testing.T) {
+	root := t.TempDir()
+	writeSized(t, filepath.Join(root, "good"), 3)
+	writeSized(t, filepath.Join(root, "bad"), 3)
+	zeros3 := "709e80c88487a2411e1ee4dfb9f22a861492d20c4765150c0c794abd70f8147c" // sha256 of three zero bytes
+	e := Entry{Files: []File{{Dest: "good", Size: 3, SHA256: zeros3}, {Dest: "bad", Size: 3, SHA256: strings.Repeat("0", 64)}}}
+	err := Verify(root, e)
+	if err == nil || !strings.Contains(err.Error(), "bad") {
+		t.Fatalf("err %v", err)
+	}
+	e.Files = e.Files[:1]
+	if err := Verify(root, e); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFoundGGUF(t *testing.T) {
+	root := t.TempDir()
+	c := &Catalog{Entries: []Entry{{ID: "known", Files: []File{{Dest: "gguf/known.gguf", Size: 1}}}}}
+	if err := os.MkdirAll(filepath.Join(root, "gguf"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, arch := range map[string]string{"known.gguf": "qwen3", "mine.gguf": "qwen3", "proj.gguf": "clip"} {
+		if err := tensors.WriteGGUF(filepath.Join(root, "gguf", name), map[string]any{"general.architecture": arch}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSized(t, filepath.Join(root, "gguf", "garbage.gguf"), 10)
+	found := FoundGGUF(root, c)
+	if len(found) != 1 {
+		t.Fatalf("found %+v", found)
+	}
+	f := found[0]
+	if f.Family != "chat" || f.Name != "mine.gguf" || f.ID != "found:mine.gguf" || len(f.Files) != 1 || f.Files[0].Dest != "gguf/mine.gguf" {
+		t.Fatalf("%+v", f)
+	}
+	if got := strings.Join(f.Command("/m", Overrides{}), " "); got != "-model /m/gguf/mine.gguf -vulkan" {
+		t.Fatalf("command %q", got)
+	}
+	if !Scan(root, f).Present {
+		t.Fatal("a found file is not present")
+	}
+}

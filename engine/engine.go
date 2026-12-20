@@ -434,3 +434,12 @@ func openQwen4(g *tensors.GGUF, maxContext int) (*Model, error) {
 func unknownArchitecture(arch string) error {
 	return fmt.Errorf("engine: architecture %q is not implemented; supported architectures include gemma4, qwen3, qwen35 and qwen4exp", arch)
 }
+
+// Supports says whether Open takes a GGUF whose general.architecture is arch.
+func Supports(arch string) bool {
+	switch arch {
+	case "gemma4", "qwen3", "qwen4exp", "qwen35", "qwen3.8":
+		return true
+	}
+	return false
+}
