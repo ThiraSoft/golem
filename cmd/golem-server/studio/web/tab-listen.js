@@ -1,20 +1,23 @@
 import { registerTab, chosenModel, api, downloadBlob, el } from "./studio.js";
-import { RATE, toInt16, pieces } from "./audio.js";
+import { RATE, toInt16, pieces, decode24k } from "./audio.js";
 
-// The microphone goes to the studio in pieces of 200 ms: a browser cannot
-// stream a request body over HTTP/1.1, so the studio holds the one stream
-// to the model and relays its words as events.
+// The audio goes to the studio in pieces: a browser cannot stream a request
+// body over HTTP/1.1, so the studio holds the one stream to the model and
+// relays its words as events. The microphone is sent every 200 ms; a file
+// goes a second at a time, as fast as the model takes it, which is what
+// measures the model's speed.
 const PIECE_MS = 200;
 
 function mount(work) {
   const start = el("button", { class: "act" }, "Listen");
   const stop = el("button", { class: "quiet", hidden: true }, "Stop");
+  const file = el("input", { id: "ls-file", type: "file", accept: "audio/*" });
   const status = el("p", { class: "empty" }, "The microphone stays off until you press Listen.");
   const transcript = el("div", { class: "transcript" });
   const figures = el("div", {});
   const save = el("button", { class: "quiet", hidden: true }, "Download text");
 
-  let session = null; // { id, ctx, stream, es, timer, pending, sent, stopAt }
+  let session = null;
   let finalText = "";
 
   const send = async (s, pcm) => {
@@ -22,53 +25,40 @@ function mount(work) {
     if (!r.ok && r.status !== 410) throw new Error(`${r.status} ${r.statusText}`);
   };
 
-  const teardown = (s) => {
-    clearInterval(s.timer);
-    if (s.stream) s.stream.getTracks().forEach((t) => t.stop());
-    if (s.ctx) s.ctx.close();
-  };
-
   const finish = (msg) => {
-    if (session) { teardown(session); session.es && session.es.close(); }
+    const s = session;
     session = null;
-    start.disabled = false; stop.hidden = true;
+    if (s) {
+      clearInterval(s.timer);
+      if (s.stream) s.stream.getTracks().forEach((t) => t.stop());
+      if (s.ctx && s.ctx.state !== "closed") s.ctx.close();
+      if (s.es) s.es.close();
+    }
+    start.disabled = false; file.disabled = false; stop.hidden = true;
     if (msg) status.replaceChildren(el("span", { class: "error" }, msg));
   };
 
-  start.addEventListener("click", async () => {
-    const entry = chosenModel("listen");
-    if (!entry || session) return;
-    start.disabled = true;
+  const begin = (entry) => {
     transcript.replaceChildren();
     figures.replaceChildren();
     save.hidden = true;
     finalText = "";
-    status.textContent = `Waiting for ${entry.name}…`;
-    const s = { pending: [], sent: 0, words: [] };
+    start.disabled = true; file.disabled = true;
+    const s = { pending: [], sent: 0, words: [], chain: Promise.resolve() };
     session = s;
-    try {
-      s.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
-    } catch (err) {
-      finish(`No microphone: ${err.message}. The page needs localhost or HTTPS to use one.`);
-      return;
-    }
-    // The microphone is heard from now on, while the model may still be
-    // loading: what is said meanwhile waits here and goes first.
-    s.ctx = new AudioContext({ sampleRate: RATE });
-    await s.ctx.audioWorklet.addModule("/static/pcm-worklet.js");
-    const src = s.ctx.createMediaStreamSource(s.stream);
-    const tap = new AudioWorkletNode(s.ctx, "pcm-tap");
-    tap.port.onmessage = (e) => s.pending.push(e.data);
-    src.connect(tap);
-    status.textContent = `Listening; waiting for ${entry.name}…`;
+    return s;
+  };
+
+  // open starts the session and shows its words; onFinal gets the figure.
+  const open = async (s, entry, onFinal) => {
     let opened;
     try {
       opened = await (await api(`/studio/api/listen?model=${encodeURIComponent(entry.id)}`, { body: {} })).json();
     } catch (err) {
-      finish(err.message.includes("already") || err.message.includes("another") ? "Another transcription is running." : err.message);
-      return;
+      finish(err.status === 409 ? "Another transcription is running." : err.message);
+      return false;
     }
-    if (session !== s) return;
+    if (session !== s) return false;
     s.id = opened.id;
     s.es = new EventSource(`/studio/api/listen/${s.id}/events`);
     s.es.onmessage = (m) => {
@@ -79,37 +69,59 @@ function mount(work) {
       } else if (d.final !== undefined) {
         finalText = d.final;
         transcript.replaceChildren(el("span", {}, d.final || "(nothing heard)"));
-        const audio = s.sent / 2 / RATE;
-        const latency = s.stopAt ? (performance.now() - s.stopAt) / 1000 : 0;
-        figures.replaceChildren(el("p", { class: "figure" }, `${latency.toFixed(2)} s`,
-          el("small", {}, `from the end of speech to the final text, for ${audio.toFixed(1)} s of audio`)));
+        figures.replaceChildren(onFinal(s.sent / 2 / RATE));
         save.hidden = !d.final;
-        s.es.close();
         finish();
         status.textContent = "Done.";
       } else if (d.error !== undefined) {
-        s.es.close();
         finish(d.error === "cancelled" ? "Ended from the studio." : d.error);
       }
     };
     s.es.onerror = () => { if (session === s && s.es.readyState === EventSource.CLOSED) finish("The transcription stopped."); };
+    return true;
+  };
 
+  // queue sends samples a second at most a post, one post after the other.
+  const queue = (s, runs) => {
+    for (const piece of pieces(runs, RATE)) {
+      const pcm = toInt16(piece);
+      s.sent += pcm.length;
+      s.chain = s.chain.then(() => send(s, pcm));
+    }
+    s.chain = s.chain.catch((err) => finish(err.message));
+    return s.chain;
+  };
+
+  start.addEventListener("click", async () => {
+    const entry = chosenModel("listen");
+    if (!entry || session) return;
+    const s = begin(entry);
+    status.textContent = `Waiting for ${entry.name}…`;
+    try {
+      s.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    } catch (err) {
+      finish(`No microphone: ${err.message}. The page needs localhost or HTTPS to use one.`);
+      return;
+    }
+    // The microphone is heard from now on, while the model may still be
+    // loading: what is said meanwhile waits here and goes first.
+    try {
+      s.ctx = new AudioContext({ sampleRate: RATE });
+      await s.ctx.audioWorklet.addModule("/static/pcm-worklet.js");
+      const src = s.ctx.createMediaStreamSource(s.stream);
+      const tap = new AudioWorkletNode(s.ctx, "pcm-tap");
+      tap.port.onmessage = (e) => s.pending.push(e.data);
+      src.connect(tap);
+    } catch (err) {
+      finish(`The microphone could not be read at ${RATE / 1000} kHz: ${err.message}`);
+      return;
+    }
+    status.textContent = `Listening; waiting for ${entry.name}…`;
+    const ok = await open(s, entry, (audio) => el("p", { class: "figure" }, `${((performance.now() - s.stopAt) / 1000).toFixed(2)} s`,
+      el("small", {}, `from the end of speech to the final text, for ${audio.toFixed(1)} s of audio`)));
+    if (!ok) return;
     const begun = performance.now();
-    // One piece at a time, in order: the next waits for the last.
-    let chain = Promise.resolve();
-    s.flush = () => {
-      if (!s.pending.length) return chain;
-      // A second at most a post: the backlog of a model change goes in
-      // several, one after the other.
-      for (const piece of pieces(s.pending, RATE)) {
-        const pcm = toInt16(piece);
-        s.sent += pcm.length;
-        chain = chain.then(() => send(s, pcm));
-      }
-      s.pending = [];
-      chain = chain.catch((err) => finish(err.message));
-      return chain;
-    };
+    s.flush = () => { const runs = s.pending; s.pending = []; return runs.length ? queue(s, runs) : s.chain; };
     s.timer = setInterval(() => {
       s.flush();
       status.textContent = `Listening, ${((performance.now() - begun) / 1000).toFixed(0)} s`;
@@ -130,9 +142,33 @@ function mount(work) {
     await fetch(`/studio/api/listen/${s.id}/end`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
   });
 
+  // A file is sent as fast as the model takes it: its speed is the model's.
+  file.addEventListener("change", async () => {
+    const entry = chosenModel("listen");
+    const f = file.files[0];
+    file.value = "";
+    if (!entry || !f || session) return;
+    const s = begin(entry);
+    status.textContent = `Reading ${f.name}…`;
+    let samples;
+    try { samples = await decode24k(f); } catch (err) { finish(`Unreadable recording: ${err.message}`); return; }
+    status.textContent = `Waiting for ${entry.name}…`;
+    const ok = await open(s, entry, (audio) => {
+      const wall = (performance.now() - s.begun) / 1000;
+      return el("p", { class: "figure" }, `${(audio / wall).toFixed(1)}× real time`,
+        el("small", {}, `${audio.toFixed(1)} s of audio transcribed in ${wall.toFixed(1)} s`));
+    });
+    if (!ok) return;
+    s.begun = performance.now();
+    status.textContent = `Transcribing ${f.name}…`;
+    await queue(s, [samples]);
+    if (session === s) await fetch(`/studio/api/listen/${s.id}/end`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  });
+
   save.addEventListener("click", () => downloadBlob(new Blob([finalText + "\n"], { type: "text/plain" }), `golem-transcript-${Date.now()}.txt`));
 
-  work.append(el("div", { class: "row" }, start, stop), status, transcript, figures, el("div", { class: "row" }, save));
+  work.append(el("div", { class: "row" }, start, stop, el("div", {}, el("label", { for: "ls-file" }, "Or transcribe a file"), file)),
+    status, transcript, figures, el("div", { class: "row" }, save));
 }
 
 registerTab({ id: "listen", family: "listen", mount });

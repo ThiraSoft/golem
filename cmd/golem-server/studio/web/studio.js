@@ -25,7 +25,9 @@ export async function api(path, opts = {}) {
   if (!resp.ok) {
     let msg = `${resp.status} ${resp.statusText}`;
     try { msg = (await resp.json()).error.message || msg; } catch {}
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.status = resp.status;
+    throw err;
   }
   return resp;
 }

@@ -143,7 +143,9 @@ function mount(work) {
       const replay = el("audio", { controls: true, src: URL.createObjectURL(wavBlob(chunks)) });
       out.replaceChildren(
         el("div", {},
-          el("p", { class: "figure" }, `${(audio / wall).toFixed(1)}× real time`,
+          // At another speed the audio is stretched after the model: its
+          // speed is the speech it made, before the stretch.
+          el("p", { class: "figure" }, `${(audio * body.speed / wall).toFixed(1)}× real time`,
             el("small", {}, `${audio.toFixed(2)} s of speech, made in ${wall.toFixed(2)} s after the first sound, which came ${((first - start) / 1000).toFixed(2)} s after the request; voice ${resp.headers.get("X-Voice-Used") || "?"}`)),
           replay,
           el("div", { class: "row" }, el("button", { class: "quiet", onclick: () => downloadBlob(blob, name) }, format.value === "pcm" ? "Download PCM" : "Download WAV"))));

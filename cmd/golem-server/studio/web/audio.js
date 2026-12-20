@@ -30,20 +30,23 @@ export function toFloat(bytes) {
   return out;
 }
 
-// clipFrom decodes any recording the browser reads into 24 kHz mono, and
-// returns its seconds and the WAV as a data URL, which the server takes as
-// a voice.
-export async function clipFrom(blob) {
+// decode24k decodes any recording the browser reads into 24 kHz mono.
+export async function decode24k(blob) {
   const raw = await blob.arrayBuffer();
-  const ctx = new OfflineAudioContext(1, 1, RATE);
-  const decoded = await ctx.decodeAudioData(raw);
-  const frames = Math.ceil(decoded.duration * RATE);
-  const off = new OfflineAudioContext(1, frames, RATE);
+  const decoded = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(raw);
+  const off = new OfflineAudioContext(1, Math.ceil(decoded.duration * RATE), RATE);
   const src = off.createBufferSource();
   src.buffer = decoded;
   src.connect(off.destination); // a mono destination mixes the channels down
   src.start();
-  const mono = (await off.startRendering()).getChannelData(0);
+  return (await off.startRendering()).getChannelData(0);
+}
+
+// clipFrom decodes any recording the browser reads into 24 kHz mono, and
+// returns its seconds and the WAV as a data URL, which the server takes as
+// a voice.
+export async function clipFrom(blob) {
+  const mono = await decode24k(blob);
   const wav = wavBlob([toInt16(mono)]);
   const url = await new Promise((res) => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(wav); });
   return { seconds: mono.length / RATE, dataURL: url };
