@@ -9,7 +9,10 @@
   --warn: #f0b36a;
   --bad: #f08a8a;
   --radius: 10px;
-  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-text-size-adjust: 100%;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
   color: var(--mist);
   background: var(--ink);
 }
@@ -18,6 +21,8 @@
 [hidden] { display: none !important; }
 body { margin: 0; min-height: 100vh; }
 button, input, select, textarea { font: inherit; color: inherit; }
+/* Below 16 px iOS zooms into a field when it gets the focus. */
+@media (pointer: coarse) { input, select, textarea { font-size: max(16px, 1em) !important; } }
 a { color: var(--seam); }
 :focus-visible { outline: 2px solid var(--seam); outline-offset: 2px; }
 
@@ -70,7 +75,7 @@ a { color: var(--seam); }
 .output {
   flex: 1; min-height: 50vh; border: 1px solid var(--stone); border-radius: 14px;
   padding: 1rem; overflow: auto;
-  background: repeating-conic-gradient(#151a21 0 25%, var(--ink) 0 50%) 0 0 / 24px 24px;
+  background: #131820;
 }
 .placeholder { display: grid; place-content: center; text-align: center; min-height: 40vh; color: var(--dim); }
 .placeholder p { margin: .2rem 0; }
@@ -80,7 +85,7 @@ a { color: var(--seam); }
   padding: .75rem 0 1rem; background: var(--ink);
 }
 .bar textarea, .bar input[type=text] { flex: 1; min-height: 3rem; border-radius: 14px; padding: .75rem 1rem; }
-.bar textarea { resize: none; height: 3.2rem; }
+.bar.work textarea { resize: none; height: 3.2rem; }
 .bar button.act { border-radius: 14px; padding: 0 1.4rem; font-size: 1rem; background: var(--mist); }
 .bar button.act:hover { background: #fff; }
 .bar button.act:disabled { background: var(--slate); }
@@ -155,8 +160,8 @@ button.quiet:hover { border-color: var(--mist); }
 .row { display: flex; flex-wrap: wrap; gap: .75rem 1rem; align-items: end; margin: .75rem 0; }
 .row > div { flex: 1 1 8rem; }
 .row > .wide { flex: 3 1 16rem; }
-.figure { font-variant-numeric: tabular-nums; color: var(--seam); font-size: 1.6rem; font-weight: 650; line-height: 1.1; }
-.figure small { display: block; color: var(--dim); font-size: .85rem; font-weight: 400; }
+.figure { font-variant-numeric: tabular-nums; color: #fff; font-size: 1.2rem; font-weight: 600; line-height: 1.25; letter-spacing: -.01em; margin: .25rem 0; }
+.figure small { display: block; color: var(--dim); font-size: .82rem; font-weight: 400; letter-spacing: 0; line-height: 1.45; margin-top: .15rem; }
 .error { color: var(--bad); }
 .empty { color: var(--dim); }
 
@@ -174,8 +179,11 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
   .holder { font-size: .85rem; }
   .stage { padding: .75rem .75rem 0; }
   .output { min-height: 45vh; }
-  .settings { padding: 0 .75rem 6rem; }
-  .bar { position: fixed; left: 0; right: 0; bottom: 0; padding: .6rem .75rem calc(.6rem + env(safe-area-inset-bottom)); z-index: 5; border-top: 1px solid var(--stone); }
+  .settings { padding: 0 .75rem calc(7rem + env(safe-area-inset-bottom)); }
+  :root { font-size: 16px; }
+  .bar textarea { height: 3rem; min-height: 3rem; }
+  .top { padding: calc(.6rem + env(safe-area-inset-top)) 1rem .6rem; }
+  .bar { position: fixed; left: 0; right: 0; bottom: 0; padding: .6rem max(.75rem, env(safe-area-inset-left)) calc(.9rem + env(safe-area-inset-bottom)) max(.75rem, env(safe-area-inset-right)); z-index: 5; border-top: 1px solid var(--stone); }
   .fields { grid-template-columns: 1fr; }
 }
 
@@ -206,7 +214,7 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
 .compare figure { margin: 0; min-height: 6rem; }
 .compare img { width: 100%; border-radius: 6px; display: block; }
 .compare figcaption { margin-top: .2rem; }
-.compare .figure { font-size: 1.1rem; }
+.compare .figure { font-size: .95rem; }
 .picture:has(.compare) { align-items: stretch; }
 .compare .side { align-self: center; }
 
@@ -229,7 +237,7 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
 .record .thumb img, .record .thumb video { width: 100%; height: 100%; object-fit: cover; }
 .record .glyph { color: var(--dim); font-size: 1.3rem; }
 .record small { color: var(--dim); }
-.record .figs { color: var(--seam); font-size: .85rem; font-variant-numeric: tabular-nums; }
+.record .figs { color: var(--mist); font-size: .85rem; font-variant-numeric: tabular-nums; }
 .record details { font-size: .85rem; color: var(--dim); }
 .record dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 .6rem; margin: .3rem 0; }
 .record dd { margin: 0; color: var(--mist); overflow-wrap: anywhere; }
@@ -255,7 +263,7 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
 .stage-line { color: var(--dim); font-variant-numeric: tabular-nums; }
 .pair { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; }
 .pair textarea, .decide-in textarea { width: 100%; background: var(--stone); border: 1px solid var(--slate); border-radius: 10px; padding: .6rem .75rem; resize: vertical; }
-.figure.big { font-size: 2.6rem; }
+.figure.big { font-size: 1.7rem; }
 .bar-note { flex: 1; margin: 0; align-self: center; color: var(--dim); }
 @media (max-width: 800px) { .pair { grid-template-columns: 1fr; } }
 .decide-in { display: grid; grid-template-columns: 1fr 1.4fr; gap: .75rem; }

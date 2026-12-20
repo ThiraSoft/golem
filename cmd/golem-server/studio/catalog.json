@@ -139,6 +139,55 @@
    ]
   },
   {
+   "id": "qwen4-35b",
+   "family": "chat",
+   "name": "Qwen4 35B A3B (Q4_K_M), MTP drafting",
+   "card_gb": 15,
+   "notes": "35 to 48 tokens a second on an RX 9070 XT once its expert cache is warm, drafting with its MTP block; the experts the card does not hold stream from memory, which wants 32 GB",
+   "licence": {
+    "name": "Apache 2.0",
+    "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF",
+    "gated": false
+   },
+   "args": [
+    "-model",
+    "{dest:gguf/qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf}",
+    "-assistant",
+    "{dest:gguf/qwen4/mtp-Qwen4-35B-A3B-Q4_0.gguf}",
+    "-vulkan"
+   ],
+   "options": [
+    "context",
+    "parallel"
+   ],
+   "files": [
+    {
+     "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/06c1bf24df22f0045948928730f4ac8169a81f30/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+     "dest": "gguf/qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+     "size": 10948032,
+     "sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"
+    },
+    {
+     "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/06c1bf24df22f0045948928730f4ac8169a81f30/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+     "dest": "gguf/qwen4/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+     "size": 27989660224,
+     "sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
+    },
+    {
+     "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/06c1bf24df22f0045948928730f4ac8169a81f30/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+     "dest": "gguf/qwen4/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+     "size": 4897230240,
+     "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+    },
+    {
+     "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/06c1bf24df22f0045948928730f4ac8169a81f30/mtp-Qwen4-35B-A3B-Q4_0.gguf",
+     "dest": "gguf/qwen4/mtp-Qwen4-35B-A3B-Q4_0.gguf",
+     "size": 1069870752,
+     "sha256": "8dd9648352fd1f95c83998acac8850aa993dc24ced00209708212c1aa08a35a1"
+    }
+   ]
+  },
+  {
    "id": "krea2",
    "family": "image",
    "name": "Krea 2 Turbo",

@@ -9,11 +9,11 @@ let redraw = () => {};
 
 function mount({ output, bar, settings }) {
   const log = el("div", { class: "chat" });
-  const text = el("textarea", { id: "chat-text", rows: 1, placeholder: "Ask something. Enter sends, Shift+Enter starts a new line.", "aria-label": "Your message" });
+  const text = el("textarea", { id: "chat-text", rows: 1, placeholder: "Ask something", title: "Enter sends, Shift+Enter starts a new line", "aria-label": "Your message" });
   const picture = el("input", { type: "file", accept: "image/*", id: "chat-picture" });
   const pictureRow = field("A picture to look at", picture);
   const send = el("button", { class: "act" }, "Send");
-  const figures = el("p", { class: "empty figures" });
+  const figures = el("div", { class: "figures" });
   // Not while an answer streams: the conversation it belongs to would be
   // saved empty.
   const fresh = el("button", { class: "quiet", onclick: () => { if (busy) return; messages.length = 0; recordId = null; draw(); figures.textContent = ""; } }, "New conversation");
@@ -81,9 +81,8 @@ function mount({ output, bar, settings }) {
         figures: [["", said], ["first token", firstAfter]],
         output: { type: "chat", name: "conversation.md", text: markdown() },
       });
-      figures.replaceChildren(
-        el("span", { class: "figure" }, said),
-        ` First token after ${((first - start) / 1000).toFixed(2)} s, model loading and prompt included; measured by this page.`);
+      figures.replaceChildren(el("p", { class: "figure" }, said,
+        el("small", {}, `First token after ${firstAfter}, the model's load and the prompt included; measured by this page.`)));
     } catch (err) {
       // A turn that got no answer is taken back, so that the next one does
       // not send it again; its text returns to the box.
