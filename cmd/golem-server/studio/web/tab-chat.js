@@ -62,7 +62,12 @@ function mount(work) {
         el("span", { class: "figure" }, rate ? `${rate.toFixed(1)} tokens a second` : `${tokens} tokens`),
         ` First token after ${((first - start) / 1000).toFixed(2)} s, model loading and prompt included; measured by this page.`);
     } catch (err) {
-      answer.text = "";
+      // A turn that got no answer is taken back, so that the next one does
+      // not send it again; its text returns to the box.
+      if (!answer.text) {
+        messages.splice(-2, 2);
+        text.value = prompt;
+      }
       figures.replaceChildren(el("span", { class: "error" }, err.message));
     }
     busy = false; send.disabled = false; draw();
