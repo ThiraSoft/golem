@@ -89,28 +89,39 @@ func speakLive(t *testing.T, e speech.Engine, body map[string]any) {
 	}
 }
 
-func TestLiveSpeechPocketFrench(t *testing.T) {
-	dir := liveDir(t, "GOLEM_TTS_POCKET", "hf/kyutai/pocket-tts-fr")
-	e, err := speech.Open(dir, speech.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
-	speakLive(t, e, map[string]any{"input": "Bonjour, ceci est un essai.", "voice": "estelle"})
+// Every Pocket TTS entry of the catalogue, with a voice it ships and, for
+// the gated builds, a clone.
+var pocketLive = []struct {
+	name, env, rel, text string
+	clone                bool
+}{
+	{"fr", "GOLEM_TTS_POCKET", "hf/kyutai/pocket-tts-fr", "Bonjour, ceci est un essai.", false},
+	{"fr-clone", "GOLEM_TTS_POCKET_CLONE", "hf/kyutai/pocket-tts-fr-clone", "Bonjour, ceci est un essai.", true},
+	{"en", "GOLEM_TTS_POCKET_EN", "hf/kyutai/pocket-tts-en", "Hello, this is a test.", false},
+	{"en-clone", "GOLEM_TTS_POCKET_EN_CLONE", "hf/kyutai/pocket-tts-en-clone", "Hello, this is a test.", true},
+	{"es", "GOLEM_TTS_POCKET_ES", "hf/kyutai/pocket-tts-es", "Hola, esto es una prueba.", false},
+	{"es-clone", "GOLEM_TTS_POCKET_ES_CLONE", "hf/kyutai/pocket-tts-es-clone", "Hola, esto es una prueba.", true},
 }
 
-func TestLiveSpeechPocketClone(t *testing.T) {
-	dir := liveDir(t, "GOLEM_TTS_POCKET_CLONE", "hf/kyutai/pocket-tts-fr-clone")
-	e, err := speech.Open(dir, speech.Options{})
-	if err != nil {
-		t.Fatal(err)
+func TestLiveSpeechPocket(t *testing.T) {
+	for _, c := range pocketLive {
+		t.Run(c.name, func(t *testing.T) {
+			dir := liveDir(t, c.env, c.rel)
+			e, err := speech.Open(dir, speech.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			if e.Info().Clone != c.clone {
+				t.Fatalf("clone = %v, want %v", e.Info().Clone, c.clone)
+			}
+			body := map[string]any{"input": c.text, "voice": "estelle"}
+			if c.clone {
+				body["voice"] = base64.StdEncoding.EncodeToString(repoFile(t, "testdata/audio/speech.wav"))
+			}
+			speakLive(t, e, body)
+		})
 	}
-	defer e.Close()
-	if !e.Info().Clone {
-		t.Fatal("the gated weights say they cannot clone")
-	}
-	clip := base64.StdEncoding.EncodeToString(repoFile(t, "testdata/audio/speech.wav"))
-	speakLive(t, e, map[string]any{"input": "Bonjour, ceci est un essai.", "voice": clip})
 }
 
 // Qwen3-TTS runs on the card.

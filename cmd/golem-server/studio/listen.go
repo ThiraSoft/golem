@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -230,14 +231,19 @@ func (l *Listen) events(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
+	// Each line carries its number: an EventSource that reconnects says the
+	// last it saw, and gets what came after rather than the whole again.
 	sent := 0
+	if n, err := strconv.Atoi(req.Header.Get("Last-Event-ID")); err == nil && n > 0 {
+		sent = n
+	}
 	for {
 		s.mu.Lock()
-		lines, done, more := s.lines[sent:], s.done, s.more
+		lines, done, more := s.lines[min(sent, len(s.lines)):], s.done, s.more
 		s.mu.Unlock()
 		for _, line := range lines {
-			fmt.Fprintf(w, "data: %s\n\n", strings.TrimSpace(line))
 			sent++
+			fmt.Fprintf(w, "id: %d\ndata: %s\n\n", sent, strings.TrimSpace(line))
 		}
 		if flusher != nil {
 			flusher.Flush()

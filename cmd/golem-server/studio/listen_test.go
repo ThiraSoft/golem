@@ -228,3 +228,32 @@ func TestListenIdleDoesNotCountASlowWrite(t *testing.T) {
 		t.Fatalf("the next piece, right after: %d %s (the session was ended during the slow write)", rec.Code, rec.Body)
 	}
 }
+
+// An EventSource that reconnects sends the last id it saw: it gets what
+// came after, not the session again from the start.
+func TestListenEventsResumeAfterLastEventID(t *testing.T) {
+	_, srv, _ := listenServer(t)
+	id := openSession(t, srv.URL)
+	ev := events(t, srv.URL, id)
+	for _, chunk := range []string{"ab", "cd"} {
+		postBytes(t, srv.URL+"/studio/api/listen/"+id+"/audio", "application/octet-stream", []byte(chunk)).Body.Close()
+		next(t, ev)
+	}
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/studio/api/listen/"+id+"/events", nil)
+	req.Header.Set("Last-Event-ID", "1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	sc := bufio.NewScanner(resp.Body)
+	var lines []string
+	for sc.Scan() && len(lines) < 2 {
+		if sc.Text() != "" {
+			lines = append(lines, sc.Text())
+		}
+	}
+	if len(lines) != 2 || lines[0] != "id: 2" || lines[1] != `data: {"text":"cd"}` {
+		t.Fatalf("resumed with %q", lines)
+	}
+}
