@@ -64,3 +64,36 @@ func TestCommand(t *testing.T) {
 		t.Errorf("got %q want %q", got, want)
 	}
 }
+
+// The speech tab draws its controls from these fields: an entry that can
+// neither name a voice nor clone one would draw nothing usable.
+func TestEmbeddedSpeechEntries(t *testing.T) {
+	want := map[string]bool{"pocket-tts-fr": false, "pocket-tts-fr-clone": true, "pocket-tts-en": false,
+		"pocket-tts-en-clone": true, "pocket-tts-es": false, "pocket-tts-es-clone": true, "qwen3-tts": true}
+	for _, e := range Embedded().Entries {
+		if e.Family != "speech" {
+			continue
+		}
+		clone, ok := want[e.ID]
+		if !ok {
+			t.Errorf("unexpected speech entry %q", e.ID)
+			continue
+		}
+		delete(want, e.ID)
+		if e.Clone != clone || len(e.Languages) == 0 {
+			t.Errorf("%s: clone %v, languages %v", e.ID, e.Clone, e.Languages)
+		}
+		if e.Clone && e.ClipSeconds[0] != 5 {
+			t.Errorf("%s: clip seconds %v", e.ID, e.ClipSeconds)
+		}
+		if !e.Clone && (len(e.Voices) == 0 || e.DefaultVoice == "") {
+			t.Errorf("%s: no voice to speak with", e.ID)
+		}
+		if e.ID == "qwen3-tts" && (!e.NeedsVoiceText || e.Args[len(e.Args)-1] != "-vulkan") {
+			t.Errorf("qwen3-tts: %+v", e)
+		}
+	}
+	for id := range want {
+		t.Errorf("missing speech entry %q", id)
+	}
+}
