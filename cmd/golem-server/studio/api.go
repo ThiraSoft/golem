@@ -164,6 +164,7 @@ func Handler(cfg Config, c *Catalog, d *Downloads, s *Supervisor, r *Router, h *
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "checked": n})
 	})
 	mux.Handle("GET /studio/api/events", h)
+	NewListen(r).Mount(mux)
 	mux.HandleFunc("GET /v1/models", r.Models)
 	for _, p := range []string{"/v1/", "/api/embed", "/api/embeddings", "/synth", "/job", "/health", "/props"} {
 		mux.Handle(p, r)
@@ -186,7 +187,11 @@ func sameSite(next http.Handler) http.Handler {
 				}
 			}
 			if r.Method == http.MethodPost {
-				if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/json" {
+				mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+				// A piece of microphone is not JSON; octet-stream needs a
+				// preflight too, which this server never grants.
+				audio := strings.HasPrefix(r.URL.Path, "/studio/api/listen/") && strings.HasSuffix(r.URL.Path, "/audio") && mt == "application/octet-stream"
+				if mt != "application/json" && !audio {
 					refuse(w, http.StatusUnsupportedMediaType, "the studio's actions take JSON")
 					return
 				}
