@@ -2,6 +2,7 @@ package studio
 
 import (
 	"bufio"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -61,5 +62,25 @@ func TestHubSlowSubscriberDoesNotBlock(t *testing.T) {
 	}
 	if d := time.Since(start); d > 100*time.Millisecond {
 		t.Fatalf("1000 publishes took %v", d)
+	}
+}
+
+// Close ends every stream, so that a shutdown does not wait on open pages.
+func TestHubCloseEndsStreams(t *testing.T) {
+	h := NewHub()
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	h.Close()
+	done := make(chan struct{})
+	go func() { io.Copy(io.Discard, resp.Body); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("stream still open after Close")
 	}
 }

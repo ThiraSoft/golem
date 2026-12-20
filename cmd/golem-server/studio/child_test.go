@@ -344,3 +344,24 @@ func TestChildEnvWithoutFamilies(t *testing.T) {
 		t.Fatalf("%v", env)
 	}
 }
+
+// Once closed, the supervisor starts nothing: a change queued at shutdown
+// must not leave a child behind the parent.
+func TestLoadAfterCloseRefused(t *testing.T) {
+	s := newFakeSupervisor(t)
+	a := fakeEntry(t, "a")
+	if err := s.Load(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if alive(pidOf(t, a)) {
+		t.Fatal("child alive after Close")
+	}
+	b := fakeEntry(t, "b")
+	if err := s.Load(context.Background(), b); err == nil {
+		t.Fatal("loaded after Close")
+	}
+	if pidOf(t, b) != 0 {
+		t.Fatal("a child was started after Close")
+	}
+}

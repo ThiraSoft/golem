@@ -225,6 +225,7 @@ func Run(cfg Config) error {
 		fmt.Fprintln(os.Stderr, "downloads are off: not on the loopback (-downloads allows them)")
 	}
 	srv := &http.Server{Handler: Handler(cfg, c, d, sup, router, hub)}
+	srv.RegisterOnShutdown(hub.Close)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	errs := make(chan error, 1)
@@ -236,7 +237,7 @@ func Run(cfg Config) error {
 		srv.Shutdown(shutdown)
 		cancel()
 	}
-	sup.Stop()
+	sup.Close()
 	if errors.Is(err, http.ErrServerClosed) {
 		err = nil
 	}

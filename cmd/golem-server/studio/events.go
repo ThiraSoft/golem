@@ -17,9 +17,14 @@ type Hub struct {
 	mu       sync.Mutex
 	subs     map[chan []byte]struct{}
 	snapshot func() []Event
+	closed   chan struct{}
+	once     sync.Once
 }
 
-func NewHub() *Hub { return &Hub{subs: map[chan []byte]struct{}{}} }
+func NewHub() *Hub { return &Hub{subs: map[chan []byte]struct{}{}, closed: make(chan struct{})} }
+
+// Close ends every stream, at shutdown.
+func (h *Hub) Close() { h.once.Do(func() { close(h.closed) }) }
 
 // SetSnapshot sets what a new listener gets first: the state as it is now.
 func (h *Hub) SetSnapshot(f func() []Event) {
@@ -83,6 +88,8 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-h.closed:
 			return
 		case b := <-c:
 			if !send(b) {

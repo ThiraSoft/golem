@@ -46,7 +46,8 @@ type Supervisor struct {
 	argv0     []string      // tests run the test binary as the child
 	termGrace time.Duration // between SIGTERM and SIGKILL
 
-	loads sync.Mutex // one Load or Stop at a time
+	loads  sync.Mutex // one Load or Stop at a time
+	closed bool       // under loads: Close was called, nothing starts again
 
 	mu          sync.Mutex
 	state       ChildState
@@ -143,6 +144,9 @@ func (s *Supervisor) addLog(line string) {
 func (s *Supervisor) Load(ctx context.Context, e Entry) error {
 	s.loads.Lock()
 	defer s.loads.Unlock()
+	if s.closed {
+		return errors.New("the server is shutting down")
+	}
 
 	s.mu.Lock()
 	if s.state.ID == e.ID && s.state.State == "ready" {
@@ -292,6 +296,19 @@ func (s *Supervisor) Stop() error {
 	defer s.loads.Unlock()
 	s.stopChild()
 	return nil
+}
+
+// Close stops the child for good: no Load starts another after it.
+func (s *Supervisor) Close() {
+	s.mu.Lock()
+	if s.cancelStart != nil {
+		s.cancelStart()
+	}
+	s.mu.Unlock()
+	s.loads.Lock()
+	defer s.loads.Unlock()
+	s.closed = true
+	s.stopChild()
 }
 
 // stopChild ends the child's process group and waits until it is reaped.
