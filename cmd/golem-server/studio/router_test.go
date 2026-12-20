@@ -352,3 +352,54 @@ func TestSystemoneTakesChatModel(t *testing.T) {
 		t.Fatalf("%v %v", e.ID, err)
 	}
 }
+
+// A probe never joins the queue: with YuE2 in the card and a change to the
+// chat model waiting, it is answered or refused, and asks for no load.
+func TestProbeNeverQueues(t *testing.T) {
+	f := newRouterFixture(t, time.Minute)
+	m := fakeEntry(t, "m")
+	m.Family = "music"
+	m.Files = []File{{Dest: "files/m", Size: 1}}
+	writeSized(t, filepath.Join(f.s.root, "files/m"), 1)
+	f.r.cat = catalogOf(f.a, f.b, f.c, m)
+	f.r.Rescan()
+	srv := httptest.NewServer(f.r)
+	defer srv.Close()
+	resp, _ := http.Post(srv.URL+"/synth", "application/json", strings.NewReader(`{}`))
+	resp.Body.Close()
+	synth := make(chan struct{})
+	go func() { // a song in flight
+		resp, err := http.Post(srv.URL+"/slow?ms=800", "application/json", strings.NewReader(`{"model":"m"}`))
+		if err == nil {
+			resp.Body.Close()
+		}
+		close(synth)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	chat := make(chan struct{})
+	go func() { // waits for the song, then takes the card
+		resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"a"}`))
+		if err == nil {
+			resp.Body.Close()
+		}
+		close(chat)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	resp, err := http.Get(srv.URL + "/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	f.r.mu.Lock()
+	n := len(f.r.queue)
+	f.r.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("queue %d after a probe", n)
+	}
+	<-synth
+	<-chat
+	time.Sleep(200 * time.Millisecond)
+	if st := f.s.State(); st.ID != "a" {
+		t.Fatalf("the probe brought YuE2 back: %+v", st)
+	}
+}

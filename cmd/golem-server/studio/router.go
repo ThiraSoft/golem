@@ -211,10 +211,20 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if probesMusic(req) {
-		if st := r.sup.State(); st.State != "ready" || r.familyOf(st.ID) != "music" {
+		// A probe never joins the queue: it reads the music model that is in
+		// the card now, or is told there is none.
+		st := r.sup.State()
+		addr, release, ok := r.sup.Acquire()
+		if !ok || addr != st.Addr || st.State != "ready" || r.familyOf(st.ID) != "music" {
+			if ok {
+				release()
+			}
 			refuse(w, http.StatusServiceUnavailable, "no music model is loaded: a song request (/synth) loads one")
 			return
 		}
+		defer release()
+		r.forward(w, req, addr, body, st.ID)
+		return
 	}
 	e, err := r.resolve(req.URL.Path, requestModel(req.Header.Get("Content-Type"), body))
 	var wrong *ErrWrongFamily
@@ -234,6 +244,11 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	defer release()
+	r.forward(w, req, addr, body, e.ID)
+}
+
+// forward hands the request, its body held, to the child at addr.
+func (r *Router) forward(w http.ResponseWriter, req *http.Request, addr string, body []byte, id string) {
 	target := &url.URL{Scheme: "http", Host: addr}
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -244,7 +259,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		},
 		FlushInterval: -1,
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			refuse(w, http.StatusBadGateway, fmt.Sprintf("%s: %v", e.ID, err))
+			refuse(w, http.StatusBadGateway, fmt.Sprintf("%s: %v", id, err))
 		},
 	}
 	proxy.ServeHTTP(w, req)
