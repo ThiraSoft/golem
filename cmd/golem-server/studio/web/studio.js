@@ -252,8 +252,12 @@ const kept = {};
 const history = { family: null, filter: null, card: null, list: null, chips: null };
 history.list = el("div", { class: "records", role: "list" });
 history.chips = el("div", { class: "chips" });
-history.card = card("History", history.chips, history.list,
-  el("button", { class: "quiet", onclick: async () => { if (confirm("Forget every output kept in this browser?")) await clearRecords(); } }, "Clear the history"));
+// Clear forgets what the chips show: one family, or all of it.
+history.clear = el("button", { class: "quiet", onclick: async () => {
+  const f = history.filter === "all" ? null : history.family;
+  if (confirm(f ? `Forget the ${labelOf(f)} outputs kept in this browser?` : "Forget every output kept in this browser?")) await clearRecords(f);
+} }, "Clear the history");
+history.card = card("History", history.chips, history.list, history.clear);
 onHistory(() => renderHistory());
 
 const labelOf = (f) => (families.find(([g]) => g === f) || [f, f])[1];
@@ -269,6 +273,7 @@ async function renderHistory() {
   for (const u of thumbs.splice(0)) URL.revokeObjectURL(u);
   if (!historyAvailable()) {
     history.chips.replaceChildren();
+    history.clear.hidden = true;
     history.list.replaceChildren(el("p", { class: "empty" }, "This browser keeps no history here (a private window, or storage refused): outputs are not kept."));
     return;
   }
@@ -279,6 +284,8 @@ async function renderHistory() {
     ...families.filter(([f]) => present.includes(f) || f === history.family).map(([f, l]) =>
       el("button", { type: "button", class: "chip", "aria-pressed": String(shown === f), onclick: () => { history.filter = null; history.family = f; renderHistory(); } }, l)));
   const mine = records.filter((r) => !shown || r.family === shown);
+  history.clear.textContent = shown ? `Clear ${labelOf(shown)}` : "Clear all";
+  history.clear.hidden = !mine.length;
   if (!mine.length) {
     history.list.replaceChildren(el("p", { class: "empty" }, records.length ? "Nothing of this family yet." : "What you make is kept here, in this browser."));
     return;

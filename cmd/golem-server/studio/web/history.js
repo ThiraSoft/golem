@@ -85,8 +85,16 @@ export async function deleteRecord(id) {
   changed();
 }
 
-export async function clearRecords() {
-  try { await tx("readwrite", (s) => s.clear()); } catch {}
+// clearRecords forgets every record, or those of one family.
+export async function clearRecords(family) {
+  try {
+    if (!family) {
+      await tx("readwrite", (s) => s.clear());
+    } else {
+      const ids = (await listRecords()).filter((r) => r.family === family).map((r) => r.id);
+      await tx("readwrite", (s) => { for (const id of ids) s.delete(id); });
+    }
+  } catch {}
   changed();
 }
 
