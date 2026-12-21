@@ -75,6 +75,9 @@ function el(tag, props = {}, ...kids) {
 const gb = (bytes) => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`;
 const size = (e) => e.files.reduce((n, f) => n + f.size, 0);
 const nameOf = (id) => (state.entries.find((e) => e.id === id) || { name: id }).name;
+// The child may hold several models at once, a group a client asked for.
+const inCard = (id) => (state.child.members || [state.child.id]).includes(id);
+const childName = (c) => (c.members && c.members.length ? c.members : [c.id]).map(nameOf).join(" + ");
 
 async function loadCatalog() {
   const c = await (await api("/studio/api/catalog")).json();
@@ -82,11 +85,12 @@ async function loadCatalog() {
   state.downloadsAllowed = c.downloads_allowed;
   state.root = c.root;
   if (!state.family) {
-    const loaded = state.entries.find((e) => e.id === state.child.id);
+    const loaded = state.entries.find((e) => inCard(e.id));
     const asked = families.some(([f]) => f === location.hash.slice(1)) && location.hash.slice(1);
     state.family = asked || (loaded && loaded.family) || "chat";
   }
   render();
+  renderCard(); // the card's names, if the child was told before the catalogue
 }
 
 function render() {
@@ -100,7 +104,7 @@ function renderFamilies() {
   nav.replaceChildren(...families
     .filter(([f]) => state.tabs[f] || state.entries.some((e) => e.family === f))
     .map(([f, label]) => {
-      const live = state.child.state === "ready" && state.entries.some((e) => e.id === state.child.id && e.family === f);
+      const live = state.child.state === "ready" && state.entries.some((e) => inCard(e.id) && e.family === f);
       return el("button", {
         "aria-current": f === state.family ? "page" : null,
         onclick: () => { state.family = f; location.hash = f; render(); },
@@ -151,7 +155,7 @@ function renderShelf() {
   if (!of.length) $("shelf").replaceChildren(el("p", { class: "empty" }, "No model of this family in the catalogue."));
   // Folded, the card says which model runs and whether it is in the card;
   // it opens by itself when nothing of the family is on disk.
-  const loaded = chosen && state.child.id === chosen.id && state.child.state === "ready";
+  const loaded = chosen && inCard(chosen.id) && state.child.state === "ready";
   $("chosen").replaceChildren(chosen ? el("span", {}, chosen.name, el("small", {}, loaded ? " · in the card" : " · on disk"))
     : el("span", { class: "absent" }, "none on disk"));
   const card = $("model-card");
@@ -164,7 +168,7 @@ function renderShelf() {
 function modelRow(e, chosen) {
   const d = state.downloads[e.id];
   const present = e.status.present;
-  const loaded = state.child.id === e.id && state.child.state === "ready";
+  const loaded = inCard(e.id) && state.child.state === "ready";
   const where = e.card_gb ? `, ${e.card_gb} GB on the card` : e.family === "embed" ? ", runs on the processor" : "";
   const about = el("div", { class: "about" }, `${gb(size(e))}${where}.`, e.notes ? ` ${e.notes}.` : "",
     e.licence && e.licence.url ? [" ", el("a", { href: e.licence.url, target: "_blank", rel: "noreferrer" }, e.licence.name || "Licence"), "."] : null);
@@ -197,7 +201,7 @@ function modelRow(e, chosen) {
     note.push(el("div", { class: "note" }, "Downloads are off on this server. Put these files in ", el("code", {}, state.root), ": ",
       ...e.status.missing.map((m, i) => [i ? ", " : "", el("code", {}, m)])));
   }
-  if (state.child.id === e.id && state.child.state === "failed") {
+  if (inCard(e.id) && state.child.state === "failed") {
     note.push(el("div", { class: "note bad" }, `It did not start: ${state.child.error}. `,
       el("a", { href: "#", onclick: (ev) => { ev.preventDefault(); showLog(); } }, "Show the log")));
   }
@@ -594,23 +598,25 @@ function renderCard() {
   switch (c.state) {
     case "starting":
       seam.classList.add("loading");
-      card.replaceChildren("Loading ", el("strong", {}, nameOf(c.id)), "…");
+      card.replaceChildren("Loading ", el("strong", {}, childName(c)), "…");
       break;
     case "ready":
       seam.classList.add("on");
-      card.replaceChildren(el("strong", {}, nameOf(c.id)), ` holds the card, loaded in ${c.load_seconds.toFixed(1)} s.`);
+      card.replaceChildren(el("strong", {}, childName(c)), ` ${c.members && c.members.length > 1 ? "hold" : "holds"} the card, loaded in ${c.load_seconds.toFixed(1)} s.`);
       break;
     case "stopping":
       seam.classList.add("loading");
-      card.replaceChildren("Putting ", el("strong", {}, nameOf(c.id)), " away…");
+      card.replaceChildren("Putting ", el("strong", {}, childName(c)), " away…");
       break;
     case "failed":
       seam.classList.add("failed");
-      card.replaceChildren(el("strong", {}, nameOf(c.id)), " did not start.");
+      card.replaceChildren(el("strong", {}, childName(c)), " did not start.");
       break;
     default:
       card.textContent = "The card is free.";
   }
+  // On a phone the line is cut after three lines; the whole of it is here.
+  card.title = card.textContent;
 }
 
 // renderBusy shows a change of model waiting for the child to end work no
