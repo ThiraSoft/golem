@@ -239,3 +239,20 @@ func TestStateMembers(t *testing.T) {
 		t.Fatalf("stopped: %#v", m)
 	}
 }
+
+// The studio's load takes a group as a request's model does, so that a
+// client can put its models in the card before its first request.
+func TestLoadRouteTakesAGroup(t *testing.T) {
+	f := newGroupFixture(t)
+	a := newAPIFixtureOn(t, false, f.routerFixture)
+	rec := do(t, a.h, "POST", "/studio/api/load", `{"id":"d+a"}`)
+	if rec.Code != http.StatusOK || f.s.State().ID != "a+d" {
+		t.Fatalf("%d %s %+v", rec.Code, rec.Body, f.s.State())
+	}
+	if rec := do(t, a.h, "POST", "/studio/api/load", `{"id":"a+a2"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("same family: %d %s", rec.Code, rec.Body)
+	}
+	if rec := do(t, a.h, "POST", "/studio/api/load", `{"id":"a+zz"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown member: %d %s", rec.Code, rec.Body)
+	}
+}

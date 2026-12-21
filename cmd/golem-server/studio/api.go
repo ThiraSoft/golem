@@ -115,7 +115,22 @@ func Handler(cfg Config, c *Catalog, d *Downloads, s *Supervisor, r *Router, h *
 		writeJSON(w, http.StatusOK, map[string]any{"entries": items, "downloads_allowed": cfg.Downloads, "root": cfg.Root})
 	})
 	mux.HandleFunc("POST /studio/api/load", func(w http.ResponseWriter, req *http.Request) {
-		e, ok := find(readID(req))
+		id := readID(req)
+		e, ok := find(id)
+		if !ok && strings.Contains(id, "+") {
+			// A group, as a request names one: its models load together.
+			present := r.Present()
+			g, err := r.group(splitModels([]string{id}, present), present)
+			if badRequest(err) {
+				refuse(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if err != nil {
+				refuse(w, http.StatusNotFound, err.Error())
+				return
+			}
+			e, ok = g, true
+		}
 		if !ok {
 			refuse(w, http.StatusNotFound, "no such model")
 			return
