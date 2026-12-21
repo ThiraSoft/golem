@@ -133,6 +133,62 @@ huggingface.co only and keeps it nowhere.
 on the processor. The family flags (`-model`, `-krea2`…) cannot be given with
 `-models`: started on one model, the server works as it always has.
 
+### The studio's API
+
+The page drives the server through `/studio/api/`, and so can any other
+client. A change (POST, DELETE) whose `Origin` is another host is refused
+with 403, and a POST body must be `application/json` (415 otherwise), the
+microphone's pieces excepted: no other site's page can act on the studio.
+Refusals are JSON, `{"error": {"message": …}}`, as on the model routes.
+
+| route | what it does |
+|---|---|
+| `GET /studio/api/catalog` | every model, catalogued or found, with what is on disk: `{"entries": [...], "downloads_allowed": bool, "root": DIR}` |
+| `POST /studio/api/load` `{"id": …}` | puts that model, or a group (`"a+b"`), in the card and answers the child's state once it is ready; 404 for an unknown id, 424 when its files are missing |
+| `POST /studio/api/stop` | frees the card; answers the child's state |
+| `POST /studio/api/busy/cancel` | gives up what keeps the child busy (the songs generating, or else the results nobody fetched); answers the busy state |
+| `GET /studio/api/log` | the child's last 200 lines: `{"lines": [...]}` |
+| `POST /studio/api/download` `{"id": …}` | starts or resumes a model's download: 202, 403 when downloads are off, 404 for an id not in the catalogue, 507 when the disk is short |
+| `DELETE /studio/api/download/{id}` | cancels it: 204 |
+| `POST /studio/api/verify/{id}` | hashes the model's files against the catalogue: `{"ok": bool, "checked": n, "error": …}` |
+| `GET /studio/api/loras` | the LoRAs in `DIR/models/loras`: `{"loras": [{"name", "size"}]}` |
+| `GET /studio/api/events` | server-sent events, below |
+| `POST /studio/api/listen?model=…` | opens a live transcription: `{"id": …}`; 409 while another runs |
+| `POST /studio/api/listen/{id}/audio` | a piece of microphone, as `application/octet-stream`, the live route's PCM, 1 MiB at most: 204, 410 once ended |
+| `GET /studio/api/listen/{id}/events` | the live route's NDJSON lines as server-sent events, each numbered so that a reconnecting `EventSource` (`Last-Event-ID`) resumes after the last it saw; the stream ends with the transcription |
+| `POST /studio/api/listen/{id}/end` | ends the audio; the final text follows on the events: 204 |
+| `GET /studio/api/listen/{id}` | `{"id", "running": true}` while it runs, 404 after |
+| `GET /studio/face/{name}` | the face demo's files once `tha3` is downloaded: `morgane.png`, `morgane_hd.png`, `nyx.wav` |
+
+A catalogue entry is `id`, `family`, `name`, `notes`, `licence` (`name`,
+`url`, `gated`), `card_gb` (what it takes of the card), `files` (`url`,
+`dest` under `DIR`, `size`, `sha256`), the speech entries' `voices`,
+`default_voice`, `clone`, `clip_seconds`, `needs_voice_text` and `languages`,
+and its `status`: `present`, `missing` (the dests), `missing_bytes`, and of
+those what the Hugging Face cache holds, `cached_files` and `cached_bytes`.
+The listing checks sizes only; `verify` reads the hashes.
+
+The child's state is `{"id", "members", "state", "since", "error",
+"load_seconds"}`, `state` one of `stopped`, `starting`, `ready`, `stopping`,
+`failed`, and `members` the models of the group in the card. The busy state
+is `{"id", "next", "why"}`: the child, the model waiting for the card, and
+the child's own words (`"1 song running"`), `why` empty when nothing waits.
+
+Each event of `/studio/api/events` is one `data:` line of JSON,
+`{"kind", "data"}`. A new listener first gets the state as it is (a `child`,
+a `busy`, and a `download` for each download known), then:
+
+| kind | data |
+|---|---|
+| `child` | the child's state, at every change |
+| `busy` | the busy state, when a change of model starts or stops waiting |
+| `download` | `{"id", "state", "file", "done", "total", "rate", "error", "licence_url"}`; `state` one of `queued`, `running`, `done`, `failed`, `cancelled`, `rate` in bytes a second, `licence_url` set when a gated file was refused |
+| `catalog` | the id of a model whose download just finished: list the catalogue again |
+| `idle` | `{"id", "after"}`: the card was freed after that long without a request |
+
+A listener that does not keep up loses events; the next one, or a reload,
+brings it level.
+
 ## Tools
 
 Declare them the way the API declares them, and the calls come back the way it
@@ -862,6 +918,21 @@ counts against the idle timer.
 | `-n` | most tokens for one answer, when the request names no `max_tokens` |
 | `-cache-ttl` | forget a conversation's tokens after this long idle; `0` never |
 | `-checkpoints` | copies of a recurrent model's state each conversation keeps; 3 by default, and the card may grant fewer |
+| `-assistant` | a drafter in a file of its own, or `GOLEM_ASSISTANT`: a gemma4-assistant GGUF for Gemma 4, the `mtp-*.gguf` prediction block of a plain Qwen4 quant, or a Qwen3.8 27B's for a qwen35 model published without one, such as Bonsai |
+| `-draft-n` | tokens drafted a step, each past the first only when the one before is sure (`GOLEM_DRAFT_P_MIN`); 0, the default, takes the model's own |
+| `-builtin-template` | write conversations with golem's own template rather than the file's |
+| `-krea2` | a ComfyUI directory holding Krea 2's three files, or `GOLEM_KREA2`, for `/v1/images/generations` |
+| `-krea2-keep` | keep Krea 2's DiT on the card between pictures |
+| `-flux3` | a ComfyUI directory holding FLUX 3's three files, or `GOLEM_FLUX3`, for `/v1/images/generations` |
+| `-flux3-keep` | keep FLUX 3's DiT on the card between pictures |
+| `-wan` | a ComfyUI directory holding Wan 2.2's image to video files, or `GOLEM_WAN`, for `/v1/videos/generations` |
+| `-talk` | a ComfyUI directory holding InfiniteTalk's files, or `GOLEM_TALK`, for `/v1/videos/talk` ([its API](../../docs/infinitetalk-api.md)); it shares `-wan`'s pipeline when both are given |
+| `-stt-parallel` | transcriptions carried at once, stepped together; 1 by default |
+| `-models` | serve every model of a directory on demand, with the studio at `/`, or `GOLEM_MODELS` ([Models on demand](#models-on-demand)) |
+| `-downloads` | with `-models`, allow downloads from the page when not listening on the loopback |
+| `-switch-timeout` | with `-models`, how long a request waits for its model; 10 minutes by default |
+| `-idle` | with `-models`, free the card after this long without a request while no work runs; 30 minutes by default, `0` never |
+| `-version` | print the version and exit |
 
 Sampling follows the file's own values unless the request names `temperature`,
 `top_p`, `top_k` or `seed`.
