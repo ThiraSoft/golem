@@ -71,6 +71,22 @@ fetched. It never gives a song up on its own: the studio shows the wait and
 offers to cancel the song (or drop the result), and "Free the card" goes past
 it. A request that times out meanwhile is told what holds the card.
 
+A request may name several models at once, to be loaded together in one
+child: `"model": ["bonsai-2-27b", "kyutai-stt", "nomic-embed-v2"]`, or the same
+as one string, `"bonsai-2-27b+kyutai-stt+nomic-embed-v2"`, which any OpenAI
+client can send. While that group is in the card, a request naming the group
+or any one of its models goes straight to it: an embedding for
+`nomic-embed-v2` does not put the chat model away. A group takes one model of
+each family (two chat models are refused with 400), and the families the
+engine cannot hold in one process (video or music with a chat model) fail to
+start with the child's own message. `/v1/models` marks every model of the
+group `loaded`.
+
+After `-idle` (30 minutes) without a request, while no song, synthesis or
+live transcription runs and no other model is waiting, the child is put away
+and the card is free for other programs; the next request loads its model
+again. `-idle 0` keeps the model until another is wanted.
+
 Changing model costs the new model's load: about a second and a
 half for Qwen3 4B, under a second for Krea 2, whose DiT is read at its first
 picture, measured on an RX 9070 XT from the page cache.

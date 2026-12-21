@@ -61,6 +61,7 @@ type Supervisor struct {
 	gen         int           // counts Stop and Close: a Load asked before one is void
 	idle        chan struct{} // closed when inflight drops to 0
 	members     []string      // the entry's models, for its states
+	lastActive  time.Time     // the last request's start or end, or the start of the child
 }
 
 // memberIDs are the models e puts in the card.
@@ -106,12 +107,14 @@ func (s *Supervisor) Acquire() (addr string, release func(), ok bool) {
 		s.idle = make(chan struct{})
 	}
 	s.inflight++
+	s.lastActive = time.Now()
 	var once sync.Once
 	return s.state.Addr, func() {
 		once.Do(func() {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			s.inflight--
+			s.lastActive = time.Now()
 			if s.inflight == 0 {
 				close(s.idle)
 			}
@@ -328,6 +331,7 @@ func (s *Supervisor) LoadAt(ctx context.Context, e Entry, gen int) error {
 	if s.cmd != cmd {
 		return fmt.Errorf("%s stopped while starting", e.ID)
 	}
+	s.lastActive = time.Now()
 	s.setState(ChildState{ID: e.ID, State: "ready", Addr: addr, LoadSeconds: time.Since(start).Seconds()})
 	return nil
 }
@@ -405,4 +409,33 @@ func childEnv(env []string) []string {
 		}
 	}
 	return out
+}
+
+// Touch counts the child as used now: work of its own that no request
+// holds, such as a song generating.
+func (s *Supervisor) Touch() {
+	s.mu.Lock()
+	s.lastActive = time.Now()
+	s.mu.Unlock()
+}
+
+// StopIdle puts the ready child away if no request is in flight and none
+// was for d, and says whether it did. Unlike Stop it voids no load asked
+// before it: a request arriving as it fires loads the model again.
+func (s *Supervisor) StopIdle(d time.Duration) bool {
+	s.loads.Lock()
+	defer s.loads.Unlock()
+	s.mu.Lock()
+	idle := s.state.State == "ready" && s.inflight == 0 && time.Since(s.lastActive) >= d
+	if idle {
+		// In the same hold of the lock: from here Acquire refuses, so no
+		// request reaches a child being put away.
+		s.setState(ChildState{ID: s.state.ID, State: "stopping"})
+	}
+	s.mu.Unlock()
+	if !idle {
+		return false
+	}
+	s.stopChild()
+	return true
 }

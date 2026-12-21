@@ -69,6 +69,7 @@ func main() {
 	modelsDir := flag.String("models", os.Getenv("GOLEM_MODELS"), "serve every model of this directory on demand: a request names its model, the server changes model when it must, and the studio page is at / (or GOLEM_MODELS)")
 	downloads := flag.Bool("downloads", false, "with -models, allow downloading models from the page even when not listening on the loopback")
 	switchTimeout := flag.Duration("switch-timeout", 10*time.Minute, "with -models, how long a request waits for its model to be loaded")
+	idle := flag.Duration("idle", 30*time.Minute, "with -models, free the card after this long without a request, while no work runs (a song, a synthesis, a live transcription); 0 keeps the model until another is wanted")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: %s [options]\n", filepath.Base(os.Args[0]))
 		flag.PrintDefaults()
@@ -105,6 +106,7 @@ func main() {
 		if err := studio.Run(studio.Config{
 			Addr: *addr, Root: *modelsDir, Downloads: studio.DownloadsAllowed(*addr, *downloads),
 			Overrides: o, Token: os.Getenv("HF_TOKEN"), SwitchTimeout: *switchTimeout,
+			Idle: *idle,
 		}); err != nil {
 			fail(err)
 		}
@@ -619,7 +621,7 @@ func modelsConflict(set map[string]bool, isDefault bool) error {
 			return fmt.Errorf("%s serves the models of its directory on demand: drop -%s", via, f)
 		}
 	}
-	used := map[string]bool{"models": true, "addr": true, "downloads": true, "switch-timeout": true,
+	used := map[string]bool{"models": true, "addr": true, "downloads": true, "switch-timeout": true, "idle": true,
 		"vulkan": true, "context": true, "parallel": true}
 	for f := range set {
 		if !used[f] {

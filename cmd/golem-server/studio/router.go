@@ -113,6 +113,7 @@ type Router struct {
 	rescans int // Rescans so far: a scan begun before one is stale
 
 	busyEvery time.Duration // how often a busy child is asked again
+	idleEvery time.Duration // how often idleLoop looks at the child
 	busy      BusyState
 	poke      chan struct{}      // wakes a wait on a busy child: a cancel, a Stop
 	hook      func(stage string) // tests: drive's "busy-waited", "loading"
@@ -894,4 +895,40 @@ func (r *Router) group(ids []string, present []Entry) (Entry, error) {
 	g.ID = strings.Join(ids2, "+")
 	g.Name = strings.Join(names, " + ")
 	return g, nil
+}
+
+// idleLoop gives the card back once the child has had nothing to do for d:
+// no request in flight or made, no work of its own (/busy), no change of
+// model waiting. It runs until ctx ends.
+func (r *Router) idleLoop(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		return // the model stays until another is wanted
+	}
+	every := r.idleEvery
+	if every <= 0 {
+		every = 5 * time.Second
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		r.mu.Lock()
+		queued := len(r.queue) > 0
+		r.mu.Unlock()
+		st := r.sup.State()
+		if queued || st.State != "ready" {
+			continue
+		}
+		if childBusy(st.Addr) != "" {
+			r.sup.Touch()
+			continue
+		}
+		if r.sup.StopIdle(d) && r.hub != nil {
+			r.hub.Publish(Event{Kind: "idle", Data: map[string]any{"id": st.ID, "after": d.String()}})
+		}
+	}
 }

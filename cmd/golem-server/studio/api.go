@@ -28,6 +28,9 @@ type Config struct {
 	Overrides     Overrides
 	Token         string
 	SwitchTimeout time.Duration
+	// Idle frees the card after this long without a request while no work
+	// runs; 0 keeps the model until another is wanted.
+	Idle time.Duration
 	// HFCache is the Hugging Face hub cache whose files are linked rather
 	// than fetched; Run finds it when empty.
 	HFCache string
@@ -268,6 +271,10 @@ func Run(cfg Config) error {
 	defer stop()
 	errs := make(chan error, 1)
 	go func() { errs <- srv.Serve(ln) }()
+	if cfg.Idle > 0 {
+		fmt.Fprintf(os.Stderr, "the card is freed after %s without a request\n", cfg.Idle)
+	}
+	go router.idleLoop(ctx, cfg.Idle)
 	select {
 	case err = <-errs:
 	case <-ctx.Done():

@@ -41,7 +41,7 @@ func TestModelsRefusesIgnoredFlag(t *testing.T) {
 			t.Errorf("-models with -%s accepted", f)
 		}
 	}
-	for _, f := range []string{"addr", "downloads", "switch-timeout", "vulkan", "context", "parallel"} {
+	for _, f := range []string{"addr", "downloads", "switch-timeout", "idle", "vulkan", "context", "parallel"} {
 		if err := modelsConflict(map[string]bool{"models": true, f: true}, false); err != nil {
 			t.Errorf("-models with -%s refused: %v", f, err)
 		}
