@@ -63,6 +63,7 @@ type pocket struct {
 
 	mu     sync.Mutex // the engine holds state: one utterance at a time
 	loaded map[string]*pockettts.Voice
+	cloned *clones[*pockettts.Voice]
 }
 
 func openPocket(dir string, o Options) (*pocket, error) {
@@ -86,7 +87,8 @@ func openPocket(dir string, o Options) (*pocket, error) {
 		return nil, fmt.Errorf("voice %q is not among the checkpoint's: %s", def, strings.Join(voices, ", "))
 	}
 	p := &pocket{dir: dir, lang: lang, engine: engine, loaded: map[string]*pockettts.Voice{},
-		info: Info{Voices: voices, Default: def, Clone: engine.CanClone(), Languages: []string{lang.Name}}}
+		cloned: newClones[*pockettts.Voice](keptClones),
+		info:   Info{Voices: voices, Default: def, Clone: engine.CanClone(), Languages: []string{lang.Name}}}
 	if p.info.Clone {
 		p.info.ClipSeconds = pocketClipSeconds
 	}
@@ -130,7 +132,7 @@ func (p *pocket) Speak(ctx context.Context, r Request, frame func([]float32) err
 		if err := checkClip(r.Clip, p.info.ClipSeconds); err != nil {
 			return "", false, err
 		}
-		v, err := p.engine.VoiceFromSamples(r.Clip)
+		v, err := p.cloned.get(r.Clip, func() (*pockettts.Voice, error) { return p.engine.VoiceFromSamples(r.Clip) })
 		if err != nil {
 			return "", false, refuse("voice: %v", err)
 		}
