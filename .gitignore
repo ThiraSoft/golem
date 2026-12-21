@@ -84,3 +84,5 @@ __pycache__/
 /ref/flux3/workflows/*.jpg
 
 /testdata/qwen3tts/
+
+/.superpowers/
