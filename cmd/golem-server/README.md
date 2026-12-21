@@ -794,6 +794,52 @@ request whose codes are drawn with guidance (`cot` off, or a `cfg_scale`
 other than 1), which allocates the second cache slot and keeps it. Because of this memory footprint, `-yue2` cannot be combined
 with `-model`, `-krea2`, or `-flux3` on the card.
 
+## Faces
+
+With `-face <dir>` (or `GOLEM_FACE`), the directory of Talking Head Anime 3's
+converted networks, the server animates characters live: a picture, the
+voice it speaks, an emotion a line, and frames out on the clock of that
+voice. The mouth follows the voice's loudness; blinks, glances, breathing,
+the head's postures, a face for each emotion and a camera that moves with
+them are the server's, so a client that sends nothing still gets a living
+face. It sits beside a conversation model, a transcriber, a voice and an
+embedder; it takes no family that fills the card (pictures, video, songs).
+
+`GET /v1/face/emotions` lists the eighteen emotions (`name`, `label`, the
+`anchors` sentences a client may compare a sentence's embedding with), the
+`instructions` that ask a model to tag its sentences (`[joy] Hello.`), and
+THA3's picture `rule`.
+
+`GET /v1/face/live` is a WebSocket, one face a connection; `?scale=1..4`
+(2 by default) sizes the frames, `?background=rrggbb` lays the picture on a
+colour. The client sends, as text, JSON with a `type`:
+
+| message | |
+|---|---|
+| `{"type":"picture","high":false}` | the next binary message is a 512x512 PNG with a transparent background; with `"high": true` the one after it is the same picture larger, a square multiple of 512 |
+| `{"type":"line","line":n,"emotion":"joy","rate":24000}` | the binary messages that follow are line n's 16-bit mono PCM, in the order they play, until `{"type":"end","line":n}`; `emotion` may be `""` to keep the face's mood, and line numbers rise |
+| `{"type":"thinking","on":true}` | the face works an answer out until `false` or the next line |
+| `{"type":"silence"}` | every line is dropped now: the next frame is a rest frame |
+
+The server answers `{"type":"ready"}` once a picture is taken, and
+`{"type":"error","message":…}` on a refusal, which keeps the connection and
+the picture before. Each frame is one binary message: a 4-byte big-endian
+length, a JSON header `{"line", "at_ms", "rest", "seq", "shut"}`, then the
+JPEG. A line's frames come as fast as the card makes them, up to a second
+ahead of the audio received; `at_ms` is their time on the line's audio, and
+a client shows each one when its speakers play that time. Between lines,
+rest frames come at 12 a second, `seq` ordering them with the line's.
+`shut` says the eyes are closed, so that a client left without its server
+can still blink.
+
+Two faces at a time; a third connection is answered 429. They take the
+card in turn, and on an RX 9070 XT a face makes 35 frames a second at
+twice THA3's size, its JPEG included.
+
+In the studio, an open face does not hold the card: a request for another
+model loads it at once and closes the socket, and only what the client sends
+counts against the idle timer.
+
 ## Flags
 
 | | |
@@ -806,6 +852,7 @@ with `-model`, `-krea2`, or `-flux3` on the card.
 | `-tts-language` | Pocket TTS: which of the checkpoint's languages (`french_24l` among several); Qwen3-TTS: the language of a request that names none, `french` by default; or `GOLEM_TTS_LANGUAGE` |
 | `-tts-voice` | Pocket TTS: the voice of a request that names none; the first of the checkpoint's by default |
 | `-embed` | a nomic-embed-text-v2-moe GGUF, or `GOLEM_EMBED`, for the embedding endpoints; a server may carry it alone |
+| `-face` | the directory of THA3's converted networks, or `GOLEM_FACE`, for `/v1/face/`; with `-vulkan` the faces pose on the card |
 | `-laya` | a Laya checkpoint directory, or `GOLEM_LAYA`, to answer `/v1/systemone` instead of the chat model; a server may carry it alone |
 | `-mmproj` | the projector GGUF, which is what lets a model see and hear, or `GOLEM_MMPROJ` |
 | `-vulkan` | put the blocks and the logit head on a Vulkan device, the embedder's blocks with `-embed`, and Laya with `-laya`; it fails rather than falling back |

@@ -16,6 +16,14 @@ sh ref/tha3/fetch.sh /tmp/tha3-pt
 
 `GOLEM_THA3` points the Go side elsewhere.
 
+## The release
+
+The studio does not convert: its `tha3` entry downloads the converted
+networks, with the demo's Morgane and nyx, from the `face-assets` release of
+golem. `release.sh` prints the catalogue's file list for a directory of
+converted networks and one of the demo's files; upload them with
+`gh release upload face-assets <files>` before changing the catalogue.
+
 ## Eye upscaler
 
 `Poser.SetEyeUpscale` lays the eyes the face morpher paints at 192 px,

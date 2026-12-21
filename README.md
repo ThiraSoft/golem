@@ -64,6 +64,7 @@ On one RX 9070 XT, every figure a benchmark in this repository:
 | **Images** | Krea 2 (with LoRA) and FLUX 3 Image Klein from ComfyUI's files, multi-reference, the same picture as ComfyUI |
 | **Video** | Wan 2.2 image to video, the 14B experts from ComfyUI's files: a picture and a sentence to five seconds, with lightx2v's four-step LoRAs |
 | **Music** | YuE2, style tags and lyrics to a stereo song at 48 kHz, from yue2.cpp's request JSON and GGUF files |
+| **Faces** | Talking Head Anime 3 animates a character from one picture, live, on the voice it speaks, with eighteen emotions; the studio's Avatar tab talks with Morgane through it |
 | **Decisions** | Laya, the open Jev: a state and typed questions in, calibrated probabilities out, in one encoder pass |
 | **Embeddings** | nomic-embed-text-v2-moe, behind OpenAI's and ollama's endpoints |
 | **Serving** | OpenAI-compatible HTTP API, Jev's decision endpoint, tool calls, continuous batching, JSON schemas and GBNF grammars |
@@ -338,5 +339,11 @@ After that, bug reports (especially a parity test failing on your setup) and NEO
 ## License and credits
 
 Golem is [MIT Licensed](LICENSE).
+
+The studio's Avatar tab ships a character and a voice of its own: Morgane,
+generated with Krea 2, and nyx, both golem's author's, shared under CC BY 4.0
+with THA3's converted weights as assets of the `face-assets` release. Talking
+Head Anime 3's weights are by Pramook Khungurn, CC BY 4.0, converted to
+safetensors; the eye upscaler is Real-ESRGAN's, BSD-3-Clause.
 
 Standing on the shoulders of giants: [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp), [Kyutai Pocket TTS](https://github.com/kyutai-labs/pocket-tts), [Google Gemma](https://ai.google.dev/gemma), [Krea](https://www.krea.ai) and [ComfyUI](https://github.com/comfyanonymous/ComfyUI), [Convai Innovations' Laya](https://huggingface.co/convaiinnovations/laya), [QTIP](https://github.com/Cornell-RelaxML/qtip) for the bitshift trellis under `.golem`, and [FreeToken](https://arxiv.org/abs/2608.16157), which asked the expert-caching question first and answered it differently.

@@ -91,3 +91,10 @@ is met with comfortable margin, and the editor is the slowest network.
 | pose (without decomposer) | 19.9 |
 | eyebrow_decomposer (once-per-picture cost of SetImage) | 3.8 |
 
+## Live faces
+
+The `face` package animates a picture with this poser: a mouth on the
+loudness of a voice, blinks, glances, postures and eighteen emotions, framed
+by a camera, and frames out on the clock of the voice. `golem-server -face`
+serves it over a WebSocket; `cmd/golem-server/README.md` says how.
+
