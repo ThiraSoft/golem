@@ -133,16 +133,26 @@ export function centroids(emotions, vectors) {
   return out;
 }
 
-// nearestEmotion is the emotion whose centroid is closest to vec.
+// A sentence takes an emotion only if it is clearly one: its likeness to
+// the emotion at least FLOOR, and MARGIN above its likeness to neutral.
+// Measured with nomic v2 on the English anchors: narration ("He watched the
+// boats.") sits at 0.33 to 0.40 on boredom, a plain feeling ("Sadly, it
+// rained all week.") at 0.47 and above, with neutral 0.15 to 0.40 below.
+const FLOOR = 0.45, MARGIN = 0.15;
+
+// nearestEmotion is the emotion whose centroid is closest to vec, or
+// neutral when none is clearly closer.
 export function nearestEmotion(vec, cents) {
   const v = unit(vec);
-  let best = null, top = -Infinity;
+  let best = null, top = -Infinity, neutral = -Infinity;
   for (const c of cents) {
     if (!c.centroid) continue;
     let dot = 0;
     for (let j = 0; j < v.length; j++) dot += v[j] * c.centroid[j];
+    if (c.name === "neutral") neutral = dot;
     if (dot > top) { top = dot; best = c.name; }
   }
+  if (best !== "neutral" && (top < FLOOR || top - neutral < MARGIN)) return "neutral";
   return best;
 }
 

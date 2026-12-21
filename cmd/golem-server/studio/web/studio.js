@@ -48,6 +48,9 @@ export function chosenModel(family) {
   return of.find((e) => e.id === id && e.status.present) || of.find((e) => e.status.present) || null;
 }
 
+// The child as the server last told it.
+export function childState() { return state.child; }
+
 // The entries of a family on disk.
 export function entriesOf(family) {
   return state.entries.filter((e) => e.family === family && e.status.present);

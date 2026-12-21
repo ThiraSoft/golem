@@ -4,7 +4,7 @@
 // (/v1/audio/speech), the emotions (/v1/embeddings) and the face
 // (/v1/face/live), all in one group the studio loads together.
 
-import { registerTab, entriesOf, chosenModel, api, el, card, field, dropZone, onEvent } from "./studio.js";
+import { registerTab, entriesOf, chosenModel, childState, api, el, card, field, dropZone, onEvent } from "./studio.js";
 import { RATE, toFloat } from "./audio.js";
 import { Sentences, stripTags, centroids, nearestEmotion, EMBED_PREFIX, Scheduler, checkPicture, parseFrame, PICTURE_RULE } from "./avatar.js";
 
@@ -69,6 +69,7 @@ class Face {
     this.decoding = Promise.resolve();
     this.drawn = null; this.open_ = null; this.shut = null; this.blinkUntil = 0; this.nextBlink = 0;
     this.lineOf = null; // (line) => its emotion label, for the chip
+    this.still = null; // what shows before the face ever answered: the picture, unmoving
     requestAnimationFrame((t) => this.tick(t));
   }
 
@@ -138,6 +139,7 @@ class Face {
       if (t > this.nextBlink) { this.blinkUntil = t + 150; this.nextBlink = t + 2500 + Math.random() * 3500; }
       f = t < this.blinkUntil && this.shut ? this.shut : this.open_;
     }
+    if (!f && this.still) f = this.still;
     if (!f || f === this.drawn || !f.bitmap) return;
     if (this.canvas.width !== f.bitmap.width) { this.canvas.width = f.bitmap.width; this.canvas.height = f.bitmap.height; }
     this.g.drawImage(f.bitmap, 0, 0);
@@ -245,7 +247,12 @@ function mount({ output, bar, settings }) {
 
   // ready makes sure the group is in the card and the face open, loading
   // them if another client took the card since.
-  async function ready() {
+  let readying = null;
+  function ready() {
+    if (!readying) readying = prepare().finally(() => { readying = null; });
+    return readying;
+  }
+  async function prepare() {
     const g = group();
     if (faceLink.live() && faceLink.group === g) return g;
     setStatus("Loading her engines…");
@@ -254,7 +261,7 @@ function mount({ output, bar, settings }) {
       const [png, high] = await Promise.all([fetchBytes("/studio/face/morgane.png"), fetchBytes("/studio/face/morgane_hd.png").catch(() => null)]);
       morgane = { png, high, name: "Morgane" };
     }
-    if (!picture) picture = morgane;
+    if (!picture) { picture = morgane; still(picture); }
     const info = await (await api(`/v1/face/emotions?model=${encodeURIComponent(g)}`)).json();
     emotions = info.emotions;
     if (embedSel.value && (!cents || cents.model !== embedSel.value)) {
@@ -265,6 +272,23 @@ function mount({ output, bar, settings }) {
     await faceLink.open(g, picture, background());
     setStatus("");
     return g;
+  }
+
+  // still draws the picture where the face will be, framed as the face
+  // frames it, until the face answers.
+  async function still(p) {
+    try {
+      const big = await createImageBitmap(new Blob([p.high || p.png], { type: "image/png" }));
+      const k = big.width / 512;
+      const c = new OffscreenCanvas(448, 448);
+      const g2 = c.getContext("2d");
+      g2.fillStyle = getComputedStyle(canvas.parentElement).backgroundColor;
+      g2.fillRect(0, 0, 448, 448);
+      // The face's view of the picture: (144, 32) to (368, 256).
+      g2.drawImage(big, 144 * k, 32 * k, 224 * k, 224 * k, 0, 0, 448, 448);
+      faceLink.still = { bitmap: c.transferToImageBitmap(), rest: true, seq: -1 };
+      faceLink.drawn = null;
+    } catch {}
   }
 
   async function emotionOf(text, g) {
@@ -420,6 +444,21 @@ function mount({ output, bar, settings }) {
 
   fillEngines();
   refreshEngines = fillEngines;
+  // Morgane shows at once, still; she comes alive by herself when her
+  // engines are in the card already, and otherwise with the first line, so
+  // that opening the tab takes the card from no one.
+  if (chosenModel("face")) {
+    Promise.all([fetchBytes("/studio/face/morgane.png"), fetchBytes("/studio/face/morgane_hd.png").catch(() => null)])
+      .then(([png, high]) => { morgane = morgane || { png, high, name: "Morgane" }; if (!picture) { picture = morgane; still(picture); } })
+      .catch((err) => setStatus(err.message, true));
+  }
+  const wake = (c) => {
+    if (c.state !== "ready" || turn || faceLink.live() || !chosenModel("face")) return;
+    const ids = group().split("+");
+    if (ids.every((id) => (c.members && c.members.length ? c.members : [c.id]).includes(id))) ready().catch(() => {});
+  };
+  onEvent("child", wake);
+  wake(childState());
   onEvent("catalog", () => setTimeout(fillEngines));
   if (chosenModel("face") && speechSel.value) setStatus("Write something for her to say, below.");
 }

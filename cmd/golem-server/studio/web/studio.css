@@ -354,7 +354,7 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
 
 /* The Avatar tab: the face large on top, her lines under it. */
 .avatar { display: flex; flex-direction: column; align-items: center; gap: .5rem; padding: clamp(.5rem, 2vw, 1rem); }
-.avatar-face { position: relative; width: min(100%, 60vh); aspect-ratio: 1; background: var(--ink); border-radius: 12px; overflow: hidden; }
+.avatar-face { position: relative; width: min(100%, 60vh); aspect-ratio: 1; background: #131820; border-radius: 12px; overflow: hidden; }
 .avatar-canvas { display: block; width: 100%; height: 100%; }
 .avatar-mood {
   position: absolute; left: .6rem; bottom: .6rem; padding: .15rem .65rem; border-radius: 999px;
