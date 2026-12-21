@@ -366,3 +366,6 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
 .avatar-line { margin: 0; line-height: 1.5; }
 .avatar-line .chip { cursor: default; margin-right: .45rem; font-size: .78rem; vertical-align: .08em; }
 .avatar-code { margin: 0; padding: .6rem .8rem; background: #171c24; border: 1px solid var(--stone); border-radius: 10px; overflow-x: auto; font-size: .85rem; }
+.avatar-you { margin: .3rem 0 0; align-self: flex-end; max-width: 85%; padding: .4rem .8rem; border-radius: 12px; background: #1d2430; color: var(--mist); }
+.bar .avatar-talk { touch-action: none; user-select: none; -webkit-user-select: none; }
+.bar .avatar-talk.on { border-color: var(--seam); color: var(--seam); }
