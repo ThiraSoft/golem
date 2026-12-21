@@ -6,8 +6,8 @@ import { listRecords, clearRecords, deleteRecord, onHistory, historyAvailable } 
 
 const families = [
   ["chat", "Chat"], ["image", "Pictures"], ["video", "Video"], ["talk", "Talking head"],
-  ["music", "Music"], ["speech", "Speech"], ["listen", "Transcribe"], ["embed", "Embeddings"],
-  ["decide", "Decisions"], ["face", "Avatar"],
+  ["face", "Avatar"], ["music", "Music"], ["speech", "Speech"], ["listen", "Transcribe"],
+  ["embed", "Embeddings"], ["decide", "Decisions"],
 ];
 
 const state = {
