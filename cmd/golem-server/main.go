@@ -61,6 +61,7 @@ func main() {
 	layaDir := flag.String("laya", os.Getenv("GOLEM_LAYA"), "a Laya checkpoint directory as Hugging Face ships it, to answer Jev's /v1/systemone with (or GOLEM_LAYA)")
 	wanDir := flag.String("wan", os.Getenv("GOLEM_WAN"), "a ComfyUI directory holding Wan 2.2's image to video files, to answer /v1/videos/generations with (or GOLEM_WAN)")
 	talkDir := flag.String("talk", os.Getenv("GOLEM_TALK"), "a ComfyUI directory holding InfiniteTalk's files, to answer /v1/videos/talk with; it shares -wan's pipeline when both are given (or GOLEM_TALK)")
+	faceDir := flag.String("face", os.Getenv("GOLEM_FACE"), "directory holding THA3's converted weights, to answer /v1/face/ with live animated faces (or GOLEM_FACE)")
 	yue2Dir := flag.String("yue2", os.Getenv("GOLEM_YUE2"), "directory holding YuE2's GGUF files, to answer yue-server routes with (or GOLEM_YUE2)")
 	yue2Context := flag.Int("yue2-context", 24576, "positions to keep in YuE2's KV cache; 24576 by default")
 	krea2Keep := flag.Bool("krea2-keep", false, "keep Krea 2's twelve-gigabyte DiT on the card between pictures")
@@ -83,12 +84,12 @@ func main() {
 
 	set := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
-	anyFamily := *model != "" || *sttDir != "" || *ttsDir != "" || *embedPath != "" || *krea2Dir != "" || *flux3Dir != "" || *layaDir != "" || *yue2Dir != "" || *wanDir != "" || *talkDir != ""
+	anyFamily := *model != "" || *sttDir != "" || *ttsDir != "" || *embedPath != "" || *krea2Dir != "" || *flux3Dir != "" || *layaDir != "" || *yue2Dir != "" || *wanDir != "" || *talkDir != "" || *faceDir != ""
 	home, _ := os.UserHomeDir()
 	if dir, isDefault := pickModelsRoot(*modelsDir, set, anyFamily, os.Getenv, home); dir != "" {
 		if isDefault {
 			if err := os.MkdirAll(dir, 0o755); err != nil {
-				fail(fmt.Errorf("no model, and the default models directory cannot be made (%v): pass -models, or one of -model, -stt, -tts, -embed, -krea2, -flux3, -laya, -yue2, -wan or -talk", err))
+				fail(fmt.Errorf("no model, and the default models directory cannot be made (%v): pass -models, or one of -model, -stt, -tts, -embed, -krea2, -flux3, -laya, -yue2, -wan, -talk or -face", err))
 			}
 			fmt.Fprintf(os.Stderr, "serving the models in %s (the default; -models or GOLEM_MODELS to choose another)\n", dir)
 		}
@@ -114,8 +115,12 @@ func main() {
 	}
 	if !anyFamily {
 		// No home and no XDG_DATA_HOME: no default directory to serve.
-		fail(fmt.Errorf("no model: pass -models to serve a directory of models on demand, or one of -model, -stt, -tts, -embed, -krea2, -flux3, -laya, -yue2, -wan or -talk, or set GOLEM_MODELS or XDG_DATA_HOME"))
+		fail(fmt.Errorf("no model: pass -models to serve a directory of models on demand, or one of -model, -stt, -tts, -embed, -krea2, -flux3, -laya, -yue2, -wan, -talk or -face, or set GOLEM_MODELS or XDG_DATA_HOME"))
 	}
+	if err := faceConflict(set); err != nil {
+		fail(err)
+	}
+	faceSource, faceVulkan = *faceDir, *vulkan
 	ttsSource, ttsOptions = *ttsDir, speech.Options{Language: *ttsLanguage, Voice: *ttsVoice, Vulkan: *vulkan}
 	if (*wanDir != "" || *talkDir != "") && (*model != "" || *krea2Dir != "" || *flux3Dir != "" || *yue2Dir != "") {
 		fail(fmt.Errorf("cannot combine -wan or -talk with -model, -krea2, -flux3 or -yue2 on the card"))
@@ -250,6 +255,9 @@ func main() {
 		defer e.Close()
 		server.SetEmbedder(e)
 	}
+	if faceSource != "" {
+		server.SetFace(openFace(faceSource, faceVulkan))
+	}
 	if *krea2Dir != "" {
 		p := openKrea2(*krea2Dir, *krea2Keep)
 		defer p.Close()
@@ -334,6 +342,13 @@ func sttOnVulkan(m *stt.Model, vulkan bool, streams int) {
 // both, and no conversation. Server.Handler registers the conversation route
 // only when there is a pool, so what this listens on is /v1/models and the
 // routes of what it carries.
+// faceSource is -face's directory, faceVulkan whether its faces pose on the
+// card.
+var (
+	faceSource string
+	faceVulkan bool
+)
+
 // ttsSource is -tts's directory, ttsOptions the flags that go with it.
 var (
 	ttsSource  string
@@ -410,6 +425,13 @@ func serveWithoutConversation(dir, embedPath, krea2Dir string, krea2Keep bool, f
 			name = strings.TrimSuffix(filepath.Base(embedPath), ".gguf")
 		}
 		carries = append(carries, "embeddings")
+	}
+	if faceSource != "" {
+		server.SetFace(openFace(faceSource, faceVulkan))
+		if name == "" {
+			name = "tha3"
+		}
+		carries = append(carries, "faces")
 	}
 	if krea2Dir != "" {
 		p := openKrea2(krea2Dir, krea2Keep)
@@ -616,7 +638,7 @@ func modelsConflict(set map[string]bool, isDefault bool) error {
 	case !set["models"]:
 		via = "-models (here GOLEM_MODELS)"
 	}
-	for _, f := range []string{"model", "stt", "tts", "embed", "mmproj", "assistant", "krea2", "flux3", "laya", "yue2", "wan", "talk"} {
+	for _, f := range []string{"model", "stt", "tts", "embed", "mmproj", "assistant", "krea2", "flux3", "laya", "yue2", "wan", "talk", "face"} {
 		if set[f] {
 			return fmt.Errorf("%s serves the models of its directory on demand: drop -%s", via, f)
 		}

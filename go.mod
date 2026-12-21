@@ -15,6 +15,7 @@ module github.com/ThiraSoft/golem
 go 1.23.2
 
 require (
+	github.com/coder/websocket v1.8.15
 	github.com/ebitengine/purego v0.10.0
 	github.com/hajimehoshi/go-mp3 v0.3.4
 	github.com/mewkiz/flac v1.0.14

@@ -47,6 +47,7 @@ type Server struct {
 	yue2     *yue2Queue
 	tts      speech.Engine
 	ttsTurn  chan struct{} // one utterance at a time
+	face     *faceService
 	// act is the work in flight /busy reports besides songs: a synthesis, a
 	// live transcription.
 	act activity
@@ -180,6 +181,10 @@ func (s *Server) Handler() http.Handler {
 	if s.tts != nil {
 		mux.HandleFunc("POST /v1/audio/speech", s.speak)
 		mux.HandleFunc("GET /v1/audio/voices", s.voices)
+	}
+	if s.face != nil {
+		mux.HandleFunc("GET /v1/face/emotions", s.face.emotions)
+		mux.HandleFunc("GET /v1/face/live", s.face.live)
 	}
 	mux.HandleFunc("GET /busy", s.busy)
 	mux.HandleFunc("POST /busy/cancel", s.cancelBusy)
