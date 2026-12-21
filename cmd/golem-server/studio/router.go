@@ -372,7 +372,9 @@ func (r *Router) loadedGroup(present []Entry) (Entry, bool) {
 	if id == "" || st.State != "ready" && st.State != "starting" {
 		return Entry{}, false
 	}
-	e, err := r.group(splitModels([]string{id}, present), present)
+	// From the members the child was started with, not from its id, which
+	// a + in a found file's name would split wrongly.
+	e, err := r.group(st.Members, present)
 	return e, err == nil && e.ID == id
 }
 
@@ -390,24 +392,30 @@ func containsAll(g Entry, ids []string) bool {
 	return true
 }
 
-// splitModels is the ids models names: a string that is itself the id of
-// a model on disk stays whole (a GGUF found under a name with a +), any
-// other is split on +.
+// splitModels is the ids models names. Each string is split on +, and the
+// pieces are joined back where they spell a model on disk: a GGUF found
+// under a name with a + stays whole, alone or in a group.
 func splitModels(models []string, present []Entry) []string {
+	known := map[string]bool{}
+	for _, e := range present {
+		known[e.ID] = true
+	}
 	var ids []string
 	for _, m := range models {
-		whole := false
-		for _, e := range present {
-			whole = whole || e.ID == m
-		}
-		if whole {
-			ids = append(ids, m)
-			continue
-		}
-		for _, id := range strings.Split(m, "+") {
-			if id = strings.TrimSpace(id); id != "" {
+		parts := strings.Split(m, "+")
+		for i := 0; i < len(parts); {
+			// The longest run of pieces from i that is a model on disk.
+			n := 1
+			for j := len(parts); j > i+1; j-- {
+				if known[strings.Join(parts[i:j], "+")] {
+					n = j - i
+					break
+				}
+			}
+			if id := strings.TrimSpace(strings.Join(parts[i:i+n], "+")); id != "" {
 				ids = append(ids, id)
 			}
+			i += n
 		}
 	}
 	return ids
@@ -836,6 +844,9 @@ func (r *Router) Stop() {
 // entry with no ID and no error is a single id nobody knows, which the
 // caller treats as no model named.
 func (r *Router) group(ids []string, present []Entry) (Entry, error) {
+	if len(ids) == 0 {
+		return Entry{}, nil
+	}
 	want := map[string]bool{}
 	for _, id := range ids {
 		want[id] = true

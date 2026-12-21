@@ -1,6 +1,7 @@
 package studio
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -290,4 +291,59 @@ func (s *syncBuffer) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.String()
+}
+
+// An id that names no model, once split, is refused: it never puts away
+// the model in the card for a child of nothing.
+func TestLoadRouteRefusesEmptyGroup(t *testing.T) {
+	f := newGroupFixture(t)
+	a := newAPIFixtureOn(t, false, f.routerFixture)
+	call(t, f.r, "/v1/chat/completions", `{"model":"a"}`)
+	for _, id := range []string{"zz+", "+", "a++zz"} {
+		if rec := do(t, a.h, "POST", "/studio/api/load", `{"id":"`+id+`"}`); rec.Code != http.StatusNotFound {
+			t.Errorf("%q: %d %s", id, rec.Code, rec.Body)
+		}
+	}
+	if st := f.s.State(); st.ID != "a" || st.State != "ready" {
+		t.Fatalf("the card changed: %+v", st)
+	}
+}
+
+// Loading one model of the group in the card keeps the group.
+func TestLoadRouteKeepsTheGroup(t *testing.T) {
+	f := newGroupFixture(t)
+	a := newAPIFixtureOn(t, false, f.routerFixture)
+	call(t, f.r, "/v1/chat/completions", `{"model":"a+d"}`)
+	pid := pidOf(t, f.d)
+	if rec := do(t, a.h, "POST", "/studio/api/load", `{"id":"d"}`); rec.Code != http.StatusOK || f.s.State().ID != "a+d" || pidOf(t, f.d) != pid {
+		t.Fatalf("%d %+v", rec.Code, f.s.State())
+	}
+}
+
+// A found GGUF with a + in its name can be a member of a group, named in an
+// array or in the joined string, and the group is known as loaded.
+func TestGroupWithPlusInAFoundName(t *testing.T) {
+	f := newGroupFixture(t)
+	dir := filepath.Join(f.s.root, "gguf")
+	os.MkdirAll(dir, 0o755)
+	if err := tensors.WriteGGUF(filepath.Join(dir, "x+y.gguf"), map[string]any{"general.architecture": "qwen3"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.r.Rescan()
+	for _, body := range []string{`{"model":["found:x+y.gguf","d"]}`, `{"model":"found:x+y.gguf+d"}`, `{"model":"d+found:x+y.gguf"}`} {
+		e, err := f.r.Resolve("/v1/chat/completions", []byte(body))
+		if err != nil || e.ID != "d+found:x+y.gguf" {
+			t.Fatalf("%s: %+v %v", body, e.ID, err)
+		}
+	}
+	// Loaded (by the fake, which takes no -model), a member alone is the group.
+	g, _ := f.r.Resolve("/v1/chat/completions", []byte(`{"model":["found:x+y.gguf","d"]}`))
+	g.Args = append([]string{"-fake-entry", "d+found:x+y.gguf"}, g.Args...)
+	if err := f.s.Load(context.Background(), g); err != nil {
+		t.Fatal(err)
+	}
+	e, err := f.r.Resolve("/v1/embeddings", []byte(`{"model":"d"}`))
+	if err != nil || e.ID != "d+found:x+y.gguf" {
+		t.Fatalf("member of the loaded group: %+v %v", e.ID, err)
+	}
 }

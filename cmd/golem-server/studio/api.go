@@ -117,10 +117,15 @@ func Handler(cfg Config, c *Catalog, d *Downloads, s *Supervisor, r *Router, h *
 	mux.HandleFunc("POST /studio/api/load", func(w http.ResponseWriter, req *http.Request) {
 		id := readID(req)
 		e, ok := find(id)
-		if !ok && strings.Contains(id, "+") {
+		present := r.Present()
+		ids := splitModels([]string{id}, present)
+		if loaded, isLoaded := r.loadedGroup(present); isLoaded && len(ids) > 0 && containsAll(loaded, ids) {
+			// Already in the card, alone or in the group loaded: nothing
+			// is put away.
+			e, ok = loaded, true
+		} else if !ok && strings.Contains(id, "+") {
 			// A group, as a request names one: its models load together.
-			present := r.Present()
-			g, err := r.group(splitModels([]string{id}, present), present)
+			g, err := r.group(ids, present)
 			if badRequest(err) {
 				refuse(w, http.StatusBadRequest, err.Error())
 				return
@@ -129,7 +134,7 @@ func Handler(cfg Config, c *Catalog, d *Downloads, s *Supervisor, r *Router, h *
 				refuse(w, http.StatusNotFound, err.Error())
 				return
 			}
-			e, ok = g, true
+			e, ok = g, g.ID != ""
 		}
 		if !ok {
 			refuse(w, http.StatusNotFound, "no such model")
