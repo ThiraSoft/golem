@@ -319,7 +319,13 @@ func (r *Router) Resolve(path string, body []byte) (Entry, error) {
 // may join several with +), or for the route's family when it names none.
 func (r *Router) resolve(path string, models []string) (Entry, error) {
 	present := r.Present()
+	loaded, isLoaded := r.loadedGroup(present)
 	if ids := splitModels(models, present); len(ids) > 0 {
+		if isLoaded && len(loaded.Members) > 0 && containsAll(loaded, ids) {
+			if f := FamilyOf(path); f == "" || loaded.Serves(f) {
+				return loaded, nil
+			}
+		}
 		e, err := r.group(ids, present)
 		if err != nil {
 			return Entry{}, err
@@ -335,13 +341,15 @@ func (r *Router) resolve(path string, models []string) (Entry, error) {
 	if family == "" {
 		return Entry{}, fmt.Errorf("%s is no model's route", path)
 	}
-	loaded := r.sup.State().ID
+	if isLoaded && len(loaded.Members) > 0 && loaded.Serves(family) {
+		return loaded, nil
+	}
 	var first *Entry
 	for i, e := range present {
 		if e.Family != family {
 			continue
 		}
-		if e.ID == loaded {
+		if isLoaded && e.ID == loaded.ID {
 			return e, nil
 		}
 		if first == nil {
@@ -352,6 +360,33 @@ func (r *Router) resolve(path string, models []string) (Entry, error) {
 		return Entry{}, &ErrNoFamily{Family: family}
 	}
 	return *first, nil
+}
+
+// loadedGroup is the entry of the child in the card, or starting, rebuilt
+// from its id: a model on disk, or a group of them. A child that failed
+// holds nothing.
+func (r *Router) loadedGroup(present []Entry) (Entry, bool) {
+	st := r.sup.State()
+	id := st.ID
+	if id == "" || st.State != "ready" && st.State != "starting" {
+		return Entry{}, false
+	}
+	e, err := r.group(splitModels([]string{id}, present), present)
+	return e, err == nil && e.ID == id
+}
+
+// containsAll says whether every id is g's or one of its members'.
+func containsAll(g Entry, ids []string) bool {
+	for _, id := range ids {
+		found := id == g.ID
+		for _, m := range g.Members {
+			found = found || m.ID == id
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 // splitModels is the ids models names: a string that is itself the id of
@@ -721,11 +756,15 @@ func (r *Router) drive() {
 // Models is GET /v1/models: every model on disk, the loaded one marked.
 func (r *Router) Models(w http.ResponseWriter, req *http.Request) {
 	loaded := r.sup.State()
+	in := map[string]bool{}
+	for _, id := range loaded.Members {
+		in[id] = loaded.State == "ready"
+	}
 	data := []map[string]any{}
 	for _, e := range r.Present() {
 		data = append(data, map[string]any{
 			"id": e.ID, "object": "model", "owned_by": "golem", "family": e.Family, "name": e.Name,
-			"loaded": loaded.ID == e.ID && loaded.State == "ready",
+			"loaded": in[e.ID],
 		})
 	}
 	w.Header().Set("Content-Type", "application/json")

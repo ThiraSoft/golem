@@ -18,8 +18,9 @@ import (
 
 // ChildState is what the card holds.
 type ChildState struct {
-	ID          string    `json:"id"`    // the entry, "" when stopped
-	State       string    `json:"state"` // stopped, starting, ready, stopping, failed
+	ID          string    `json:"id"`      // the entry, "" when stopped
+	Members     []string  `json:"members"` // the models in the card: the group's, or [ID]
+	State       string    `json:"state"`   // stopped, starting, ready, stopping, failed
 	Addr        string    `json:"-"`
 	Since       time.Time `json:"since"`
 	Error       string    `json:"error,omitempty"`
@@ -59,11 +60,24 @@ type Supervisor struct {
 	inflight    int
 	gen         int           // counts Stop and Close: a Load asked before one is void
 	idle        chan struct{} // closed when inflight drops to 0
+	members     []string      // the entry's models, for its states
+}
+
+// memberIDs are the models e puts in the card.
+func memberIDs(e Entry) []string {
+	if len(e.Members) == 0 {
+		return []string{e.ID}
+	}
+	ids := make([]string, len(e.Members))
+	for i, m := range e.Members {
+		ids[i] = m.ID
+	}
+	return ids
 }
 
 func NewSupervisor(exe, root string, o Overrides, hub *Hub) *Supervisor {
 	s := &Supervisor{exe: exe, root: root, o: o, hub: hub, termGrace: 10 * time.Second}
-	s.state = ChildState{State: "stopped", Since: time.Now()}
+	s.state = ChildState{State: "stopped", Since: time.Now(), Members: []string{}}
 	return s
 }
 
@@ -125,6 +139,10 @@ func (s *Supervisor) WaitIdle(ctx context.Context) error {
 // setState is called with s.mu held.
 func (s *Supervisor) setState(st ChildState) {
 	st.Since = time.Now()
+	st.Members = []string{}
+	if st.ID != "" {
+		st.Members = s.members
+	}
 	s.state = st
 	if s.hub != nil {
 		s.hub.Publish(Event{Kind: "child", Data: st})
@@ -210,6 +228,7 @@ func (s *Supervisor) LoadAt(ctx context.Context, e Entry, gen int) error {
 	s.mu.Lock()
 	s.log = nil
 	s.stopping = false
+	s.members = memberIDs(e)
 	s.setState(ChildState{ID: e.ID, State: "starting"})
 	s.mu.Unlock()
 

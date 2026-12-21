@@ -1,8 +1,10 @@
 package studio
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -145,5 +147,95 @@ func TestCatalogRefusesPlusInID(t *testing.T) {
 	e := Entry{ID: "a+b", Family: "chat", Name: "x", Args: []string{"-model", "{dest:m}"}, Files: []File{{URL: "https://huggingface.co/x/y/resolve/0123456789012345678901234567890123456789/m", Dest: "m", Size: 1, SHA256: strings.Repeat("0", 64)}}}
 	if err := e.check(); err == nil || !strings.Contains(err.Error(), "+") {
 		t.Fatalf("%v", err)
+	}
+}
+
+func TestMemberOfLoadedGroupDoesNotReload(t *testing.T) {
+	f := newGroupFixture(t)
+	if rec := call(t, f.r, "/v1/chat/completions", `{"model":"a+d"}`); rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	pid := pidOf(t, f.d) // the group's child writes its last member's pidfile
+	for _, c := range []struct{ path, body string }{
+		{"/v1/embeddings", `{"model":"d"}`},
+		{"/v1/chat/completions", `{"model":"a"}`},
+		{"/v1/chat/completions", `{"model":"d+a"}`},
+		{"/v1/embeddings", `{}`},
+	} {
+		rec := call(t, f.r, c.path, c.body)
+		if rec.Code != http.StatusOK || rec.Header().Get("X-Fake-Entry") != "a+d" {
+			t.Fatalf("%s %s: %d %q %s", c.path, c.body, rec.Code, rec.Header().Get("X-Fake-Entry"), rec.Body)
+		}
+		if got := pidOf(t, f.d); got != pid || f.s.State().ID != "a+d" {
+			t.Fatalf("%s %s reloaded: pid %d → %d, state %+v", c.path, c.body, pid, got, f.s.State())
+		}
+	}
+}
+
+func TestOtherSetLoadsExactlyIt(t *testing.T) {
+	f := newGroupFixture(t)
+	call(t, f.r, "/v1/chat/completions", `{"model":"a+d"}`)
+	rec := call(t, f.r, "/v1/chat/completions", `{"model":"a+e"}`)
+	if rec.Code != http.StatusOK || f.s.State().ID != "a+e" {
+		t.Fatalf("%d %s %+v", rec.Code, rec.Body, f.s.State())
+	}
+}
+
+func TestGroupRefusedByChild(t *testing.T) {
+	f := newGroupFixture(t)
+	bad := fakeEntry(t, "bad", "-fake-fail")
+	bad.Family = "image"
+	bad.Files = []File{{Dest: "files/bad", Size: 1}}
+	writeSized(t, filepath.Join(f.s.root, "files/bad"), 1)
+	f.r.cat.Entries = append(f.r.cat.Entries, bad)
+	f.r.Rescan()
+	rec := call(t, f.r, "/v1/chat/completions", `{"model":"a+bad"}`)
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "cannot open the model") {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if st := f.s.State(); st.State != "failed" {
+		t.Fatalf("%+v", st)
+	}
+	if rec := call(t, f.r, "/v1/chat/completions", `{"model":"a"}`); rec.Code != http.StatusOK {
+		t.Fatalf("after a failed group: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestModelsMarksMembers(t *testing.T) {
+	f := newGroupFixture(t)
+	call(t, f.r, "/v1/chat/completions", `{"model":"a+d"}`)
+	rec := httptest.NewRecorder()
+	f.r.Models(rec, httptest.NewRequest("GET", "/v1/models", nil))
+	var out struct {
+		Data []struct {
+			ID     string `json:"id"`
+			Loaded bool   `json:"loaded"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	loaded := map[string]bool{}
+	for _, d := range out.Data {
+		loaded[d.ID] = d.Loaded
+	}
+	if !loaded["a"] || !loaded["d"] || loaded["b"] || loaded["e"] {
+		t.Fatalf("%s", rec.Body)
+	}
+}
+
+func TestStateMembers(t *testing.T) {
+	f := newGroupFixture(t)
+	call(t, f.r, "/v1/chat/completions", `{"model":"a+d"}`)
+	if m := f.s.State().Members; strings.Join(m, ",") != "a,d" {
+		t.Fatalf("group: %v", m)
+	}
+	call(t, f.r, "/v1/images/generations", `{"model":"b"}`)
+	if m := f.s.State().Members; strings.Join(m, ",") != "b" {
+		t.Fatalf("single: %v", m)
+	}
+	f.s.Stop()
+	if m := f.s.State().Members; m == nil || len(m) != 0 {
+		t.Fatalf("stopped: %#v", m)
 	}
 }
