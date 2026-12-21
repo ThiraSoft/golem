@@ -2077,6 +2077,79 @@
      "sha256": "50044de60daaa73df97d262e15a40d4faf0160e7d742df64b377877a1320dd12"
     }
    ]
+  },
+  {
+   "id": "tha3",
+   "family": "face",
+   "name": "Talking Head Anime 3, with Morgane",
+   "card_gb": 1,
+   "notes": "Animates a character from one picture, live, on the voice it speaks; Morgane and her voice are the demo's",
+   "licence": {
+    "name": "CC BY 4.0",
+    "url": "https://github.com/pkhungurn/talking-head-anime-3-demo",
+    "gated": false
+   },
+   "args": [
+    "-face",
+    "{dest:tha3/separable_float}",
+    "-vulkan"
+   ],
+   "files": [
+    {
+     "url": "https://github.com/ThiraSoft/golem/releases/download/face-assets/editor.safetensors",
+     "dest": "tha3/separable_float/editor.safetensors",
+     "size": 3778072,
+     "sha256": "cb8a1794357a7aa1855bcb975067c14f66dd6a9c51cc923244b2c02703ffc9ba"
+    },
+    {
+     "url": "https://github.com/ThiraSoft/golem/releases/download/face-assets/eyebrow_decomposer.safetensors",
+     "dest": "tha3/separable_float/eyebrow_decomposer.safetensors",
+     "size": 13288600,
+     "sha256": "c40296e9a7318a231c66adaf1d1f21540fa4a2a66cb19163328ffaf6cb09ef84"
+    },
+    {
+     "url": "https://github.com/ThiraSoft/golem/releases/download/face-assets/eyebrow_morphing_combiner.safetensors",
+     "dest": "tha3/separable_float/eyebrow_morphing_combiner.safetensors",
+     "size": 13310104,
+     "sha256": "2cf780f7d08d2eea0aed368baf6c203fbd3475caf45468fee37abd13265bb3f7"
+    },
+    {
+     "url": "https://github.com/ThiraSoft/golem/releases/download/face-assets/eye_upscaler.safetensors",
+     "dest": "tha3/separable_float/eye_upscaler.safetensors",
+     "size": 2489904,
+     "sha256": "fc71c784b8fbff34fcce550e7823bfe8e20cf805c5cce5c7c18cde0f4218a257"
+    },
+    {
+     "url": "https://github.com/ThiraSoft/golem/releases/download/face-assets/face_morpher.safetensors",
+     "dest": "tha3/separable_float/face_morpher.safetensors",
+     "size": 13349556,
+     "sha256": "e9251840dee78bb136effca467ca168ab75a481e9cb3b9f4b98934286c68e61c"
+    },
+    {
+     "url": "https://github.com/ThiraSoft/golem/releases/download/face-assets/morgane_hd.png",
+     "dest": "tha3/demo/morgane_hd.png",
+     "size": 610556,
+     "sha256": "0a590255a199775ee8ef489efbc65935c515c665e17a81852d9c5609e0695ad0"
+    },
+    {
+     "url": "https://github.com/ThiraSoft/golem/releases/download/face-assets/morgane.png",
+     "dest": "tha3/demo/morgane.png",
+     "size": 62318,
+     "sha256": "c89049ec6e212a1f45bb5a205be76dcc81eff5e64665b5926b9e82963c3ba458"
+    },
+    {
+     "url": "https://github.com/ThiraSoft/golem/releases/download/face-assets/nyx.wav",
+     "dest": "tha3/demo/nyx.wav",
+     "size": 1152044,
+     "sha256": "2b9b3f7724b917f32bbfee54af6f3e4a15be8cb64a6f68bba4783dcf7acaeaf7"
+    },
+    {
+     "url": "https://github.com/ThiraSoft/golem/releases/download/face-assets/two_algo_face_body_rotator.safetensors",
+     "dest": "tha3/separable_float/two_algo_face_body_rotator.safetensors",
+     "size": 14329600,
+     "sha256": "c6b6780582a06ed0c1328a6d9f5dcfe61bdecdafb004065f9cb13957ec788e9c"
+    }
+   ]
   }
  ]
 }

@@ -58,11 +58,12 @@ type Supervisor struct {
 	cancelStart context.CancelFunc
 	log         []string
 	inflight    int
-	gen         int           // counts Stop and Close: a Load asked before one is void
-	idle        chan struct{} // closed when inflight drops to 0
-	members     []string      // the entry's models, for its states
-	out         io.Writer     // the parent's journal: each start and every line a child writes; nil for none
-	lastActive  time.Time     // the last request's start or end, or the start of the child
+	gen         int                              // counts Stop and Close: a Load asked before one is void
+	idle        chan struct{}                    // closed when inflight drops to 0
+	members     []string                         // the entry's models, for its states
+	out         io.Writer                        // the parent's journal: each start and every line a child writes; nil for none
+	lastActive  time.Time                        // the last request's start or end, or the start of the child
+	streams     map[*struct{}]context.CancelFunc // open streams that do not hold the card, ended with the child
 }
 
 // memberIDs are the models e puts in the card.
@@ -120,6 +121,30 @@ func (s *Supervisor) Acquire() (addr string, release func(), ok bool) {
 				close(s.idle)
 			}
 		})
+	}, true
+}
+
+// Attach opens a stream to the ready child at addr that does not count as
+// a request in flight: ctx ends when the child is put away, and detach when
+// the stream ends of itself. ok is false if addr is no longer the ready
+// child.
+func (s *Supervisor) Attach(addr string) (ctx context.Context, detach func(), ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.State != "ready" || s.state.Addr != addr {
+		return nil, nil, false
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	if s.streams == nil {
+		s.streams = map[*struct{}]context.CancelFunc{}
+	}
+	key := &struct{}{}
+	s.streams[key] = cancel
+	return ctx, func() {
+		cancel()
+		s.mu.Lock()
+		delete(s.streams, key)
+		s.mu.Unlock()
 	}, true
 }
 
@@ -386,6 +411,9 @@ func (s *Supervisor) stopChild() {
 		return
 	}
 	s.stopping = true
+	for _, cancel := range s.streams {
+		cancel()
+	}
 	s.setState(ChildState{ID: s.state.ID, State: "stopping"})
 	s.journal("putting %s away", s.state.ID)
 	s.mu.Unlock()
@@ -406,7 +434,7 @@ func (s *Supervisor) stopChild() {
 // familyEnv are the variables golem-server reads a family from. A child
 // gets its family from its flags only.
 var familyEnv = []string{"GOLEM_MODEL", "GOLEM_STT", "GOLEM_EMBED", "GOLEM_MMPROJ", "GOLEM_ASSISTANT",
-	"GOLEM_KREA2", "GOLEM_FLUX3", "GOLEM_LAYA", "GOLEM_YUE2", "GOLEM_WAN", "GOLEM_TALK", "GOLEM_MODELS"}
+	"GOLEM_KREA2", "GOLEM_FLUX3", "GOLEM_LAYA", "GOLEM_YUE2", "GOLEM_WAN", "GOLEM_TALK", "GOLEM_FACE", "GOLEM_MODELS"}
 
 func childEnv(env []string) []string {
 	out := env[:0:0]

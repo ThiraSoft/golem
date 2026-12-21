@@ -201,6 +201,7 @@ func Handler(cfg Config, c *Catalog, d *Downloads, s *Supervisor, r *Router, h *
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "checked": n})
 	})
 	mux.Handle("GET /studio/api/events", h)
+	mux.HandleFunc("GET /studio/face/{name}", faceAssetHandler(cfg.Root))
 	NewListen(r).Mount(mux)
 	mux.HandleFunc("GET /v1/models", r.Models)
 	for _, p := range []string{"/v1/", "/api/embed", "/api/embeddings", "/synth", "/job", "/health", "/props"} {

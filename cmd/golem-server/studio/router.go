@@ -1,6 +1,7 @@
 package studio
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -59,8 +61,15 @@ func (e *ErrSameFamily) Error() string {
 	return fmt.Sprintf("%s and %s are both %s models: a group takes one model of each family", e.A, e.B, e.Family)
 }
 
+// faceLiveRoute is a live face: a WebSocket that stays open as long as the
+// page shows the face, and so must not hold the card.
+const faceLiveRoute = "/v1/face/live"
+
 // FamilyOf is the family that answers path, "" for none.
 func FamilyOf(path string) string {
+	if strings.HasPrefix(path, "/v1/face/") {
+		return "face"
+	}
 	switch path {
 	case "/v1/chat/completions":
 		return "chat"
@@ -482,6 +491,10 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.serveLive(w, req)
 		return
 	}
+	if req.URL.Path == faceLiveRoute {
+		r.serveFace(w, req)
+		return
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, maxBody))
 	if err != nil {
 		var tooBig *http.MaxBytesError
@@ -571,6 +584,71 @@ func (r *Router) serveLive(w http.ResponseWriter, req *http.Request) {
 	out.Body = pr
 	r.forwardStream(w, out, addr, pr, e.ID)
 	pr.Close()
+}
+
+// serveFace passes a live face on. The face loads the card like any
+// request, but once its socket is open it is not a request in flight: a
+// change of model, the idle timer or a Stop go ahead, and put the socket
+// away with the child. Only what the client sends counts as activity.
+func (r *Router) serveFace(w http.ResponseWriter, req *http.Request) {
+	e, err := r.resolve(req.URL.Path, nonEmpty(req.URL.Query().Get("model")))
+	if badRequest(err) {
+		refuse(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		refuse(w, http.StatusNotFound, err.Error())
+		return
+	}
+	addr, release, status, err := r.ensure(req.Context(), e)
+	if err != nil {
+		if status != 0 {
+			refuse(w, status, err.Error())
+		}
+		return
+	}
+	stream, detach, ok := r.sup.Attach(addr)
+	release()
+	if !ok {
+		refuse(w, http.StatusServiceUnavailable, e.ID+" was put away as the face opened: open it again")
+		return
+	}
+	defer detach()
+	ctx, cancel := context.WithCancel(req.Context())
+	defer cancel()
+	stop := context.AfterFunc(stream, cancel)
+	defer stop()
+	r.forward(&touchWriter{ResponseWriter: w, touch: r.sup.Touch}, req.WithContext(ctx), addr, nil, e.ID)
+}
+
+// touchWriter is a response whose connection, once hijacked for a
+// WebSocket, counts every read from the client as activity.
+type touchWriter struct {
+	http.ResponseWriter
+	touch func()
+}
+
+func (t *touchWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, brw, err := http.NewResponseController(t.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	// The proxy copies from the connection itself: the client sends
+	// nothing before the answer to its upgrade, so brw holds nothing.
+	return &touchConn{Conn: conn, touch: t.touch}, brw, nil
+}
+
+type touchConn struct {
+	net.Conn
+	touch func()
+}
+
+func (c *touchConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.touch()
+	}
+	return n, err
 }
 
 // forward hands the request, its body held, to the child at addr.

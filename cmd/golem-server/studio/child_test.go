@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 // TestHelperChild is not a test: run with GOLEM_STUDIO_FAKE_CHILD set, the
@@ -31,8 +33,9 @@ import (
 //	                     listening, or until POST /busy/cancel
 //	-addr ADDR           as golem-server's
 //
-// It serves /busy, /busy/cancel, /v1/models, /health, /slow?ms=N (answers after N ms) and
-// /stream (five chunks 100 ms apart).
+// It serves /busy, /busy/cancel, /v1/models, /health, /slow?ms=N (answers after N ms),
+// /stream (five chunks 100 ms apart) and /v1/face/live (a WebSocket of
+// frames, one every 30 ms).
 func TestHelperChild(t *testing.T) {
 	if os.Getenv("GOLEM_STUDIO_FAKE_CHILD") == "" {
 		t.Skip("the fake child, run by the supervisor tests")
@@ -183,6 +186,30 @@ func TestHelperChild(t *testing.T) {
 				fmt.Fprintln(w, `{"error":"cancelled"}`)
 				return
 			}
+		}
+	})
+	// A face: frames forever, whatever the client sends.
+	mux.HandleFunc("GET /v1/face/live", func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		go func() {
+			defer cancel()
+			for {
+				if _, _, err := c.Read(ctx); err != nil {
+					return
+				}
+			}
+		}()
+		for i := 0; ; i++ {
+			if err := c.Write(ctx, websocket.MessageBinary, []byte(entry+" frame "+strconv.Itoa(i))); err != nil {
+				return
+			}
+			time.Sleep(30 * time.Millisecond)
 		}
 	})
 	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {

@@ -88,10 +88,13 @@ type Overrides struct {
 }
 
 // Families are the tabs of the page.
-var Families = []string{"chat", "image", "video", "talk", "music", "speech", "listen", "embed", "decide"}
+var Families = []string{"chat", "image", "video", "talk", "music", "speech", "listen", "embed", "decide", "face"}
 
+// pinnedURL is a file that cannot change under its URL: a commit's, or an
+// asset of one of golem's own releases, which only golem's author can
+// replace; the hash is checked after every download either way.
 var (
-	pinnedURL = regexp.MustCompile(`^https://(huggingface\.co/[^/]+/[^/]+/resolve/[0-9a-f]{40}/|raw\.githubusercontent\.com/[^/]+/[^/]+/[0-9a-f]{40}/)[^?#]+$`)
+	pinnedURL = regexp.MustCompile(`^https://(huggingface\.co/[^/]+/[^/]+/resolve/[0-9a-f]{40}/|raw\.githubusercontent\.com/[^/]+/[^/]+/[0-9a-f]{40}/|github\.com/ThiraSoft/golem/releases/download/[^/]+/)[^?#]+$`)
 	sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
