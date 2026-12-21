@@ -591,6 +591,15 @@ func (r *Router) serveLive(w http.ResponseWriter, req *http.Request) {
 // change of model, the idle timer or a Stop go ahead, and put the socket
 // away with the child. Only what the client sends counts as activity.
 func (r *Router) serveFace(w http.ResponseWriter, req *http.Request) {
+	// A browser opens a WebSocket for any page without asking the server
+	// first, as it would for a fetch: only the studio's own page may make
+	// the card load a face.
+	if o := req.Header.Get("Origin"); o != "" {
+		if u, err := url.Parse(o); err != nil || u.Host != req.Host {
+			refuse(w, http.StatusForbidden, "a face is opened from the studio's own page")
+			return
+		}
+	}
 	e, err := r.resolve(req.URL.Path, nonEmpty(req.URL.Query().Get("model")))
 	if badRequest(err) {
 		refuse(w, http.StatusBadRequest, err.Error())

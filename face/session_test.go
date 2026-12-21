@@ -296,3 +296,51 @@ func TestNoFramesWithoutPicture(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 	}
 }
+
+// A line that ends with no audio (a sentence the voice had nothing to say
+// for) is passed over, not waited on.
+func TestEmptyLineDoesNotBlock(t *testing.T) {
+	s, frames := newTestSession(t, &fakePoser{})
+	s.Line(1, "", 24000)
+	s.EndLine(1)
+	s.Line(2, "", 24000)
+	s.Audio(2, speech(0.5, 24000))
+	s.EndLine(2)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if f := next(t, frames); f.Line == 2 {
+			return
+		}
+	}
+	t.Fatal("line 2 never rendered: an empty line blocks the queue")
+}
+
+// Silence ends thinking too: a turn cut short leaves no thinking face.
+func TestSilenceEndsThinking(t *testing.T) {
+	s, frames := newTestSession(t, &fakePoser{})
+	s.Thinking(true)
+	var up float32
+	for end := time.Now().Add(1500 * time.Millisecond); time.Now().Before(end); {
+		up = next(t, frames).Pose[tha3.IrisRotationX]
+	}
+	if up < 0.4 {
+		t.Fatalf("thinking eyes at %v", up)
+	}
+	s.Silence()
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); {
+		up = next(t, frames).Pose[tha3.IrisRotationX]
+	}
+	if up > 0.3 {
+		t.Fatalf("eyes still up at %v two seconds after Silence", up)
+	}
+}
+
+func TestFramesAfterCloseRefused(t *testing.T) {
+	p := &fakePoser{}
+	s := NewSession(p, &Card{}, testOptions())
+	s.SetPicture(picture(512, false), nil)
+	s.Close()
+	if _, ok := <-s.Frames(context.Background()); ok {
+		t.Fatal("frames from a closed session")
+	}
+}

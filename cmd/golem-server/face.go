@@ -199,7 +199,7 @@ func (f *faceService) live(w http.ResponseWriter, r *http.Request) {
 		if typ == websocket.MessageBinary {
 			switch expect {
 			case "picture", "picture+high":
-				img, err := decodePicture(b)
+				img, err := decodePicture(b, 512)
 				if err != nil {
 					expect = ""
 					refuseMsg(err)
@@ -217,7 +217,7 @@ func (f *faceService) live(w http.ResponseWriter, r *http.Request) {
 				tell(map[string]any{"type": "ready"})
 			case "high":
 				expect = ""
-				high, err := decodePicture(b)
+				high, err := decodePicture(b, maxHighPicture)
 				if err == nil {
 					err = s.SetPicture(picture, high)
 				}
@@ -277,8 +277,21 @@ func (f *faceService) live(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// decodePicture reads a PNG as NRGBA, as THA3 takes it.
-func decodePicture(b []byte) (*image.NRGBA, error) {
+// maxHighPicture is the largest side of a larger picture: four times THA3's,
+// the most a frame is scaled.
+const maxHighPicture = 4 * 512
+
+// decodePicture reads a PNG as NRGBA, as THA3 takes it, refusing one larger
+// than max a side before decoding it: a few kilobytes of PNG can say they
+// are gigabytes of pixels.
+func decodePicture(b []byte, max int) (*image.NRGBA, error) {
+	cfg, err := png.DecodeConfig(bytes.NewReader(b))
+	if err != nil {
+		return nil, fmt.Errorf("face: the picture is no PNG (%v): %s", err, face.PictureRule)
+	}
+	if cfg.Width > max || cfg.Height > max {
+		return nil, fmt.Errorf("face: the picture is %dx%d, larger than %d a side: %s", cfg.Width, cfg.Height, max, face.PictureRule)
+	}
 	img, err := png.Decode(bytes.NewReader(b))
 	if err != nil {
 		return nil, fmt.Errorf("face: the picture is no PNG (%v): %s", err, face.PictureRule)

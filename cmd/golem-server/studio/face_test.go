@@ -184,3 +184,26 @@ func TestFaceAssetsServed(t *testing.T) {
 		t.Errorf("nyx.wav served as %q", ct)
 	}
 }
+
+// Another site's page cannot open a face: browsers send the socket's
+// upgrade without asking, so the studio checks where it comes from.
+func TestFaceRefusesOtherSites(t *testing.T) {
+	f, _ := faceFixture(t)
+	srv := httptest.NewServer(f.r)
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ws := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/face/live?model=f"
+	_, resp, err := websocket.Dial(ctx, ws, &websocket.DialOptions{HTTPHeader: http.Header{"Origin": {"https://elsewhere.example"}}})
+	if err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("another site's face: %v %v", resp, err)
+	}
+	if st := f.s.State(); st.State != "stopped" {
+		t.Fatalf("another site's face loaded %+v", st)
+	}
+	c, _, err := websocket.Dial(ctx, ws, &websocket.DialOptions{HTTPHeader: http.Header{"Origin": {srv.URL}}})
+	if err != nil {
+		t.Fatalf("the studio's own page: %v", err)
+	}
+	c.CloseNow()
+}

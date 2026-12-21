@@ -248,12 +248,13 @@ func (s *Session) Thinking(on bool) {
 	s.poke()
 }
 
-// Silence drops every line now, the one playing included: the next frame
-// is a rest frame.
+// Silence drops every line now, the one playing included, and ends
+// thinking: the next frame is a rest frame.
 func (s *Session) Silence() {
 	s.mu.Lock()
 	s.lines = nil
 	s.anim.Silence()
+	s.anim.SetThinking(false, s.now)
 	s.mu.Unlock()
 	s.poke()
 }
@@ -263,7 +264,8 @@ func (s *Session) Silence() {
 func (s *Session) Frames(ctx context.Context) <-chan Frame {
 	out := make(chan Frame, 1)
 	s.mu.Lock()
-	if s.started {
+	if s.started || s.isClosed() {
+		// A closed session has given its poser back: nothing poses again.
 		s.mu.Unlock()
 		close(out)
 		return out
@@ -281,8 +283,8 @@ func (s *Session) Frames(ctx context.Context) <-chan Frame {
 // Close ends the session and closes its poser.
 func (s *Session) Close() {
 	s.closeErr.Do(func() {
-		close(s.closed)
 		s.mu.Lock()
+		close(s.closed) // under mu: Frames sees it or has started
 		started := s.started
 		s.mu.Unlock()
 		if started {
@@ -393,8 +395,13 @@ func (s *Session) run(ctx context.Context, out chan<- Frame) {
 }
 
 // current is the line to render: the first queued that has audio, or nil.
-// A line that is begun but has no audio yet leaves the rest frames going.
+// A line that is begun but has no audio yet leaves the rest frames going; one
+// that ended with none (a sentence the voice had nothing to say for) is
+// passed over, or it would hold every line after it.
 func (s *Session) current() *line {
+	for len(s.lines) > 0 && s.lines[0].first.IsZero() && s.lines[0].stream.Done() {
+		s.lines = s.lines[1:]
+	}
 	if len(s.lines) == 0 || s.lines[0].first.IsZero() {
 		return nil
 	}

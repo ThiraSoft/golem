@@ -17,7 +17,11 @@ const URL_AGENT = "\u0000url";
 // to switch to first.
 const DEFAULT_AGENT = "gemma4-12b";
 const HEARS = ["gemma4-12b", "gemma4-e2b"];
-const SYSTEM = "You are Morgane, an animated character who talks with the person in front of the screen, out loud. " +
+const SYSTEM = "You are Morgane, the demo character of golem, an open-source engine that runs everything you are made of " +
+  "on one graphics card: the ears that hear the person in front of the screen, the model that thinks your answers, " +
+  "the voice you speak with and the face they are watching, drawn thirty times a second. You know it, and you find it " +
+  "a little funny: now and then you may tease about being a demo, about sharing the card, or about your face being " +
+  "computed while you talk, but it never gets in the way of the conversation. " +
   "Answer as you would speak: short, natural sentences, no lists, no markdown unless asked for code.";
 
 // Ears hears the microphone while the button is held: the samples at 24 kHz,
@@ -286,7 +290,7 @@ function mount({ output, bar, settings }) {
   let lineNo = 0;
   const labels = new Map(); // line → its emotion's label
 
-  const faceLink = new Face(canvas, sched, voice, () => { setStatus("The card went to another model: the next line brings her back."); });
+  const faceLink = new Face(canvas, sched, voice, () => { setStatus("The card went to another model: the next turn brings her back."); });
   faceLink.lineOf = (n) => {
     const l = n === null ? null : labels.get(n);
     mood.hidden = !l; mood.textContent = l || "";
@@ -507,6 +511,7 @@ function mount({ output, bar, settings }) {
   // come: the voice starts on the first.
   async function speak(pieces, t, user) {
     const g = await ready();
+    if (t.stopped) return; // stopped while her engines loaded
     t.group = g;
     if (user) {
       // Until her first sentence comes, she is working it out.
@@ -586,16 +591,23 @@ function mount({ output, bar, settings }) {
       try { msg = (await resp.json()).error.message || msg; } catch {}
       throw new Error(`The agent refused: ${msg}`);
     }
-    messages.push(said);
+    // An answer with no text is no turn: the conversation keeps neither it
+    // nor the question, and the page says why she is silent.
+    const empty = () => {
+      messages.splice(messages.length - 1, 1);
+      return new Error("The agent answered no text: it may write only reasoning, or answer in another shape than OpenAI's.");
+    };
     if (!(resp.headers.get("Content-Type") || "").includes("text/event-stream")) {
       // An agent that does not stream answers all at once: she speaks once
       // it has.
       const j = await resp.json();
       said.content = ((j.choices || [])[0] || {}).message?.content || "";
-      if (!said.content) throw new Error("The agent's answer holds no text.");
+      if (!said.content) throw empty();
+      messages.push(said);
       yield said.content;
       return;
     }
+    messages.push(said);
     for await (const { data } of sse(resp)) {
       if (data === "[DONE]") break;
       const chunk = JSON.parse(data);
@@ -605,6 +617,7 @@ function mount({ output, bar, settings }) {
       said.content += d.content;
       yield d.content;
     }
+    if (!said.content) { messages.pop(); throw empty(); }
   }
 
   // ask sends what the person said to the agent and speaks its answer.

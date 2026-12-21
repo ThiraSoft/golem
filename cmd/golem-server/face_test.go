@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
@@ -303,5 +304,23 @@ func TestFaceFlagCombinations(t *testing.T) {
 		if err := faceConflict(c.set); (err != nil) != c.fail {
 			t.Errorf("%v: %v", c.set, err)
 		}
+	}
+}
+
+// A picture is measured before it is decoded: a small file that says it is
+// 20000 pixels a side is refused without its gigabytes being made.
+func TestFacePictureSizeCheckedFirst(t *testing.T) {
+	var b bytes.Buffer
+	png.Encode(&b, image.NewNRGBA(image.Rect(0, 0, 1, 1)))
+	big := b.Bytes()
+	// The IHDR's width and height, and its CRC again.
+	binary.BigEndian.PutUint32(big[16:], 20000)
+	binary.BigEndian.PutUint32(big[20:], 20000)
+	binary.BigEndian.PutUint32(big[29:], crc32.ChecksumIEEE(big[12:29]))
+	if _, err := decodePicture(big, 512); err == nil || !strings.Contains(err.Error(), "20000x20000") {
+		t.Fatalf("a 20000 px picture gives %v", err)
+	}
+	if _, err := decodePicture(pngOf(512, false), maxHighPicture); err != nil {
+		t.Fatal(err)
 	}
 }
