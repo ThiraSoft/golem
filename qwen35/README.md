@@ -225,17 +225,22 @@ A prompt read five hundred and twelve at a time goes through the int8 form of
 bits, so the matrix cores take them as they are rather than as fp16. It is
 worth 14 % on PQ2_0 and 10 % on PTQ1_0; the kernel's header has the shapes.
 
-**Drafting is grafted.** Prism ships no prediction block. The original model's
-`blk.64` works unchanged: the residual stream between blocks is not rotated,
-only what each projection reads, so the block sees what it was trained on
-within the ternary model's error. Copied into the file with `block_count` at
-65 and `nextn_predict_layers` at 1, 79 to 86 % of drafts are accepted on
-English and code and 48 % on a French prompt, and the text is the same with
-drafting on and off. The grafted block's own matrices are Q4_0 and unrotated,
+**Drafting borrows the original's block.** Prism ships no prediction block.
+The original model's `blk.64` works unchanged: the residual stream between
+blocks is not rotated, only what each projection reads, so the block sees what
+it was trained on within the ternary model's error. unsloth publishes that
+block in a file of its own (`MTP/mtp-Qwen3.8-27B-Q4_0.gguf` in
+`unsloth/Qwen3.8-27B-GGUF`), and `-assistant` gives it to Bonsai. On an
+RX 9070 XT, 200 tokens at temperature 0: 81.5 tokens a second in English (53 %
+of drafts kept) and 71.2 in French (46 %), the same as the block grafted into
+the file from the Q4_0 build (81.3 and 74.9); the text is the same with
+drafting on and off. The block's own matrices are K-quants and unrotated,
 which is why the pipeline decides the rotation per block and not per model.
+A file that already carries a block (grafted with `block_count` at 65 and
+`nextn_predict_layers` at 1) drafts on its own and refuses `-assistant`.
 
 ```bash
-golem-cli -vulkan -model Ternary-Bonsai-2-27B-PQ2_0-mtp.gguf
+golem-cli -vulkan -model Ternary-Bonsai-2-27B-PQ2_0.gguf -assistant mtp-Qwen3.8-27B-Q4_0.gguf
 ```
 
 `-vulkan` matters more than usual here: on eight cores this model draws 0.2

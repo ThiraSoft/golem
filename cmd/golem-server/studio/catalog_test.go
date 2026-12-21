@@ -103,3 +103,14 @@ func TestEmbeddedSpeechEntries(t *testing.T) {
 		t.Errorf("missing speech entry %q", id)
 	}
 }
+
+func TestBonsaiEntry(t *testing.T) {
+	e, ok := Embedded().Find("bonsai-2-27b")
+	if !ok {
+		t.Fatal("no bonsai-2-27b")
+	}
+	args := strings.Join(e.Args, " ")
+	if e.Family != "chat" || len(e.Files) != 3 || !strings.Contains(args, "-assistant {dest:") || !strings.Contains(args, "-mmproj {dest:") {
+		t.Fatalf("%+v", e)
+	}
+}

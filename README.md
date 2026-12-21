@@ -226,7 +226,7 @@ Two fifths of the pool buys four fifths of the tokens, and the answers are ident
 
 The Qwen3.8 checkpoint ships a block whose job is to guess the token *after* the one just decided. Guess right and the next pass verifies two tokens for the price of one; guess wrong and it costs nothing beyond the pass it rode on. Every token is drawn from the model's own distribution, and a test asserts the answer is the same either way.
 
-On an RX 9070 XT: 27.6 tokens a second one at a time, **40.1 drafting**, 70 % of drafts accepted. Bonsai 2 ships without the block, and the original's grafts onto it unchanged: 46.0 becomes **62.8**. See [`qwen35/README.md`](qwen35/README.md).
+On an RX 9070 XT: 27.6 tokens a second one at a time, **40.1 drafting**, 70 % of drafts accepted. Bonsai 2 ships without the block, and the original's, which unsloth publishes in a file of its own, works on it unchanged with `-assistant`: 46.0 becomes **62.8**. See [`qwen35/README.md`](qwen35/README.md).
 
 ### Its own weight format
 

@@ -188,6 +188,51 @@
    ]
   },
   {
+   "id": "bonsai-2-27b",
+   "family": "chat",
+   "name": "Bonsai 2 27B (ternary PQ2_0), with vision, MTP drafting",
+   "card_gb": 12,
+   "notes": "Prism's ternary Qwen3.8 27B: about 80 tokens a second on an RX 9070 XT drafting with the prediction block of Qwen3.8 27B, which unsloth publishes apart; 12 GB of the card at 32k context",
+   "licence": {
+    "name": "Apache 2.0",
+    "url": "https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf",
+    "gated": false
+   },
+   "args": [
+    "-model",
+    "{dest:gguf/bonsai/Ternary-Bonsai-2-27B-PQ2_0.gguf}",
+    "-mmproj",
+    "{dest:gguf/bonsai/Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf}",
+    "-assistant",
+    "{dest:gguf/bonsai/mtp-Qwen3.8-27B-Q4_0.gguf}",
+    "-vulkan"
+   ],
+   "options": [
+    "context",
+    "parallel"
+   ],
+   "files": [
+    {
+     "url": "https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/6ed5e12bf84b7a63069882c91dd9e9218647d17b/Ternary-Bonsai-2-27B-PQ2_0.gguf",
+     "dest": "gguf/bonsai/Ternary-Bonsai-2-27B-PQ2_0.gguf",
+     "size": 7206168928,
+     "sha256": "3907dc1658db1f78a9826bf8d5bcb8dc65db0d466388937af57f2294fae62ec1"
+    },
+    {
+     "url": "https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/6ed5e12bf84b7a63069882c91dd9e9218647d17b/Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf",
+     "dest": "gguf/bonsai/Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf",
+     "size": 629246976,
+     "sha256": "6807ede61d570bb86ba34b756a0fa109edc33668604de867c6ea6d8f1d631903"
+    },
+    {
+     "url": "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/4af51b3542f775b0a8e4b310bfb3f17e01c306c9/MTP/mtp-Qwen3.8-27B-Q4_0.gguf",
+     "dest": "gguf/bonsai/mtp-Qwen3.8-27B-Q4_0.gguf",
+     "size": 1369590656,
+     "sha256": "50d9ce5a6da381bbcfb31061cf73df94a90e6faf8efeddee379a9cb8f1501c6e"
+    }
+   ]
+  },
+  {
    "id": "krea2",
    "family": "image",
    "name": "Krea 2 Turbo",
