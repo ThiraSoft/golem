@@ -61,6 +61,7 @@ type Supervisor struct {
 	gen         int           // counts Stop and Close: a Load asked before one is void
 	idle        chan struct{} // closed when inflight drops to 0
 	members     []string      // the entry's models, for its states
+	out         io.Writer     // the parent's journal: each start and every line a child writes; nil for none
 	lastActive  time.Time     // the last request's start or end, or the start of the child
 }
 
@@ -77,7 +78,7 @@ func memberIDs(e Entry) []string {
 }
 
 func NewSupervisor(exe, root string, o Overrides, hub *Hub) *Supervisor {
-	s := &Supervisor{exe: exe, root: root, o: o, hub: hub, termGrace: 10 * time.Second}
+	s := &Supervisor{exe: exe, root: root, o: o, hub: hub, termGrace: 10 * time.Second, out: os.Stderr}
 	s.state = ChildState{State: "stopped", Since: time.Now(), Members: []string{}}
 	return s
 }
@@ -152,6 +153,13 @@ func (s *Supervisor) setState(st ChildState) {
 	}
 }
 
+// journal writes a line to the parent's journal, if it has one.
+func (s *Supervisor) journal(format string, args ...any) {
+	if s.out != nil {
+		fmt.Fprintf(s.out, format+"\n", args...)
+	}
+}
+
 func (s *Supervisor) addLog(line string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -218,6 +226,7 @@ func (s *Supervisor) LoadAt(ctx context.Context, e Entry, gen int) error {
 		argv = append([]string{s.exe}, argv...)
 	}
 	argv = append(argv, "-addr", "127.0.0.1:0")
+	s.journal("loading %s: %s", e.ID, strings.Join(argv[1:], " "))
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.SysProcAttr = childAttr()
 	cmd.Env = childEnv(os.Environ())
@@ -258,6 +267,7 @@ func (s *Supervisor) LoadAt(ctx context.Context, e Entry, gen int) error {
 		for sc.Scan() {
 			line := sc.Text()
 			s.addLog(line)
+			s.journal("%s: %s", e.ID, line)
 			s.mu.Lock()
 			lastLine = line
 			s.mu.Unlock()
@@ -377,6 +387,7 @@ func (s *Supervisor) stopChild() {
 	}
 	s.stopping = true
 	s.setState(ChildState{ID: s.state.ID, State: "stopping"})
+	s.journal("putting %s away", s.state.ID)
 	s.mu.Unlock()
 
 	pid := cmd.Process.Pid

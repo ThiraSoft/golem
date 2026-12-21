@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -255,4 +256,38 @@ func TestLoadRouteTakesAGroup(t *testing.T) {
 	if rec := do(t, a.h, "POST", "/studio/api/load", `{"id":"a+zz"}`); rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown member: %d %s", rec.Code, rec.Body)
 	}
+}
+
+// The service's journal shows each child's output, under the models it
+// holds, and each start: a reload between two requests is seen there.
+func TestChildOutputReachesTheJournal(t *testing.T) {
+	f := newGroupFixture(t)
+	var out syncBuffer
+	f.s.out = &out
+	call(t, f.r, "/v1/chat/completions", `{"model":"a+d"}`)
+	got := out.String()
+	if !strings.Contains(got, "loading a+d") || !strings.Contains(got, "a+d: fake child starting") {
+		t.Fatalf("journal:\n%s", got)
+	}
+	f.s.Stop()
+	if got := out.String(); !strings.Contains(got, "putting a+d away") {
+		t.Fatalf("journal:\n%s", got)
+	}
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
