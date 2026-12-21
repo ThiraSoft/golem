@@ -105,75 +105,85 @@ func LoadWeights(g *tensors.GGUF, cfg *Config) (*Weights, error) {
 	}
 
 	for i, bc := range cfg.Blocks {
-		bw := &w.Blocks[i]
-		prefix := fmt.Sprintf("blk.%d.", i)
-
-		// Norms
-		if t, ok := g.Tensors[prefix+"attn_norm.weight"]; ok {
-			bw.AttnNorm, _ = t.F32()
-		}
-		if t, ok := g.Tensors[prefix+"post_attention_norm.weight"]; ok {
-			bw.FFNNorm, _ = t.F32()
-		}
-
-		// FFN
-		bindMatrix(g, prefix+"ffn_gate.weight", &bw.Gate, bc.FFN, cfg.Dim)
-		bindMatrix(g, prefix+"ffn_up.weight", &bw.Up, bc.FFN, cfg.Dim)
-		bindMatrix(g, prefix+"ffn_down.weight", &bw.Down, cfg.Dim, bc.FFN)
-
-		if bc.Type == BlockFullAttn {
-			// In Qwen 3.8, Q is fused with Gate: [5120, Heads*HeadDim*2]
-			bindMatrix(g, prefix+"attn_q.weight", &bw.Q, bc.Heads*bc.HeadDim*2, cfg.Dim)
-			bindMatrix(g, prefix+"attn_k.weight", &bw.K, bc.KVHeads*bc.HeadDim, cfg.Dim)
-			bindMatrix(g, prefix+"attn_v.weight", &bw.V, bc.KVHeads*bc.HeadDim, cfg.Dim)
-			bindMatrix(g, prefix+"attn_output.weight", &bw.O, cfg.Dim, bc.Heads*bc.HeadDim)
-			if t, ok := g.Tensors[prefix+"attn_q_norm.weight"]; ok {
-				bw.QNorm, _ = t.F32()
-			}
-			if t, ok := g.Tensors[prefix+"attn_k_norm.weight"]; ok {
-				bw.KNorm, _ = t.F32()
-			}
-		} else {
-			// Linear Attention (Gated Delta Net)
-			bindMatrix(g, prefix+"attn_qkv.weight", &bw.QKV, 10240, cfg.Dim)
-			bindMatrix(g, prefix+"attn_gate.weight", &bw.AttnGate, bc.SSMInnerSize, cfg.Dim)
-			bindMatrix(g, prefix+"ssm_out.weight", &bw.SSMOut, cfg.Dim, bc.SSMInnerSize)
-			bindMatrix(g, prefix+"ssm_alpha.weight", &bw.SSMAlpha, bc.SSMTimeStepRank, cfg.Dim)
-			bindMatrix(g, prefix+"ssm_beta.weight", &bw.SSMBeta, bc.SSMTimeStepRank, cfg.Dim)
-
-			if t, ok := g.Tensors[prefix+"ssm_conv1d.weight"]; ok {
-				bw.Conv1D, _ = t.F32()
-			}
-			if t, ok := g.Tensors[prefix+"ssm_a"]; ok {
-				bw.SSMA, _ = t.F32()
-			}
-			if t, ok := g.Tensors[prefix+"ssm_dt.bias"]; ok {
-				bw.SSMDtBias, _ = t.F32()
-			}
-			if t, ok := g.Tensors[prefix+"ssm_norm.weight"]; ok {
-				bw.SSMNorm, _ = t.F32()
-			}
-		}
+		loadBlock(g, i, bc, cfg, &w.Blocks[i])
 	}
 
-	// MTP block 64 weights
-	if t, ok := g.Tensors["blk.64.nextn.enorm.weight"]; ok {
-		w.MTP.ENorm, _ = t.F32()
-		w.MTP.HasMTP = true
-	}
-	if t, ok := g.Tensors["blk.64.nextn.hnorm.weight"]; ok {
-		w.MTP.HNorm, _ = t.F32()
-	}
-	if t, ok := g.Tensors["blk.64.nextn.shared_head_norm.weight"]; ok {
-		w.MTP.SharedHeadNorm, _ = t.F32()
-	}
-	bindMatrix(g, "blk.64.nextn.eh_proj.weight", &w.MTP.EHProj, cfg.Dim, cfg.Dim*2)
+	loadMTP(g, cfg, w)
 
 	if err := bindPrism(g, w, cfg); err != nil {
 		return nil, err
 	}
 
 	return w, nil
+}
+
+// loadBlock binds block i's weights, of configuration bc, from g.
+func loadBlock(g *tensors.GGUF, i int, bc BlockConfig, cfg *Config, bw *BlockWeights) {
+	prefix := fmt.Sprintf("blk.%d.", i)
+
+	// Norms
+	if t, ok := g.Tensors[prefix+"attn_norm.weight"]; ok {
+		bw.AttnNorm, _ = t.F32()
+	}
+	if t, ok := g.Tensors[prefix+"post_attention_norm.weight"]; ok {
+		bw.FFNNorm, _ = t.F32()
+	}
+
+	// FFN
+	bindMatrix(g, prefix+"ffn_gate.weight", &bw.Gate, bc.FFN, cfg.Dim)
+	bindMatrix(g, prefix+"ffn_up.weight", &bw.Up, bc.FFN, cfg.Dim)
+	bindMatrix(g, prefix+"ffn_down.weight", &bw.Down, cfg.Dim, bc.FFN)
+
+	if bc.Type == BlockFullAttn {
+		// In Qwen 3.8, Q is fused with Gate: [5120, Heads*HeadDim*2]
+		bindMatrix(g, prefix+"attn_q.weight", &bw.Q, bc.Heads*bc.HeadDim*2, cfg.Dim)
+		bindMatrix(g, prefix+"attn_k.weight", &bw.K, bc.KVHeads*bc.HeadDim, cfg.Dim)
+		bindMatrix(g, prefix+"attn_v.weight", &bw.V, bc.KVHeads*bc.HeadDim, cfg.Dim)
+		bindMatrix(g, prefix+"attn_output.weight", &bw.O, cfg.Dim, bc.Heads*bc.HeadDim)
+		if t, ok := g.Tensors[prefix+"attn_q_norm.weight"]; ok {
+			bw.QNorm, _ = t.F32()
+		}
+		if t, ok := g.Tensors[prefix+"attn_k_norm.weight"]; ok {
+			bw.KNorm, _ = t.F32()
+		}
+	} else {
+		// Linear Attention (Gated Delta Net)
+		bindMatrix(g, prefix+"attn_qkv.weight", &bw.QKV, 10240, cfg.Dim)
+		bindMatrix(g, prefix+"attn_gate.weight", &bw.AttnGate, bc.SSMInnerSize, cfg.Dim)
+		bindMatrix(g, prefix+"ssm_out.weight", &bw.SSMOut, cfg.Dim, bc.SSMInnerSize)
+		bindMatrix(g, prefix+"ssm_alpha.weight", &bw.SSMAlpha, bc.SSMTimeStepRank, cfg.Dim)
+		bindMatrix(g, prefix+"ssm_beta.weight", &bw.SSMBeta, bc.SSMTimeStepRank, cfg.Dim)
+
+		if t, ok := g.Tensors[prefix+"ssm_conv1d.weight"]; ok {
+			bw.Conv1D, _ = t.F32()
+		}
+		if t, ok := g.Tensors[prefix+"ssm_a"]; ok {
+			bw.SSMA, _ = t.F32()
+		}
+		if t, ok := g.Tensors[prefix+"ssm_dt.bias"]; ok {
+			bw.SSMDtBias, _ = t.F32()
+		}
+		if t, ok := g.Tensors[prefix+"ssm_norm.weight"]; ok {
+			bw.SSMNorm, _ = t.F32()
+		}
+	}
+}
+
+// loadMTP binds the prediction block's own weights from g: the front of the
+// last block, which the checkpoint counts past the trunk.
+func loadMTP(g *tensors.GGUF, cfg *Config, w *Weights) {
+	prefix := fmt.Sprintf("blk.%d.nextn.", len(cfg.Blocks)-1)
+	if t, ok := g.Tensors[prefix+"enorm.weight"]; ok {
+		w.MTP.ENorm, _ = t.F32()
+		w.MTP.HasMTP = true
+	}
+	if t, ok := g.Tensors[prefix+"hnorm.weight"]; ok {
+		w.MTP.HNorm, _ = t.F32()
+	}
+	if t, ok := g.Tensors[prefix+"shared_head_norm.weight"]; ok {
+		w.MTP.SharedHeadNorm, _ = t.F32()
+	}
+	bindMatrix(g, prefix+"eh_proj.weight", &w.MTP.EHProj, cfg.Dim, cfg.Dim*2)
 }
 
 func bindMatrix(g *tensors.GGUF, name string, m *nn.Matrix, rows, cols int) {

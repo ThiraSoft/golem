@@ -332,15 +332,23 @@ func NewSpeculator(f any) (s Speculator, reset func(), err error) {
 // OpenAssistant gives a Gemma 4 model the drafter Google publishes beside it.
 //
 // A Qwen4 model takes its prediction block the same way, when its quant
-// publishes the block in a file of its own (mtp-*.gguf).
+// publishes the block in a file of its own (mtp-*.gguf), and so does a
+// qwen35 model published without one, such as Bonsai, from the Qwen3.8 27B
+// block unsloth publishes apart.
 func (m *Model) OpenAssistant(path string) error {
 	switch f := m.Forward.(type) {
 	case *gemma.Model:
 		return f.OpenAssistant(path)
 	case *qwen4.Model:
 		return f.OpenMTP(path)
+	case *qwen35.Model:
+		if err := f.OpenMTP(path); err != nil {
+			return err
+		}
+		m.Blocks = len(f.Cfg.Blocks)
+		return nil
 	}
-	return fmt.Errorf("%s takes no assistant: only gemma4 and qwen4exp are published with one", m.Name)
+	return fmt.Errorf("%s takes no assistant: only gemma4, qwen4exp and qwen35 drafters come in a file of their own", m.Name)
 }
 
 func openGemma(g *tensors.GGUF, maxContext int) (*Model, error) {

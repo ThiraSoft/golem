@@ -73,3 +73,26 @@ func TestOpenReadsARealModel(t *testing.T) {
 		})
 	}
 }
+
+// Bonsai is published without a prediction block; -assistant gives it the
+// one unsloth publishes apart for the Qwen3.8 27B it is a ternary copy of.
+func TestOpenAssistantQwen35(t *testing.T) {
+	const dir = "/mnt/data/LLMs_models/prism-ml/Ternary-Bonsai-2-27B-gguf/"
+	const block = "/mnt/data/LLMs_models/unsloth/Qwen3.8-27B-GGUF/MTP/mtp-Qwen3.8-27B-Q4_0.gguf"
+	for _, p := range []string{dir + "Ternary-Bonsai-2-27B-PQ2_0.gguf", block} {
+		if _, err := os.Stat(p); err != nil {
+			t.Skipf("no %s", p)
+		}
+	}
+	m, err := Open(dir+"Ternary-Bonsai-2-27B-PQ2_0.gguf", 1024, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if err := m.OpenAssistant(block); err != nil {
+		t.Fatal(err)
+	}
+	if m.Blocks != 65 {
+		t.Fatalf("Blocks %d after the block, want 65", m.Blocks)
+	}
+}

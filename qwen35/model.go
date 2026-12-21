@@ -24,6 +24,9 @@ type Model struct {
 	// mtp is the prediction block's own scratch and cache, built the first
 	// time a draft is asked for.
 	mtp *MTPScratch
+	// mtpFile holds the prediction block when it came from a file of its
+	// own (OpenMTP).
+	mtpFile *tensors.GGUF
 
 	// noDraft says this model will not speculate, so the card need not carry
 	// the prediction block or the shadows a refused draft is undone from. It
@@ -111,6 +114,10 @@ func (m *Model) Close() error {
 		m.vision = nil
 	}
 	m.closeVulkan()
+	if m.mtpFile != nil {
+		m.mtpFile.Close()
+		m.mtpFile = nil
+	}
 	if m.file != nil {
 		return m.file.Close()
 	}

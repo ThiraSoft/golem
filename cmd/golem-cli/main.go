@@ -65,7 +65,7 @@ func main() {
 	freqPenalty := flag.Float64("frequency-penalty", -1, "subtract this once per appearance in that window; negative takes the file's own value")
 	presPenalty := flag.Float64("presence-penalty", -1, "subtract this once for any appearance at all; negative takes the file's own value")
 	mmproj := flag.String("mmproj", os.Getenv("GOLEM_MMPROJ"), "projector GGUF, which is what lets a model see (or GOLEM_MMPROJ)")
-	assistant := flag.String("assistant", os.Getenv("GOLEM_ASSISTANT"), "drafter in a file of its own: a gemma4-assistant GGUF for a Gemma 4 model, or the mtp-*.gguf prediction block of a plain (non-UD) Qwen4 quant (or GOLEM_ASSISTANT)")
+	assistant := flag.String("assistant", os.Getenv("GOLEM_ASSISTANT"), "drafter in a file of its own: a gemma4-assistant GGUF for a Gemma 4 model, the mtp-*.gguf prediction block of a plain (non-UD) Qwen4 quant, or a Qwen3.8 27B's for a qwen35 model published without one, such as Bonsai (or GOLEM_ASSISTANT)")
 	draftN := flag.Int("draft-n", 0, "tokens drafted a step: 1 to 3 for a Gemma assistant, up to 3 by default for a qwen35 prediction block, each past the first only when the one before is sure (GOLEM_DRAFT_P_MIN, 0.75), up to 3 for Qwen4, each past the first only when the one before is sure (GOLEM_DRAFT_P_MIN, 0.9); 0 takes the model's default")
 	var images stringList
 	flag.Var(&images, "image", "a picture to put in the first turn; repeat for several")
