@@ -77,9 +77,8 @@ func (l *Listen) open(w http.ResponseWriter, req *http.Request) {
 		refuse(w, http.StatusConflict, "another transcription is running")
 		return
 	}
-	e, err := l.r.resolve(liveRoute, req.URL.Query().Get("model"))
-	var wrong *ErrWrongFamily
-	if errors.As(err, &wrong) {
+	e, err := l.r.resolve(liveRoute, nonEmpty(req.URL.Query().Get("model")))
+	if badRequest(err) {
 		refuse(w, http.StatusBadRequest, err.Error())
 		return
 	}

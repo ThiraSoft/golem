@@ -97,10 +97,10 @@ func TestResolveMultipartModel(t *testing.T) {
 	f := newRouterFixture(t, time.Minute)
 	var body bytes.Buffer
 	body.WriteString("--x\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nb\r\n--x--\r\n")
-	if got := requestModel("multipart/form-data; boundary=x", body.Bytes()); got != "b" {
+	if got := requestModels("multipart/form-data; boundary=x", body.Bytes()); len(got) != 1 || got[0] != "b" {
 		t.Fatalf("model %q", got)
 	}
-	if got := requestModel("application/json", []byte(`{"model":"a","x":1}`)); got != "a" {
+	if got := requestModels("application/json", []byte(`{"model":"a","x":1}`)); len(got) != 1 || got[0] != "a" {
 		t.Fatalf("model %q", got)
 	}
 	_ = f

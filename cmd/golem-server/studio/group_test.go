@@ -1,0 +1,149 @@
+package studio
+
+import (
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ThiraSoft/golem/tensors"
+)
+
+// groupFixture adds to routerFixture's a (chat) and b (image) a chat a2, an
+// embed d and a listen e, all on disk.
+type groupFixture struct {
+	*routerFixture
+	a2, d, e Entry
+}
+
+func newGroupFixture(t *testing.T) *groupFixture {
+	t.Helper()
+	s := newFakeSupervisor(t)
+	root := s.root
+	mk := func(id, family string) Entry {
+		e := fakeEntry(t, id)
+		e.Family = family
+		e.Files = []File{{Dest: "files/" + id, Size: 1}}
+		writeSized(t, filepath.Join(root, "files", id), 1)
+		return e
+	}
+	a, b := mk("a", "chat"), mk("b", "image")
+	a2, d, e := mk("a2", "chat"), mk("d", "embed"), mk("e", "listen")
+	c := fakeEntry(t, "c")
+	c.Family = "video"
+	c.Files = []File{{Dest: "files/c", Size: 1}}
+	r := NewRouter(root, catalogOf(a, b, c, a2, d, e), s, NewHub(), time.Minute)
+	r.busyEvery = 50 * time.Millisecond
+	return &groupFixture{routerFixture: &routerFixture{r: r, s: s, a: a, b: b, c: c}, a2: a2, d: d, e: e}
+}
+
+func TestGroupAsArray(t *testing.T) {
+	f := newGroupFixture(t)
+	rec := call(t, f.r, "/v1/chat/completions", `{"model":["a","d"]}`)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Fake-Entry") != "a+d" || f.s.State().ID != "a+d" {
+		t.Fatalf("%d %q %s; state %+v", rec.Code, rec.Header().Get("X-Fake-Entry"), rec.Body, f.s.State())
+	}
+}
+
+func TestGroupAsPlusString(t *testing.T) {
+	f := newGroupFixture(t)
+	rec := call(t, f.r, "/v1/chat/completions", `{"model":"d+a"}`)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Fake-Entry") != "a+d" {
+		t.Fatalf("%d %q %s", rec.Code, rec.Header().Get("X-Fake-Entry"), rec.Body)
+	}
+}
+
+func TestGroupDuplicateMember(t *testing.T) {
+	f := newGroupFixture(t)
+	e, err := f.r.Resolve("/v1/chat/completions", []byte(`{"model":"a+a+d"}`))
+	if err != nil || e.ID != "a+d" || len(e.Members) != 2 {
+		t.Fatalf("%+v %v", e, err)
+	}
+}
+
+func TestGroupUnknownMember(t *testing.T) {
+	f := newGroupFixture(t)
+	rec := call(t, f.r, "/v1/chat/completions", `{"model":"a+zz"}`)
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "zz") {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestGroupMemberNotDownloaded(t *testing.T) {
+	f := newGroupFixture(t)
+	rec := call(t, f.r, "/v1/chat/completions", `{"model":"a+c"}`)
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "not downloaded") {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestGroupSameFamilyRefused(t *testing.T) {
+	f := newGroupFixture(t)
+	rec := call(t, f.r, "/v1/chat/completions", `{"model":"a+a2"}`)
+	body := rec.Body.String()
+	if rec.Code != http.StatusBadRequest || !strings.Contains(body, `\"a\"`) && !strings.Contains(body, " a ") || !strings.Contains(body, "a2") {
+		t.Fatalf("%d %s", rec.Code, body)
+	}
+	if st := f.s.State(); st.State != "stopped" {
+		t.Fatalf("a child started: %+v", st)
+	}
+	var same *ErrSameFamily
+	if _, err := f.r.Resolve("/v1/chat/completions", []byte(`{"model":["a2","a"]}`)); !errors.As(err, &same) || same.Family != "chat" {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestGroupRouteNotServed(t *testing.T) {
+	f := newGroupFixture(t)
+	rec := call(t, f.r, "/v1/chat/completions", `{"model":"d+e"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestGroupCommand(t *testing.T) {
+	f := newGroupFixture(t)
+	x := Entry{ID: "x", Family: "chat", Args: []string{"-model", "{dest:m.gguf}", "-vulkan"}, Options: []string{"context", "parallel"}, Files: []File{{Dest: "m.gguf", Size: 1}}}
+	y := Entry{ID: "y", Family: "embed", Args: []string{"-embed", "{dest:e.gguf}"}, Options: []string{"parallel"}, Files: []File{{Dest: "e.gguf", Size: 1}}}
+	z := Entry{ID: "z", Family: "listen", Args: []string{"-stt", "{dest:s}", "-vulkan"}, Files: []File{{Dest: "s", Size: 1}}}
+	g, err := f.r.group([]string{"z", "x", "y"}, []Entry{x, y, z})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(g.Command("/m", Overrides{Context: 4096, Parallel: 2}), " ")
+	if want := "-model /m/m.gguf -embed /m/e.gguf -stt /m/s -vulkan -context 4096 -parallel 2"; got != want {
+		t.Fatalf("command %q\nwant    %q", got, want)
+	}
+	if g.ID != "x+y+z" || !g.Serves("chat") || !g.Serves("decide") || !g.Serves("listen") || g.Serves("image") {
+		t.Fatalf("%+v", g)
+	}
+	if got := strings.Join(g.Command("/m", Overrides{NoVulkan: true}), " "); strings.Contains(got, "-vulkan") {
+		t.Fatalf("NoVulkan kept it: %q", got)
+	}
+}
+
+func TestFoundNameWithPlus(t *testing.T) {
+	f := newGroupFixture(t)
+	dir := filepath.Join(f.s.root, "gguf")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := tensors.WriteGGUF(filepath.Join(dir, "x+y.gguf"), map[string]any{"general.architecture": "qwen3"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.r.Rescan()
+	e, err := f.r.Resolve("/v1/chat/completions", []byte(`{"model":"found:x+y.gguf"}`))
+	if err != nil || e.ID != "found:x+y.gguf" {
+		t.Fatalf("%+v %v", e, err)
+	}
+}
+
+func TestCatalogRefusesPlusInID(t *testing.T) {
+	e := Entry{ID: "a+b", Family: "chat", Name: "x", Args: []string{"-model", "{dest:m}"}, Files: []File{{URL: "https://huggingface.co/x/y/resolve/0123456789012345678901234567890123456789/m", Dest: "m", Size: 1, SHA256: strings.Repeat("0", 64)}}}
+	if err := e.check(); err == nil || !strings.Contains(err.Error(), "+") {
+		t.Fatalf("%v", err)
+	}
+}

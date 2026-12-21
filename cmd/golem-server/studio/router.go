@@ -45,6 +45,20 @@ func (e *ErrWrongFamily) Error() string {
 	return fmt.Sprintf("%s is of the %s family, which %s does not serve", e.ID, e.Family, e.Path)
 }
 
+// ErrNoModel is a model of a group that is neither on disk nor in the
+// catalogue.
+type ErrNoModel struct{ ID string }
+
+func (e *ErrNoModel) Error() string { return fmt.Sprintf("no model is called %q", e.ID) }
+
+// ErrSameFamily is a group naming two models of one family: the child
+// would take one flag twice and keep the last.
+type ErrSameFamily struct{ Family, A, B string }
+
+func (e *ErrSameFamily) Error() string {
+	return fmt.Sprintf("%s and %s are both %s models: a group takes one model of each family", e.A, e.B, e.Family)
+}
+
 // FamilyOf is the family that answers path, "" for none.
 func FamilyOf(path string) string {
 	switch path {
@@ -298,22 +312,23 @@ func (r *Router) Rescan() {
 
 // Resolve settles on the entry a request with this body wants.
 func (r *Router) Resolve(path string, body []byte) (Entry, error) {
-	return r.resolve(path, requestModel("application/json", body))
+	return r.resolve(path, requestModels("application/json", body))
 }
 
-func (r *Router) resolve(path, model string) (Entry, error) {
+// resolve settles on the entry for models, the ids a request names (each
+// may join several with +), or for the route's family when it names none.
+func (r *Router) resolve(path string, models []string) (Entry, error) {
 	present := r.Present()
-	if model != "" {
-		for _, e := range present {
-			if e.ID == model {
-				if f := FamilyOf(path); f != "" && f != e.Family && !(f == "decide" && e.Family == "chat") {
-					return Entry{}, &ErrWrongFamily{ID: e.ID, Family: e.Family, Path: path}
-				}
-				return e, nil
-			}
+	if ids := splitModels(models, present); len(ids) > 0 {
+		e, err := r.group(ids, present)
+		if err != nil {
+			return Entry{}, err
 		}
-		if _, ok := r.cat.Find(model); ok {
-			return Entry{}, &ErrNotPresent{ID: model}
+		if e.ID != "" {
+			if f := FamilyOf(path); f != "" && !e.Serves(f) {
+				return Entry{}, &ErrWrongFamily{ID: e.ID, Family: e.Family, Path: path}
+			}
+			return e, nil
 		}
 	}
 	family := FamilyOf(path)
@@ -339,30 +354,77 @@ func (r *Router) resolve(path, model string) (Entry, error) {
 	return *first, nil
 }
 
-// requestModel is the model a body names: the JSON's top-level "model", or
-// a multipart form's "model" field (transcriptions).
-func requestModel(contentType string, body []byte) string {
+// splitModels is the ids models names: a string that is itself the id of
+// a model on disk stays whole (a GGUF found under a name with a +), any
+// other is split on +.
+func splitModels(models []string, present []Entry) []string {
+	var ids []string
+	for _, m := range models {
+		whole := false
+		for _, e := range present {
+			whole = whole || e.ID == m
+		}
+		if whole {
+			ids = append(ids, m)
+			continue
+		}
+		for _, id := range strings.Split(m, "+") {
+			if id = strings.TrimSpace(id); id != "" {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
+}
+
+// requestModels is what a body names in "model": the JSON's top-level
+// string or array of strings, or a multipart form's field
+// (transcriptions); nil when it names nothing.
+func requestModels(contentType string, body []byte) []string {
 	mt, params, _ := mime.ParseMediaType(contentType)
 	if strings.HasPrefix(mt, "multipart/") {
 		mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
 		for {
 			p, err := mr.NextPart()
 			if err != nil {
-				return ""
+				return nil
 			}
 			if p.FormName() == "model" {
-				b, _ := io.ReadAll(io.LimitReader(p, 256))
-				return strings.TrimSpace(string(b))
+				b, _ := io.ReadAll(io.LimitReader(p, 1024))
+				return nonEmpty(strings.TrimSpace(string(b)))
 			}
 		}
 	}
 	var v struct {
-		Model string `json:"model"`
+		Model json.RawMessage `json:"model"`
 	}
-	if json.Unmarshal(body, &v) != nil {
-		return ""
+	if json.Unmarshal(body, &v) != nil || len(v.Model) == 0 {
+		return nil
 	}
-	return v.Model
+	var one string
+	if json.Unmarshal(v.Model, &one) == nil {
+		return nonEmpty(one)
+	}
+	var many []string
+	if json.Unmarshal(v.Model, &many) == nil {
+		return many
+	}
+	return nil
+}
+
+func nonEmpty(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return []string{s}
+}
+
+// badRequest is a resolve error the request itself is wrong about: a
+// model on a route it does not serve, two of one family in a group.
+func badRequest(err error) bool {
+	var wrong *ErrWrongFamily
+	var same *ErrSameFamily
+	return errors.As(err, &wrong) || errors.As(err, &same)
 }
 
 func refuse(w http.ResponseWriter, status int, msg string) {
@@ -402,13 +464,12 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.forward(w, req, addr, body, st.ID)
 		return
 	}
-	model := req.URL.Query().Get("model")
-	if model == "" {
-		model = requestModel(req.Header.Get("Content-Type"), body)
+	models := nonEmpty(req.URL.Query().Get("model"))
+	if models == nil {
+		models = requestModels(req.Header.Get("Content-Type"), body)
 	}
-	e, err := r.resolve(req.URL.Path, model)
-	var wrong *ErrWrongFamily
-	if errors.As(err, &wrong) {
+	e, err := r.resolve(req.URL.Path, models)
+	if badRequest(err) {
 		refuse(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -430,9 +491,8 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 // serveLive passes a live transcription on: the model from the query
 // string, the body as it comes, the answer as it comes, both ways at once.
 func (r *Router) serveLive(w http.ResponseWriter, req *http.Request) {
-	e, err := r.resolve(req.URL.Path, req.URL.Query().Get("model"))
-	var wrong *ErrWrongFamily
-	if errors.As(err, &wrong) {
+	e, err := r.resolve(req.URL.Path, nonEmpty(req.URL.Query().Get("model")))
+	if badRequest(err) {
 		refuse(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -725,4 +785,74 @@ func (r *Router) Stop() {
 	r.mu.Unlock()
 	r.wake()
 	r.sup.Stop()
+}
+
+// group is the entry for ids, taken from present: the entry itself for
+// one id, otherwise an entry that loads them all in one child. Its id
+// joins theirs with + in present's order, so that every way of naming the
+// same models is one group; its arguments are theirs one after the other,
+// -vulkan once. An id not on disk is an error, and so are two models of one
+// family, whose flags the child would take twice, keeping the last. An
+// entry with no ID and no error is a single id nobody knows, which the
+// caller treats as no model named.
+func (r *Router) group(ids []string, present []Entry) (Entry, error) {
+	want := map[string]bool{}
+	for _, id := range ids {
+		want[id] = true
+	}
+	var members []Entry
+	for _, e := range present {
+		if want[e.ID] {
+			members = append(members, e)
+			delete(want, e.ID)
+		}
+	}
+	for _, id := range ids {
+		if !want[id] {
+			continue
+		}
+		if _, ok := r.cat.Find(id); ok {
+			return Entry{}, &ErrNotPresent{ID: id}
+		}
+		if len(ids) == 1 {
+			return Entry{}, nil // today's rule: the route's family answers
+		}
+		return Entry{}, &ErrNoModel{ID: id}
+	}
+	if len(members) == 1 {
+		return members[0], nil
+	}
+	g := Entry{Family: "group", Members: members}
+	var ids2, names []string
+	vulkan := false
+	options := map[string]bool{}
+	for i, m := range members {
+		for _, o := range members[:i] {
+			if o.Family == m.Family {
+				return Entry{}, &ErrSameFamily{Family: m.Family, A: o.ID, B: m.ID}
+			}
+		}
+		ids2 = append(ids2, m.ID)
+		names = append(names, m.Name)
+		for _, a := range m.Args {
+			if a == "-vulkan" {
+				vulkan = true
+				continue
+			}
+			g.Args = append(g.Args, a)
+		}
+		for _, o := range m.Options {
+			if !options[o] {
+				options[o] = true
+				g.Options = append(g.Options, o)
+			}
+		}
+		g.Files = append(g.Files, m.Files...)
+	}
+	if vulkan {
+		g.Args = append(g.Args, "-vulkan")
+	}
+	g.ID = strings.Join(ids2, "+")
+	g.Name = strings.Join(names, " + ")
+	return g, nil
 }

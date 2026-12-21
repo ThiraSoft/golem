@@ -56,6 +56,24 @@ type Entry struct {
 	ClipSeconds    [2]int   `json:"clip_seconds,omitempty"`
 	NeedsVoiceText bool     `json:"needs_voice_text,omitempty"`
 	Languages      []string `json:"languages,omitempty"`
+
+	// Members are the entries of a group, loaded together in one child;
+	// nil for an entry of the catalogue or a GGUF found on disk.
+	Members []Entry `json:"-"`
+}
+
+// Serves says whether e answers a route of family: its own family, or one
+// of its members'. A chat model also decides (/v1/systemone).
+func (e Entry) Serves(family string) bool {
+	if e.Family == family || family == "decide" && e.Family == "chat" {
+		return true
+	}
+	for _, m := range e.Members {
+		if m.Serves(family) {
+			return true
+		}
+	}
+	return false
 }
 
 // Catalog is the list of entries.
@@ -112,6 +130,9 @@ func Load(data []byte) (*Catalog, error) {
 func (e Entry) check() error {
 	if e.ID == "" || e.Name == "" {
 		return fmt.Errorf("id and name are required")
+	}
+	if strings.Contains(e.ID, "+") {
+		return fmt.Errorf("the id has a +, which joins the models of a group")
 	}
 	known := false
 	for _, f := range Families {

@@ -50,8 +50,12 @@ func TestHelperChild(t *testing.T) {
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "-fake-entry":
+			// A group passes one per member: the child answers as all of them.
 			i++
-			entry = args[i]
+			if entry != "" {
+				entry += "+"
+			}
+			entry += args[i]
 		case "-fake-delay":
 			i++
 			delay, _ = time.ParseDuration(args[i])
