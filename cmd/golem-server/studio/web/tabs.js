@@ -8,3 +8,4 @@ import "./tab-talk.js";
 import "./tab-music.js";
 import "./tab-embed.js";
 import "./tab-decide.js";
+import "./tab-avatar.js";

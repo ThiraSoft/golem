@@ -20,6 +20,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/ThiraSoft/golem/face"
+	"github.com/ThiraSoft/golem/tha3"
 )
 
 // faceSessions is how many faces a server animates at once. They take the
@@ -291,14 +292,17 @@ func decodePicture(b []byte) (*image.NRGBA, error) {
 }
 
 // encodeFrame is a frame as the client reads it: the length of a JSON
-// header, the header, then the JPEG.
+// header, the header, then the JPEG. Shut says the eyes are closed, so that
+// a client that loses the server can keep a blink to show.
 func encodeFrame(f face.Frame) []byte {
 	h, _ := json.Marshal(struct {
 		Line int     `json:"line"`
 		AtMS float64 `json:"at_ms"`
 		Rest bool    `json:"rest"`
 		Seq  uint64  `json:"seq"`
-	}{f.Line, float64(f.At) / float64(time.Millisecond), f.Rest, f.Seq})
+		Shut bool    `json:"shut"`
+	}{f.Line, float64(f.At) / float64(time.Millisecond), f.Rest, f.Seq,
+		f.Pose[tha3.EyeWinkLeft] > 0.8 && f.Pose[tha3.EyeWinkRight] > 0.8})
 	out := make([]byte, 4+len(h)+len(f.JPEG))
 	binary.BigEndian.PutUint32(out, uint32(len(h)))
 	copy(out[4:], h)

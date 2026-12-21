@@ -7,7 +7,7 @@ import { listRecords, clearRecords, deleteRecord, onHistory, historyAvailable } 
 const families = [
   ["chat", "Chat"], ["image", "Pictures"], ["video", "Video"], ["talk", "Talking head"],
   ["music", "Music"], ["speech", "Speech"], ["listen", "Transcribe"], ["embed", "Embeddings"],
-  ["decide", "Decisions"],
+  ["decide", "Decisions"], ["face", "Avatar"],
 ];
 
 const state = {
@@ -46,6 +46,11 @@ export function chosenModel(family) {
   const of = shelfOf(family);
   const id = state.chosen[family];
   return of.find((e) => e.id === id && e.status.present) || of.find((e) => e.status.present) || null;
+}
+
+// The entries of a family on disk.
+export function entriesOf(family) {
+  return state.entries.filter((e) => e.family === family && e.status.present);
 }
 
 export function withModel(family, body) {
