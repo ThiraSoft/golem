@@ -107,6 +107,9 @@ func TestTranscribe(t *testing.T) {
 	for s := range l.Text() {
 		pieces.WriteString(s.Text)
 	}
+	if at := l.Steps(); at < len(sound)/StepSamples {
+		t.Errorf("at the end it is at step %d of %d", at, len(sound)/StepSamples)
+	}
 	if pieces.String() != whole.String() {
 		t.Errorf("in pieces it says %q, and whole %q", pieces.String(), whole.String())
 	}

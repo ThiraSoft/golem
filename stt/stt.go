@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ThiraSoft/golem/audio/decode"
 	"github.com/ThiraSoft/golem/audio/resample"
@@ -181,6 +182,7 @@ type Live struct {
 	textCh chan Segment
 	closed bool
 	mu     sync.Mutex
+	frames atomic.Int64
 }
 
 // Stream transcribes as it is fed. Write takes any number of samples at
@@ -215,6 +217,11 @@ func (l *Live) prime() {
 	silence := make([]float32, AudioDelayFrames*mimi.SamplesPerFrame)
 	l.writeSamples(silence)
 }
+
+// Frames is how far the sound is transcribed, on the clock of Segment.Frame:
+// what was said up to there is in Text already. A Frame long past means silence,
+// where a model that is late would show the same lack of words.
+func (l *Live) Frames() int { return int(l.frames.Load()) }
 
 func (l *Live) Text() <-chan Segment {
 	return l.textCh
@@ -408,6 +415,7 @@ func (l *Live) emit(logits []float32) {
 		}
 	}
 	l.frameCount++
+	l.frames.Store(int64(max(l.frameCount-AudioDelayFrames, 0)))
 }
 
 func (l *Live) Close() error {

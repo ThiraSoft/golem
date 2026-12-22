@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/ThiraSoft/golem/audio/decode"
@@ -122,6 +123,7 @@ type Live struct {
 	partial  []byte // the bytes of a character that is not whole yet
 	wrote    bool
 	logits   [][]float32
+	steps    atomic.Int64
 
 	// passes and guessed count the decoder's passes and the steps its guesses
 	// saved, for the measurements.
@@ -185,6 +187,11 @@ func (l *Live) Err() error {
 	defer l.mu.Unlock()
 	return l.err
 }
+
+// Steps is how far the sound is transcribed, on the clock of Segment.Step: what
+// was said up to there is in Text already. A Step long past means silence,
+// where a model that is late would show the same lack of words.
+func (l *Live) Steps() int { return int(l.steps.Load()) }
 
 // Passes is how many times the decoder read its weights since the prompt, and
 // how many steps were taken on a guess and saved it one more. It is for after
@@ -326,6 +333,7 @@ func (l *Live) speak() bool {
 		if !l.accept(l.best(hidden[len(hidden)-1:])[0]) {
 			return false
 		}
+		l.steps.Store(int64(max(l.pos-leftPadSteps, 0)))
 	}
 	for len(l.rows) > 0 {
 		if err := l.ctx.Err(); err != nil {
@@ -342,6 +350,7 @@ func (l *Live) speak() bool {
 		if !l.step(n) {
 			return false
 		}
+		l.steps.Store(int64(max(l.pos-leftPadSteps, 0)))
 	}
 	return true
 }
