@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,22 +10,6 @@ import (
 
 	"github.com/ThiraSoft/golem/stt"
 )
-
-// transcribe and transcribeStream take the group when the server was given one,
-// and the model alone when it was not.
-func (s *Server) transcribe(ctx context.Context, raw []byte) (string, error) {
-	if s.sttGroup == nil {
-		return s.stt.Transcribe(raw)
-	}
-	return s.sttGroup.Transcribe(ctx, raw)
-}
-
-func (s *Server) transcribeStream(ctx context.Context, raw []byte, each func(stt.Segment)) error {
-	if s.sttGroup == nil {
-		return s.stt.TranscribeStream(ctx, raw, each)
-	}
-	return s.sttGroup.TranscribeStream(ctx, raw, each)
-}
 
 // POST /v1/audio/transcriptions — OpenAI-compatible endpoint.
 // Reads multipart form with fields: file, model, response_format, stream.
@@ -48,7 +31,7 @@ func (s *Server) transcriptions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.FormValue("stream") != "true" {
-		text, err := s.transcribe(r.Context(), raw)
+		text, err := s.files.Transcribe(r.Context(), raw)
 		if err != nil {
 			if errors.Is(err, stt.ErrGroupFull) {
 				refuse(w, http.StatusTooManyRequests, "rate_limit_error", err.Error())
@@ -74,9 +57,9 @@ func (s *Server) transcriptions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var whole strings.Builder
-	err = s.transcribeStream(r.Context(), raw, func(seg stt.Segment) {
-		whole.WriteString(seg.Text)
-		send(map[string]any{"type": "transcript.text.delta", "delta": seg.Text})
+	err = s.files.TranscribeStream(r.Context(), raw, func(text string) {
+		whole.WriteString(text)
+		send(map[string]any{"type": "transcript.text.delta", "delta": text})
 	})
 	if err != nil {
 		send(map[string]any{"type": "error", "error": err.Error()})

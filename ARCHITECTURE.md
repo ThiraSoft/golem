@@ -161,6 +161,10 @@ a length instead of a type would answer fluently out of the wrong bits.
 model too large for the card: each is an error at startup rather than a silent
 half-move.
 
+On the processor Q4_K multiplies in integers too, against activations in Q8_K,
+one or four columns at once with AVX2. It used to be unpacked to floats first.
+Voxtral's file, a `Q4_K_M`, is what asked for it.
+
 ### This machine's bus is narrow
 
 The card is a PCIe 5.0 x16 part reaching the processor over PCIe 3.0 x8, which

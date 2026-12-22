@@ -49,6 +49,8 @@ type liveStream interface {
 // liveAdapter feeds a body into a model's live stream.
 type liveAdapter struct {
 	open func(context.Context) (liveStream, error)
+	// noTail is for a model that ends its last word without silence after it.
+	noTail bool
 }
 
 func liveOnModel(m *stt.Model) liveAdapter {
@@ -124,7 +126,9 @@ func (a liveAdapter) TranscribeStream(ctx context.Context, pcm io.Reader, segmen
 			return "", rerr
 		}
 	}
-	live.Write(make([]float32, int(liveTrailingSilence.Seconds()*stt.SampleRate)))
+	if !a.noTail {
+		live.Write(make([]float32, int(liveTrailingSilence.Seconds()*stt.SampleRate)))
+	}
 	if err := live.Close(); err != nil {
 		return "", err
 	}
@@ -165,11 +169,21 @@ func (s *Server) transcribeLive(w http.ResponseWriter, r *http.Request) {
 	// sends. The copy left waiting on such a client is cut once the answer
 	// is written.
 	body, feed := io.Pipe()
+	received := make(chan struct{})
 	go func() {
+		defer close(received)
 		_, err := io.Copy(feed, r.Body)
 		feed.CloseWithError(err)
 	}()
-	defer func() { _ = rc.SetReadDeadline(time.Now()) }()
+	defer func() {
+		// Not once the body is all there: the server then waits for the next
+		// request on this connection, and a deadline would kill it.
+		select {
+		case <-received:
+		default:
+			_ = rc.SetReadDeadline(time.Now())
+		}
+	}()
 	defer s.act.begin("transcribing", func() {
 		cancel()
 		body.CloseWithError(context.Canceled)

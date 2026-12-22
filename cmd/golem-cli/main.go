@@ -77,7 +77,7 @@ func main() {
 	prompt := flag.String("p", "", "answer this and exit, instead of reading turns")
 	stats := flag.Bool("stats", false, "report tokens and speed after each answer")
 	vulkan := flag.Bool("vulkan", false, "put the logit head and the expert stacks on a Vulkan device")
-	sttDir := flag.String("stt", os.Getenv("GOLEM_STT"), "directory holding a Kyutai STT checkpoint (or GOLEM_STT)")
+	sttDir := flag.String("stt", os.Getenv("GOLEM_STT"), "what transcribes: a directory holding a Kyutai STT checkpoint, or a Voxtral Realtime GGUF (or GOLEM_STT)")
 	transcribe := flag.String("transcribe", "", "sound file to transcribe; prints the text and exits")
 	listen := flag.Bool("listen", false, "transcribe the microphone until interrupted")
 	builtinTemplate := flag.Bool("builtin-template", false, "write the conversation with golem's own template rather than the one the file carries")

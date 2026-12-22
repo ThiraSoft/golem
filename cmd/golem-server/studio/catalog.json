@@ -523,6 +523,56 @@
    ]
   },
   {
+   "id": "voxtral-realtime",
+   "family": "listen",
+   "name": "Voxtral Realtime 4B, thirteen languages",
+   "card_gb": 3.8,
+   "notes": "Writes as it hears, twelve times real time",
+   "licence": {
+    "name": "Apache 2.0",
+    "url": "https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602",
+    "gated": false
+   },
+   "args": [
+    "-stt",
+    "{dest:gguf/voxtral/Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf}",
+    "-vulkan"
+   ],
+   "files": [
+    {
+     "url": "https://huggingface.co/handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf/resolve/7fd3d424fc558edca2c53808578b0541ef52a81a/Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf",
+     "dest": "gguf/voxtral/Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf",
+     "size": 2830493984,
+     "sha256": "39dc1f65539373a406edea7490505822d77c12edff521744678717eef4da4723"
+    }
+   ]
+  },
+  {
+   "id": "voxtral-realtime-cpu",
+   "family": "listen",
+   "name": "Voxtral Realtime 4B, on the processor",
+   "card_gb": 0,
+   "notes": "The same file, leaving the card free",
+   "licence": {
+    "name": "Apache 2.0",
+    "url": "https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602",
+    "gated": false
+   },
+   "args": [
+    "-stt",
+    "{dest:gguf/voxtral/Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf}",
+    "-stt-cpu"
+   ],
+   "files": [
+    {
+     "url": "https://huggingface.co/handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf/resolve/7fd3d424fc558edca2c53808578b0541ef52a81a/Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf",
+     "dest": "gguf/voxtral/Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf",
+     "size": 2830493984,
+     "sha256": "39dc1f65539373a406edea7490505822d77c12edff521744678717eef4da4723"
+    }
+   ]
+  },
+  {
    "id": "pocket-tts-fr",
    "family": "speech",
    "name": "Pocket TTS, French",

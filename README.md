@@ -18,7 +18,7 @@ _LLMs, vision, speech, images, video and music, in pure Go. No Python, no cgo. C
 
 A golem is inert matter given a voice. That is what these engines do to a file of weights.
 
-**Golem** runs language, speech, picture, video and music models on your own machine: Gemma 4, Qwen3 to Qwen4, Bonsai 2, Kyutai's speech models, Qwen3-TTS, Krea 2, FLUX 3, Wan 2.2, YuE2 and Laya. Every engine is written from scratch in Go and compiles to a static binary, 12 MB for the command line and 24 MB for the server with its studio. There is nothing else to install, and it keeps pace with llama.cpp.
+**Golem** runs language, speech, picture, video and music models on your own machine: Gemma 4, Qwen3 to Qwen4, Bonsai 2, Kyutai's speech models, Voxtral, Qwen3-TTS, Krea 2, FLUX 3, Wan 2.2, YuE2 and Laya. Every engine is written from scratch in Go and compiles to a static binary, 12 MB for the command line and 24 MB for the server with its studio. There is nothing else to install, and it keeps pace with llama.cpp.
 
 ```bash
 go install github.com/ThiraSoft/golem/cmd/golem-cli@latest
@@ -50,7 +50,7 @@ On one RX 9070 XT, every figure a benchmark in this repository:
 | --- | --- |
 | **Text** | Gemma 4 (E2B, 12B, 26B A4B), Qwen3, Qwen3.8 27B, Qwen4 35B A3B, and Prism's ternary Bonsai 2 27B |
 | **Vision** | Gemma 4 and Qwen3.8, from a projector file |
-| **Audio in** | Gemma 4 hears WAV, MP3 and FLAC. Kyutai STT transcribes English and French, live from the microphone |
+| **Audio in** | Gemma 4 hears WAV, MP3 and FLAC. Voxtral Realtime writes thirteen languages as they are spoken, on the card or the processor; Kyutai STT does English and French |
 | **Audio out** | Kyutai Pocket TTS, 12 shipped models across 6 languages, and Qwen3-TTS 1.7B in ten languages. Both clone a voice from 20 seconds of audio |
 | **Images** | Krea 2 (with LoRA) and FLUX 3 Image Klein from ComfyUI's files, multi-reference, the same picture as ComfyUI |
 | **Video** | Wan 2.2 image to video, the 14B experts from ComfyUI's files: a picture and a sentence to five seconds, with lightx2v's four-step LoRAs |
@@ -137,9 +137,10 @@ pocket-tts -clone someone.wav -save-voice someone.safetensors   # 20s of audio i
 qwen3tts -ref someone.wav -ref-text "What the recording says." -save someone.json -out hello.wav "Bonjour le monde."
 
 golem-cli -stt ~/models/stt-1b-en_fr -listen    # microphone in, words out
+golem-cli -stt Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf -vulkan -listen
 ```
 
-Voice cloning needs no training. Pocket TTS runs on the processor and needs only the recording; Qwen3-TTS reads a 24 kHz mono WAV and its transcript, and speaks at 2.8 times real time on the card. Transcription streams at twice real time on eight CPU cores, and about three times on the card. See [`stt/README.md`](stt/README.md), [`pockettts/README.md`](pockettts/README.md) and [`qwen3tts/README.md`](qwen3tts/README.md).
+Voice cloning needs no training. Pocket TTS runs on the processor and needs only the recording; Qwen3-TTS reads a 24 kHz mono WAV and its transcript, and speaks at 2.8 times real time on the card. Two models transcribe live: Kyutai STT at twice real time on eight CPU cores and about three times on the card, and Voxtral Realtime, which makes about a third of its mistakes in French, at 11.9 times on the card and 1.17 on the processor. The studio's Voice tab shows both directions at once: it writes what you say as you say it, then reads it back, in your own voice if you like. See [`stt/README.md`](stt/README.md), [`voxtral/README.md`](voxtral/README.md), [`pockettts/README.md`](pockettts/README.md) and [`qwen3tts/README.md`](qwen3tts/README.md).
 
 </details>
 
@@ -320,7 +321,7 @@ That is why the checks above exist. An agent will happily produce a layer that r
 - `cmd/golem-cli`, `cmd/golem-server`, `cmd/pocket-tts`, `cmd/qwen3tts`, `cmd/krea2`, `cmd/flux3`, `cmd/wan`, `cmd/laya`, `cmd/yue2`, `cmd/golemquant` are the main commands.
 - `engine/` reads the architecture out of a GGUF and opens the engine that implements it.
 - `gemma/`, `qwen/`, `qwen35/` (Qwen3.8 and Bonsai 2) and `qwen4/` are the language models, `nomic/` the embedder, `laya/` the decisions.
-- `pockettts/`, `qwen3tts/` and `stt/` are speech, `yue2/` is music.
+- `pockettts/`, `qwen3tts/`, `stt/` and `voxtral/` are speech, `yue2/` is music.
 - `krea2/`, `flux3/` and `wan/` are pictures and video, `tha3/` and `face/` the animated character, `wav2vec2/` the audio encoder behind talking videos.
 - `nn/` and `vk/` are the shared kernels: quantized AVX2 and NEON, and Vulkan compute.
 - `compress/` is the `.golem` format: calibration, the pair-trellis codec, and the conversion pipeline.

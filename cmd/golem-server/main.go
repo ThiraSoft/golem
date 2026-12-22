@@ -39,7 +39,8 @@ import (
 
 func main() {
 	model := flag.String("model", os.Getenv("GOLEM_MODEL"), "GGUF file, gemma4, qwen3, qwen35 or qwen4exp (or GOLEM_MODEL)")
-	sttDir := flag.String("stt", os.Getenv("GOLEM_STT"), "directory holding a Kyutai STT checkpoint (or GOLEM_STT)")
+	sttDir := flag.String("stt", os.Getenv("GOLEM_STT"), "what transcribes: a directory holding a Kyutai STT checkpoint, or a Voxtral Realtime GGUF (or GOLEM_STT)")
+	flag.BoolVar(&sttOnProcessor, "stt-cpu", false, "keep the transcription on the processor when -vulkan is given for the rest")
 	ttsDir := flag.String("tts", os.Getenv("GOLEM_TTS"), "directory holding a Pocket TTS or a Qwen3-TTS checkpoint, to answer /v1/audio/speech with (or GOLEM_TTS)")
 	ttsLanguage := flag.String("tts-language", os.Getenv("GOLEM_TTS_LANGUAGE"), "Pocket TTS: which of the checkpoint's languages, french_24l among several; Qwen3-TTS: the language a request names none of, french by default (or GOLEM_TTS_LANGUAGE)")
 	ttsVoice := flag.String("tts-voice", "", "Pocket TTS: the voice a request names none of; the first of the checkpoint's by default")
@@ -229,21 +230,8 @@ func main() {
 		server.SetVision(v)
 	}
 	if *sttDir != "" {
-		opts, err := stt.Locate(*sttDir)
-		if err != nil {
-			fail(err)
-		}
-		sttModel, err := stt.Open(opts)
-		if err != nil {
-			fail(err)
-		}
-		defer sttModel.Close()
-		sttOnVulkan(sttModel, *vulkan, *sttStreams)
-		server.SetSTT(sttModel)
-		if group := sttGroupFor(sttModel, *sttStreams); group != nil {
-			defer group.Close()
-			server.SetSTTGroup(group)
-		}
+		_, _, closeSTT := openSTT(server, *sttDir, *vulkan, *sttStreams)
+		defer closeSTT()
 	}
 	if ttsSource != "" {
 		e := openTTS()
@@ -385,28 +373,10 @@ func serveWithoutConversation(dir, embedPath, krea2Dir string, krea2Keep bool, f
 	server := NewServer(nil, nil, "", nil, sample.Params{})
 
 	if dir != "" {
-		opts, err := stt.Locate(dir)
-		if err != nil {
-			fail(err)
-		}
-		model, err := stt.Open(opts)
-		if err != nil {
-			fail(err)
-		}
-		defer model.Close()
-		name = filepath.Base(filepath.Clean(dir))
-		sttOnVulkan(model, vulkan, streams)
-		server.SetSTT(model)
-		if group := sttGroupFor(model, streams); group != nil {
-			defer group.Close()
-			server.SetSTTGroup(group)
-		}
-		carrying := "one at a time"
-		if streams > 1 {
-			carrying = fmt.Sprintf("%d at a time, stepped together", streams)
-		}
+		sttName, carrying, closeSTT := openSTT(server, dir, vulkan, streams)
+		defer closeSTT()
+		name = sttName
 		carries = append(carries, "transcriptions "+carrying)
-		fmt.Fprintf(os.Stderr, "%s: speech to text, trunk in %s\n", name, model.Quant())
 	}
 	if ttsSource != "" {
 		e := openTTS()

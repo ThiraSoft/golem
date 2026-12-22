@@ -369,3 +369,15 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
 .avatar-you { margin: .3rem 0 0; align-self: flex-end; max-width: 85%; padding: .4rem .8rem; border-radius: 12px; background: #1d2430; color: var(--mist); }
 .bar .avatar-talk { touch-action: none; user-select: none; -webkit-user-select: none; }
 .bar .avatar-talk.on { border-color: var(--seam); color: var(--seam); }
+
+/* The Voice tab: the words said, large, under the trace of both voices. */
+.voice { display: flex; flex-direction: column; gap: 1rem; max-width: 46rem; margin: 0 auto; padding: clamp(.25rem, 3vw, 2rem) 0; }
+.voice-trace { width: 100%; height: 5rem; display: block; }
+.voice-words { margin: 0; font-size: clamp(1.25rem, 1rem + 1.2vw, 1.75rem); line-height: 1.4; color: #fff; min-height: 4.2em; text-wrap: pretty; overflow-wrap: anywhere; }
+.voice-words.live { color: var(--mist); }
+.voice-status { margin: 0; min-height: 1.5em; color: var(--dim); }
+.voice-status.error { color: var(--bad); }
+.voice-figures { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .75rem 1.5rem; }
+.voice-figures .figure { margin: 0; }
+.work .voice-check { display: flex; align-items: center; gap: .6rem; margin: 1rem 0 0; color: var(--mist); cursor: pointer; }
+.work .voice-check input { width: 1.05rem; height: 1.05rem; accent-color: var(--seam); }

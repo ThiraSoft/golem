@@ -67,7 +67,20 @@ export function pieces(runs, n) {
 
 // Player schedules PCM pieces back to back as they arrive.
 export class Player {
-  constructor() { this.ctx = new AudioContext(); this.at = 0; this.carry = null; }
+  constructor() {
+    this.ctx = new AudioContext(); this.at = 0; this.carry = null;
+    this.out = this.ctx.createAnalyser();
+    this.out.fftSize = 1024;
+    this.out.connect(this.ctx.destination);
+    this.wave = new Float32Array(this.out.fftSize);
+  }
+  // level is the peak of what plays now, 0 to 1.
+  level() {
+    this.out.getFloatTimeDomainData(this.wave);
+    let p = 0;
+    for (const v of this.wave) p = Math.max(p, Math.abs(v));
+    return p;
+  }
   push(bytes) {
     if (this.carry) { const b = new Uint8Array(this.carry.length + bytes.length); b.set(this.carry); b.set(bytes, this.carry.length); bytes = b; this.carry = null; }
     if (bytes.length & 1) { this.carry = bytes.slice(-1); bytes = bytes.slice(0, -1); }
@@ -77,7 +90,7 @@ export class Player {
     buf.copyToChannel(f, 0);
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
-    src.connect(this.ctx.destination);
+    src.connect(this.out);
     this.at = Math.max(this.at, this.ctx.currentTime + 0.05);
     src.start(this.at);
     this.at += buf.duration;

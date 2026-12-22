@@ -21,7 +21,7 @@ The endpoints:
 | | |
 |---|---|
 | `POST /v1/chat/completions` | a conversation, streamed or not, tool declarations included |
-| `POST /v1/audio/transcriptions` | audio transcription (WAV, MP3, FLAC), streamed or not, using Kyutai STT (requires `-stt`) |
+| `POST /v1/audio/transcriptions` | audio transcription (WAV, MP3, FLAC), streamed or not, using Kyutai STT or Voxtral Realtime (requires `-stt`) |
 | `POST /v1/audio/transcriptions/stream` | live transcription: raw PCM in as it is spoken, text out as it is heard (requires `-stt`) |
 | `POST /v1/audio/speech` | speech synthesis in OpenAI's shape, WAV or PCM, streamed or not, a shipped voice or one cloned from a clip (requires `-tts`) |
 | `GET /v1/audio/voices` | the checkpoint's voices and whether it clones (requires `-tts`) |
@@ -110,7 +110,9 @@ every family, each tab with the figures of the request just made: chat
 (tokens a second), pictures (sampling time, Krea 2's speed by precision),
 video and talking head (total and a sampling step), music (real-time
 factor), speech (a shipped voice or a clip, played as it streams; real-time
-factor), transcription, live from the microphone or from a file sent as fast
+factor), voice (what you say written as you say it, then read back by a voice
+or by your own, copied from it; the two models are chosen in the tab and
+loaded together), transcription, live from the microphone or from a file sent as fast
 as the model takes it, which is how the tab measures its speed, embeddings
 (milliseconds a text, the cosine of two texts) and decisions (Laya or a chat
 model, milliseconds and every option's probability). Pictures and video
@@ -545,7 +547,7 @@ can be aimed.
 
 ## Speech to text
 
-When started with `-stt <dir>` (or `GOLEM_STT`), `golem-server` serves `POST /v1/audio/transcriptions` using the Kyutai STT model:
+When started with `-stt <dir or file>` (or `GOLEM_STT`), `golem-server` serves `POST /v1/audio/transcriptions`. `-stt` names a directory for Kyutai STT, or a GGUF file for Voxtral Realtime ([`voxtral/README.md`](../../voxtral/README.md)); the routes are the same. Voxtral carries one transcription at a time, the next waits. `-stt-cpu` keeps the transcription on the processor when `-vulkan` is there for the rest.
 
 ```bash
 # Standard transcription:
@@ -904,7 +906,7 @@ counts against the idle timer.
 | `-model` | the GGUF, or `GOLEM_MODEL`; not required when `-stt`, `-embed`, `-krea2`, `-laya` or `-yue2` is given |
 | `-yue2` | directory holding YuE2 GGUF files (YuE2-3B-Q8_0.gguf, YuE2-Vae-F32.gguf), or `GOLEM_YUE2` |
 | `-yue2-context` | positions to keep in YuE2's KV cache; 24576 by default |
-| `-stt` | directory holding the Kyutai STT model, or `GOLEM_STT`; a server may carry it alone, and then answers `/v1/models` and `/v1/audio/transcriptions` and nothing else |
+| `-stt` | directory holding the Kyutai STT model, or a Voxtral Realtime GGUF, or `GOLEM_STT`; a server may carry it alone, and then answers `/v1/models` and `/v1/audio/transcriptions` and nothing else |
 | `-tts` | directory holding a Pocket TTS or Qwen3-TTS checkpoint, or `GOLEM_TTS`; a server may carry it alone |
 | `-tts-language` | Pocket TTS: which of the checkpoint's languages (`french_24l` among several); Qwen3-TTS: the language of a request that names none, `french` by default; or `GOLEM_TTS_LANGUAGE` |
 | `-tts-voice` | Pocket TTS: the voice of a request that names none; the first of the checkpoint's by default |
@@ -928,6 +930,7 @@ counts against the idle timer.
 | `-flux3-keep` | keep FLUX 3's DiT on the card between pictures |
 | `-wan` | a ComfyUI directory holding Wan 2.2's image to video files, or `GOLEM_WAN`, for `/v1/videos/generations` |
 | `-talk` | a ComfyUI directory holding InfiniteTalk's files, or `GOLEM_TALK`, for `/v1/videos/talk` ([its API](../../docs/infinitetalk-api.md)); it shares `-wan`'s pipeline when both are given |
+| `-stt-cpu` | transcribe on the processor even with `-vulkan` |
 | `-stt-parallel` | transcriptions carried at once, stepped together; 1 by default |
 | `-models` | serve every model of a directory on demand, with the studio at `/`, or `GOLEM_MODELS` ([Models on demand](#models-on-demand)) |
 | `-downloads` | with `-models`, allow downloads from the page when not listening on the loopback |

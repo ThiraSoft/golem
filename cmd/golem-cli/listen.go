@@ -8,9 +8,13 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 
+	"github.com/ThiraSoft/golem/audio/resample"
 	"github.com/ThiraSoft/golem/stt"
+	"github.com/ThiraSoft/golem/voxtral"
 )
 
 var recorders = []struct {
@@ -46,19 +50,90 @@ func recorderCmd(ctx context.Context) (*exec.Cmd, error) {
 	return nil, fmt.Errorf("unknown recorder %s", name)
 }
 
-func runListen(sttPath string, vulkan bool) error {
-	opts, err := stt.Locate(sttPath)
+// A transcriber is what -stt opened: Kyutai's checkpoint or Voxtral.
+type transcriber struct {
+	file   func(ctx context.Context, data []byte) (string, error)
+	stream func(ctx context.Context) (*microphone, error)
+	close  func() error
+}
+
+// A microphone is a transcription fed with 24 kHz samples.
+type microphone struct {
+	write func(samples []float32)
+	each  func(print func(string)) // until the text ends
+	close func() error
+}
+
+func openTranscriber(path string, vulkan bool) (*transcriber, error) {
+	if strings.EqualFold(filepath.Ext(path), ".gguf") {
+		return openVoxtral(path, vulkan)
+	}
+	opts, err := stt.Locate(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	m, err := stt.Open(opts)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer m.Close()
 	if err := useCard(m, vulkan, 1); err != nil {
+		m.Close()
+		return nil, err
+	}
+	return &transcriber{
+		file: func(_ context.Context, data []byte) (string, error) { return m.Transcribe(data) },
+		stream: func(ctx context.Context) (*microphone, error) {
+			s := m.Stream(ctx)
+			return &microphone{write: s.Write, close: s.Close, each: func(print func(string)) {
+				for seg := range s.Text() {
+					print(seg.Text)
+				}
+			}}, nil
+		},
+		close: m.Close,
+	}, nil
+}
+
+func openVoxtral(path string, vulkan bool) (*transcriber, error) {
+	m, err := voxtral.Open(voxtral.Options{Weights: path})
+	if err != nil {
+		return nil, err
+	}
+	if vulkan {
+		if err := m.UseVulkan(); err != nil {
+			m.Close()
+			return nil, fmt.Errorf("stt on vulkan: %w", err)
+		}
+		fmt.Fprintln(os.Stderr, "voxtral on vulkan")
+	}
+	return &transcriber{
+		file: m.Transcribe,
+		stream: func(ctx context.Context) (*microphone, error) {
+			s, err := m.Stream(ctx)
+			if err != nil {
+				return nil, err
+			}
+			rate := resample.NewStream(stt.SampleRate, voxtral.SampleRate)
+			return &microphone{
+				write: func(samples []float32) { s.Write(rate.Push(samples)) },
+				close: s.Close,
+				each: func(print func(string)) {
+					for seg := range s.Text() {
+						print(seg.Text)
+					}
+				},
+			}, nil
+		},
+		close: m.Close,
+	}, nil
+}
+
+func runListen(sttPath string, vulkan bool) error {
+	m, err := openTranscriber(sttPath, vulkan)
+	if err != nil {
 		return err
 	}
+	defer m.close()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -80,16 +155,19 @@ func runListen(sttPath string, vulkan bool) error {
 		_ = cmd.Wait()
 	}()
 
-	stream := m.Stream(ctx)
-	defer stream.Close()
+	stream, err := m.stream(ctx)
+	if err != nil {
+		return err
+	}
+	defer stream.close()
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for seg := range stream.Text() {
-			fmt.Print(seg.Text)
+		stream.each(func(text string) {
+			fmt.Print(text)
 			_ = os.Stdout.Sync()
-		}
+		})
 		fmt.Println()
 	}()
 
@@ -103,14 +181,14 @@ func runListen(sttPath string, vulkan bool) error {
 				s := int16(binary.LittleEndian.Uint16(buf[i*2 : (i+1)*2]))
 				samples[i] = float32(s) / 32768.0
 			}
-			stream.Write(samples[:numSamples])
+			stream.write(samples[:numSamples])
 		}
 		if err != nil {
 			break
 		}
 	}
 
-	stream.Close()
+	stream.close()
 	<-done
 	return nil
 }
@@ -131,24 +209,17 @@ func useCard(m *stt.Model, vulkan bool, width int) error {
 }
 
 func runTranscribe(sttPath, filePath string, vulkan bool) error {
-	opts, err := stt.Locate(sttPath)
+	m, err := openTranscriber(sttPath, vulkan)
 	if err != nil {
 		return err
 	}
-	m, err := stt.Open(opts)
-	if err != nil {
-		return err
-	}
-	defer m.Close()
-	if err := useCard(m, vulkan, 1); err != nil {
-		return err
-	}
+	defer m.close()
 
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return err
 	}
-	text, err := m.Transcribe(data)
+	text, err := m.file(context.Background(), data)
 	if err != nil {
 		return err
 	}

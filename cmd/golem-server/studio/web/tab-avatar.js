@@ -5,7 +5,8 @@
 // (/v1/face/live), all in one group the studio loads together.
 
 import { registerTab, entriesOf, chosenModel, childState, api, sse, el, card, field, dropZone, onEvent } from "./studio.js";
-import { RATE, toFloat, toInt16, wavBlob, pieces as cutRuns } from "./audio.js";
+import { RATE, toFloat } from "./audio.js";
+import { Ears } from "./ears.js";
 import { Sentences, stripTags, centroids, nearestEmotion, EMBED_PREFIX, Scheduler, checkPicture, parseFrame, PICTURE_RULE } from "./avatar.js";
 
 // NYX is the demo's voice, a clip the clone model speaks with.
@@ -24,75 +25,6 @@ const SYSTEM = "You are Morgane, the demo character of golem, an open-source eng
   "card, or about your face being computed while you talk, but you still answer what you are asked. " +
   "Answer as you would speak: short, natural sentences, no lists, no markdown unless asked for code.";
 
-// Ears hears the microphone while the button is held: the samples at 24 kHz,
-// kept for the model that hears them itself and sent as they come to the
-// live transcription, whose words it returns when the button is let go.
-class Ears {
-  constructor() { this.stream = null; this.ctx = null; this.runs = []; this.on = false; this.session = null; }
-
-  async start(transcribeModel) {
-    this.runs = [];
-    if (!this.stream) {
-      this.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
-      this.ctx = new AudioContext({ sampleRate: RATE });
-      await this.ctx.audioWorklet.addModule("/static/pcm-worklet.js");
-      const tap = new AudioWorkletNode(this.ctx, "pcm-tap");
-      tap.port.onmessage = (e) => { if (this.on) { this.runs.push(e.data); if (this.session) this.session.pending.push(e.data); } };
-      this.ctx.createMediaStreamSource(this.stream).connect(tap);
-    }
-    if (this.ctx.state === "suspended") await this.ctx.resume();
-    this.on = true;
-    if (transcribeModel) await this.open(transcribeModel);
-  }
-
-  // open starts a live transcription through the studio's bridge.
-  async open(model) {
-    const s = { pending: [...this.runs], chain: Promise.resolve(), text: "", final: null };
-    this.session = s;
-    const opened = await (await api(`/studio/api/listen?model=${encodeURIComponent(model)}`, { body: {} })).json();
-    s.id = opened.id;
-    s.done = new Promise((ok, fail) => {
-      s.es = new EventSource(`/studio/api/listen/${s.id}/events`);
-      s.es.onmessage = (m) => {
-        const d = JSON.parse(m.data);
-        if (d.text !== undefined) s.text += d.text;
-        else if (d.final !== undefined) { s.es.close(); ok(d.final); }
-        else if (d.error !== undefined) { s.es.close(); fail(new Error(d.error)); }
-      };
-      s.es.onerror = () => { if (s.es.readyState === EventSource.CLOSED) fail(new Error("The transcription stopped.")); };
-    });
-    s.timer = setInterval(() => this.flush(s), 200);
-  }
-
-  flush(s) {
-    const runs = s.pending; s.pending = [];
-    for (const piece of cutRuns(runs, RATE)) {
-      const pcm = toInt16(piece);
-      s.chain = s.chain.then(() => fetch(`/studio/api/listen/${s.id}/audio`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: pcm }));
-    }
-    return s.chain;
-  }
-
-  // stop lets go of the button: the words heard, or the sound itself when
-  // nothing transcribes.
-  async stop() {
-    this.on = false;
-    const s = this.session;
-    this.session = null;
-    if (!s) return { wav: wavBlob(this.runs.map((r) => toInt16(r))), seconds: this.runs.reduce((a, r) => a + r.length, 0) / RATE };
-    clearInterval(s.timer);
-    await this.flush(s);
-    await fetch(`/studio/api/listen/${s.id}/end`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    return { text: (await s.done).trim() };
-  }
-
-  cancel() {
-    this.on = false;
-    const s = this.session;
-    this.session = null;
-    if (s) { clearInterval(s.timer); if (s.es) s.es.close(); if (s.id) fetch(`/studio/api/listen/${s.id}/end`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }); }
-  }
-}
 const prefs = JSON.parse(localStorage.getItem("golem.avatar") || "{}");
 const save = () => localStorage.setItem("golem.avatar", JSON.stringify(prefs));
 

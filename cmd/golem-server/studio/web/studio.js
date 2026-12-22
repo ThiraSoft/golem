@@ -6,7 +6,7 @@ import { listRecords, clearRecords, deleteRecord, onHistory, historyAvailable } 
 
 const families = [
   ["chat", "Chat"], ["image", "Pictures"], ["video", "Video"], ["talk", "Talking head"],
-  ["face", "Avatar"], ["music", "Music"], ["speech", "Speech"], ["listen", "Transcribe"],
+  ["face", "Avatar"], ["music", "Music"], ["voice", "Voice"], ["speech", "Speech"], ["listen", "Transcribe"],
   ["embed", "Embeddings"], ["decide", "Decisions"],
 ];
 
@@ -167,6 +167,8 @@ function renderShelf() {
   $("chosen").replaceChildren(chosen ? el("span", {}, chosen.name, el("small", {}, loaded ? " · in the card" : " · on disk"))
     : el("span", { class: "absent" }, "none on disk"));
   const card = $("model-card");
+  // A tab that chains models of other families chooses them itself.
+  card.hidden = !!(state.tabs[state.family] || {}).picksModels;
   if (card.dataset.family !== state.family) {
     card.dataset.family = state.family;
     card.open = !chosen;

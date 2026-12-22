@@ -1,6 +1,7 @@
 # stt
 
-Speech-to-text with the Kyutai STT model (`stt-1b-en_fr`).
+Speech-to-text with the Kyutai STT model (`stt-1b-en_fr`). For more languages and
+fewer mistakes, see [`voxtral`](../voxtral/README.md).
 
 Given audio in any common format (WAV, MP3, FLAC) at any sample rate and channel
 count, this package transcribes what is said in English or French.

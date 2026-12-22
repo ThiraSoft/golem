@@ -35,19 +35,18 @@ type Server struct {
 	served   int
 	// vision is nil unless a projector was opened, and images is what the
 	// tower has already made of the pictures it was sent.
-	vision   engine.Media
-	images   *imageCache
-	stt      *stt.Model
-	sttGroup *stt.Group
-	embed    Embedder
-	imager   Imager
-	video    *videoMaker
-	talker   *talkMaker
-	decider  Decider
-	yue2     *yue2Queue
-	tts      speech.Engine
-	ttsTurn  chan struct{} // one utterance at a time
-	face     *faceService
+	vision  engine.Media
+	images  *imageCache
+	files   Transcriber // whole recordings
+	embed   Embedder
+	imager  Imager
+	video   *videoMaker
+	talker  *talkMaker
+	decider Decider
+	yue2    *yue2Queue
+	tts     speech.Engine
+	ttsTurn chan struct{} // one utterance at a time
+	face    *faceService
 	// act is the work in flight /busy reports besides songs: a synthesis, a
 	// live transcription.
 	act activity
@@ -74,7 +73,7 @@ func (s *Server) SetVision(v engine.Media) { s.vision = v }
 
 // SetSTT lets this server answer speech-to-text transcriptions.
 func (s *Server) SetSTT(m *stt.Model) {
-	s.stt = m
+	s.files = kyutaiFiles{m}
 	s.live = liveOnModel(m)
 }
 
@@ -83,7 +82,7 @@ func (s *Server) SetSTT(m *stt.Model) {
 // them rather than once each. Without it every request runs on its own, which
 // is right for a server that carries one.
 func (s *Server) SetSTTGroup(g *stt.Group) {
-	s.sttGroup = g
+	s.files = kyutaiGroup{g}
 	s.live = liveOnGroup(g)
 }
 
@@ -150,7 +149,7 @@ func (s *Server) Handler() http.Handler {
 	if s.pool != nil {
 		mux.HandleFunc("POST /v1/chat/completions", s.completions)
 	}
-	if s.stt != nil {
+	if s.files != nil {
 		mux.HandleFunc("POST /v1/audio/transcriptions", s.transcriptions)
 	}
 	if s.live != nil {
