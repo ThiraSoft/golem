@@ -96,3 +96,30 @@ func TestAConstantStaysConstant(t *testing.T) {
 		}
 	}
 }
+
+// A signal in pieces is the signal whole, to the bit, whatever the pieces.
+func TestStreamIsTo(t *testing.T) {
+	in := make([]float32, 5003)
+	for i := range in {
+		in[i] = float32(math.Sin(float64(i)*0.13) + 0.3*math.Sin(float64(i)*1.1))
+	}
+	for _, rates := range [][2]int{{24000, 16000}, {44100, 16000}, {16000, 24000}, {16000, 16000}} {
+		want := To(in, rates[0], rates[1])
+		for _, piece := range []int{1, 7, 480, 6000} {
+			s := NewStream(rates[0], rates[1])
+			var got []float32
+			for at := 0; at < len(in); at += piece {
+				got = append(got, s.Push(in[at:min(at+piece, len(in))])...)
+			}
+			got = append(got, s.End()...)
+			if len(got) != len(want) {
+				t.Fatalf("%v in pieces of %d: %d samples, whole %d", rates, piece, len(got), len(want))
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("%v in pieces of %d: sample %d is %g, whole %g", rates, piece, i, got[i], want[i])
+				}
+			}
+		}
+	}
+}

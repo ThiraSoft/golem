@@ -101,6 +101,9 @@ func (m *Model) useVulkanEmbedding() error {
 	if m.stack == nil || m.stack.Embedding() {
 		return nil
 	}
+	if m.file == nil {
+		return nil // a model of NewDense is given its rows, not tokens
+	}
 	if m.golemHead != nil {
 		table, steps, cols := m.golemHead.Table()
 		return m.stack.SetEmbeddingGolem(table, steps, cols, m.W.PreHead, m.golemHead.Quant())
@@ -273,7 +276,15 @@ func (m *Model) UseVulkanStack() error {
 				return err
 			}
 		} else {
-			if err := attn.AddBlock(shape, bw.Q.Data, bw.K.Data, bw.V.Data, bw.O.Data, bw.QNorm, bw.KNorm); err != nil {
+			qgain, kgain := bw.QNorm, bw.KNorm
+			if qgain == nil {
+				if bw.K.Bias != nil {
+					stack.Close()
+					return fmt.Errorf("qwen: block %d's keys have a bias, which no kernel here adds", i)
+				}
+				shape.Plain, qgain, kgain = true, bw.Q.Bias, bw.V.Bias
+			}
+			if err := attn.AddBlock(shape, bw.Q.Data, bw.K.Data, bw.V.Data, bw.O.Data, qgain, kgain); err != nil {
 				stack.Close()
 				return err
 			}
@@ -285,6 +296,7 @@ func (m *Model) UseVulkanStack() error {
 		}
 		if err := stack.AddBlock(vk.BlockNorms{
 			Attn: bw.AttnNorm, FFN: bw.FFNNorm, OutScale: 1, Layout: vk.LayoutPreNorm,
+			AttnBias: bw.O.Bias, FFNBias: bw.Down.Bias,
 		}); err != nil {
 			stack.Close()
 			return err
@@ -360,6 +372,23 @@ func (m *Model) VulkanStack() bool { return m.stack != nil }
 // VulkanHead says whether the head is on a device.
 func (m *Model) VulkanHead() bool { return m.head != nil || m.golemHead != nil || m.q6kHead != nil }
 
+// UseSplitDecode cuts the attention of a short pass over the whole card, for a
+// model whose passes are short and always look back far. It comes after
+// UseVulkanStack. vk.Attention.UseSplitDecode says how.
+func (m *Model) UseSplitDecode() error {
+	if m.stack == nil {
+		return fmt.Errorf("qwen: the blocks are not on a device")
+	}
+	return m.stack.UseSplitDecode()
+}
+
+// UseDevice makes the model run on a device its caller opened and will close,
+// for a program whose several models share one card. It comes before the other
+// calls.
+func (m *Model) UseDevice(d *vk.Device) {
+	m.dev, m.borrowed = d, true
+}
+
 // device opens the Vulkan device the model shares between its parts, or
 // returns the one it already has. The head and the blocks sit on the same card
 // and must: they are two halves of one token.
@@ -390,7 +419,9 @@ func (m *Model) closeVulkan() {
 		m.head = nil
 	}
 	if m.dev != nil {
-		m.dev.Close()
+		if !m.borrowed {
+			m.dev.Close()
+		}
 		m.dev = nil
 	}
 }

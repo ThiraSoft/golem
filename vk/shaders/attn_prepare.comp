@@ -37,10 +37,17 @@ layout(push_constant) uniform Push {
     uint capacity;
     uint mask;        // capacity - 1 when that is a mask, and zero otherwise
     uint valueIsKey;  // the value is the key before the key was rotated
-    uint normValue;   // Gemma 4 norms the value with no gain; Qwen3 does not
+    uint flags;       // NORM_VALUE and PLAIN below
     uint rotStride;   // one column's angles in the rotation tables
     float eps;
 } p;
+
+// Gemma 4 norms the value with no gain; Qwen3 does not.
+const uint NORM_VALUE = 1u;
+// A plain block norms neither its queries nor its keys, and the two buffers
+// that hold those gains hold what such a block may have instead: the biases
+// of its query and of its value projection, as wide as the projections.
+const uint PLAIN = 2u;
 
 // WHERE_COLUMNS is how many columns the position buffer holds per block. It is
 // vk/attention.go's maxColumns, and the two have to agree.
@@ -128,12 +135,15 @@ void main() {
     if (u < p.heads) {
         uint base = qbase + u * hd;
 
-        float s = 0.0;
-        for (uint i = t; i < hd; i += 256u) { float x = q[base + i]; s += x * x; }
-        float scale = 1.0 / sqrt(reduce(s) / float(hd) + p.eps);
-        barrier();
-
-        for (uint i = t; i < hd; i += 256u) q[base + i] = q[base + i] * scale * qnorm[i];
+        if ((p.flags & PLAIN) != 0u) {
+            for (uint i = t; i < hd; i += 256u) q[base + i] += qnorm[u * hd + i];
+        } else {
+            float s = 0.0;
+            for (uint i = t; i < hd; i += 256u) { float x = q[base + i]; s += x * x; }
+            float scale = 1.0 / sqrt(reduce(s) / float(hd) + p.eps);
+            barrier();
+            for (uint i = t; i < hd; i += 256u) q[base + i] = q[base + i] * scale * qnorm[i];
+        }
         barrier();
 
         uint half_ = p.ropeDims >> 1;
@@ -163,25 +173,29 @@ void main() {
         barrier();
     }
 
-    float s = 0.0;
-    for (uint i = t; i < hd; i += 256u) { float x = k[base + i]; s += x * x; }
-    float kscale = 1.0 / sqrt(reduce(s) / float(hd) + p.eps);
-    barrier();
-
-    float vscale = 1.0;
-    if (p.normValue != 0u) {
-        s = 0.0;
-        for (uint i = t; i < hd; i += 256u) { float x = v[base + i]; s += x * x; }
-        vscale = 1.0 / sqrt(reduce(s) / float(hd) + p.eps);
+    if ((p.flags & PLAIN) != 0u) {
+        for (uint i = t; i < hd; i += 256u) v[base + i] += knorm[h * hd + i];
+    } else {
+        float s = 0.0;
+        for (uint i = t; i < hd; i += 256u) { float x = k[base + i]; s += x * x; }
+        float kscale = 1.0 / sqrt(reduce(s) / float(hd) + p.eps);
         barrier();
-    }
 
-    for (uint i = t; i < hd; i += 256u) {
-        k[base + i] = k[base + i] * kscale * knorm[i];
-        // Gemma 4 normalizes the value with no gain of its own; llama.cpp
-        // hands a Qwen3 value projection straight to the attention. Neither is
-        // rotated: position enters through the key alone.
-        v[base + i] = v[base + i] * vscale;
+        float vscale = 1.0;
+        if ((p.flags & NORM_VALUE) != 0u) {
+            s = 0.0;
+            for (uint i = t; i < hd; i += 256u) { float x = v[base + i]; s += x * x; }
+            vscale = 1.0 / sqrt(reduce(s) / float(hd) + p.eps);
+            barrier();
+        }
+
+        for (uint i = t; i < hd; i += 256u) {
+            k[base + i] = k[base + i] * kscale * knorm[i];
+            // Gemma 4 normalizes the value with no gain of its own; llama.cpp
+            // hands a Qwen3 value projection straight to the attention. Neither
+            // is rotated: position enters through the key alone.
+            v[base + i] = v[base + i] * vscale;
+        }
     }
     barrier();
 

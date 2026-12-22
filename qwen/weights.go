@@ -24,8 +24,8 @@ import (
 type BlockWeights struct {
 	AttnNorm []float32 // before the attention
 	FFNNorm  []float32 // before the feed forward
-	QNorm    []float32 // HeadDim wide, applied to each query head
-	KNorm    []float32 // HeadDim wide, applied to each key head
+	QNorm    []float32 // HeadDim wide, applied to each query head; nil when there is none
+	KNorm    []float32 // HeadDim wide, applied to each key head, and nil with it
 
 	Q, K, V, O     nn.Matrix
 	Gate, Up, Down nn.Matrix

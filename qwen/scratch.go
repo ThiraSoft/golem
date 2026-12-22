@@ -26,6 +26,8 @@ type Scratch struct {
 	k, v   [][]float32 // KVHeads * HeadDim
 	scores [][]float32 // one row of visible positions per position and head
 
+	window [][]float32 // a windowed block's scores and mixes, a row a head
+
 	attn [][]float32 // the attention output, Dim
 	ffn  [][]float32 // the feed-forward output, Dim
 	up   [][]float32 // the ungated half of the feed forward, at most maxFFN

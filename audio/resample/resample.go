@@ -49,32 +49,74 @@ func To(samples []float32, from, to int) []float32 {
 		return out
 	}
 
+	return NewStream(from, to).push(samples, true)
+}
+
+// A Stream resamples a signal that arrives in pieces, and gives exactly what
+// To would give for the whole of it: each output waits for the samples its
+// kernel reaches past it, a millisecond of them or so, and End gives the last
+// ones. Resampling each piece on its own would put a click at every join.
+type Stream struct {
+	ratio, cutoff, half float64
+	same                bool
+
+	samples []float32
+	first   int // where samples[0] is in the signal
+	next    int // the next output
+}
+
+// NewStream prepares a conversion between two rates, which must be positive.
+func NewStream(from, to int) *Stream {
 	ratio := float64(to) / float64(from)
 	cutoff := math.Min(1, ratio) // in cycles per input sample
-	half := float64(taps) / cutoff
+	return &Stream{ratio: ratio, cutoff: cutoff, half: float64(taps) / cutoff, same: from == to}
+}
 
-	n := int(math.Round(float64(len(samples)) * ratio))
-	out = make([]float32, n)
-	for i := range out {
-		centre := float64(i) / ratio
-		lo := int(math.Ceil(centre - half))
-		hi := int(math.Floor(centre + half))
-		if lo < 0 {
-			lo = 0
+// Push takes the next samples and returns the outputs they complete.
+func (s *Stream) Push(samples []float32) []float32 { return s.push(samples, false) }
+
+// End returns the outputs that were waiting for more.
+func (s *Stream) End() []float32 { return s.push(nil, true) }
+
+func (s *Stream) push(samples []float32, last bool) []float32 {
+	if s.same {
+		return append([]float32(nil), samples...)
+	}
+	s.samples = append(s.samples, samples...)
+	total := s.first + len(s.samples)
+	var out []float32
+	if last {
+		out = make([]float32, 0, max(int(math.Round(float64(total)*s.ratio))-s.next, 0))
+	}
+	for ; ; s.next++ {
+		centre := float64(s.next) / s.ratio
+		hi := int(math.Floor(centre + s.half))
+		if last {
+			if s.next >= int(math.Round(float64(total)*s.ratio)) {
+				return out
+			}
+			hi = min(hi, total-1)
+		} else if hi >= total {
+			break
 		}
-		if hi > len(samples)-1 {
-			hi = len(samples) - 1
-		}
+		lo := max(int(math.Ceil(centre-s.half)), 0)
 		var sum, weight float64
 		for j := lo; j <= hi; j++ {
 			d := centre - float64(j)
-			w := sinc(cutoff*d) * blackman(d/half)
-			sum += float64(samples[j]) * w
+			w := sinc(s.cutoff*d) * blackman(d/s.half)
+			sum += float64(s.samples[j-s.first]) * w
 			weight += w
 		}
+		v := float32(0)
 		if weight != 0 {
-			out[i] = float32(sum / weight)
+			v = float32(sum / weight)
 		}
+		out = append(out, v)
+	}
+	// What no later output reaches back to.
+	if keep := int(math.Ceil(float64(s.next)/s.ratio-s.half)) - s.first; keep > 0 {
+		s.samples = append(s.samples[:0], s.samples[keep:]...)
+		s.first += keep
 	}
 	return out
 }

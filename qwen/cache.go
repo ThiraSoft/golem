@@ -38,6 +38,11 @@ type LayerCache struct {
 	// used for sixty-four is the ordinary case, and zeroing the whole of it
 	// costs more than reading the prompt did.
 	used int
+
+	// A block with a window keeps its entries another way: float32, and one
+	// head's positions end to end, which is what qwen/window.go reads a pass
+	// of positions through at once. K and V are nil then.
+	windowK, windowV []float32
 }
 
 func newLayerCache(kvHeads, headDim, capacity int) *LayerCache {
@@ -98,16 +103,22 @@ type Cache struct {
 func NewCache(cfg *Config) *Cache {
 	c := &Cache{Layers: make([]*LayerCache, len(cfg.Blocks))}
 	for i, b := range cfg.Blocks {
+		if b.Window > 0 {
+			c.Layers[i] = newWindowCache(b.KVHeads, b.HeadDim, cfg.MaxContext)
+			continue
+		}
 		c.Layers[i] = newLayerCache(b.KVHeads, b.HeadDim, cfg.MaxContext)
 	}
 	return c
 }
 
 // Visible gives the inclusive range of positions a block may attend to from
-// pos. Every block here sees everything before it, so the range is the whole
-// prefix; the signature takes a BlockConfig because the next architecture's
-// answer will depend on it.
+// pos: the whole prefix, or the window of a block that has one, which no Qwen3
+// file does and voxtral's two stacks do.
 func (c *Cache) Visible(b BlockConfig, pos int) (first, last int) {
+	if b.Window > 0 && pos >= b.Window {
+		return pos - b.Window + 1, pos
+	}
 	return 0, pos
 }
 

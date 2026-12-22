@@ -31,6 +31,10 @@ type BlockConfig struct {
 	RoPEBase float64
 	RoPEDims int // how many elements of the head are rotated
 	FFN      int
+	// Window is how many positions the block sees, its own included, and zero
+	// is all of them. A windowed block's ring has to hold the window and the
+	// widest pass besides, since a pass stores every key before it reads any.
+	Window int
 }
 
 type Config struct {

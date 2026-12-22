@@ -105,6 +105,10 @@ type BlockShape struct {
 	// projection straight over, which is what llama.cpp's graph shows.
 	NormValue bool
 	KVSource  int
+	// Plain says the block norms neither its queries nor its keys. AddBlock's
+	// two gains are then its biases: the query projection's and the value
+	// projection's, as wide as they are, or nil where it has none.
+	Plain bool
 	// Cache is a cache that belongs to another Attention, for a block that
 	// reads keys and values where they already are: a drafter attending over
 	// its target's. It stands in for OwnsKV and KVSource, and the caller keeps
@@ -128,6 +132,15 @@ type BlockShape struct {
 // no projection here is stored in, so a caller that forgets a field is refused
 // by name rather than served a guess.
 type BlockFormats struct{ Q, K, V, O nn.Quant }
+
+// flags is the shape as the prepare kernel is told it.
+func (s BlockShape) flags() uint32 {
+	f := boolTo(s.NormValue) * attnNormValue
+	if s.Plain {
+		f |= attnPlain
+	}
+	return f
+}
 
 // Columns is how many positions one pass may carry, which callers need in
 // order to cut a prompt into batches of it.
@@ -232,10 +245,16 @@ type attnPush struct {
 	capacity   uint32
 	mask       uint32
 	valueIsKey uint32
-	normValue  uint32
+	flags      uint32 // attnNormValue, attnPlain
 	rotStride  uint32
 	eps        float32
 }
+
+// The flags shaders/attn_prepare.comp reads.
+const (
+	attnNormValue = 1
+	attnPlain     = 2
+)
 
 // ropePush is what the angle table kernel takes: how many entries of a column
 // the geometry fills, and how far apart two columns are.
@@ -559,6 +578,17 @@ func (a *Attention) AddBlock(shape BlockShape, q, k, v, o []byte, qnorm, knorm [
 		}
 	}
 
+	if shape.Plain {
+		if qnorm == nil {
+			qnorm = make([]float32, heads)
+		}
+		if knorm == nil {
+			knorm = make([]float32, kv)
+		}
+		if len(qnorm) != heads || len(knorm) != kv {
+			return fail(fmt.Errorf("vk: block %d's biases are %d and %d wide, not %d and %d", len(a.blocks), len(qnorm), len(knorm), heads, kv))
+		}
+	}
 	if b.qnorm, err = a.d.Upload(asBytes(qnorm)); err != nil {
 		return fail(err)
 	}
@@ -765,7 +795,7 @@ func (a *Attention) Record(r *Recorder, block, columns int, runs []span) {
 		heads: uint32(s.Heads), kvHeads: uint32(s.KVHeads), headDim: uint32(s.HeadDim),
 		ropeDims: uint32(s.RoPEDims), block: uint32(block), capacity: uint32(s.Capacity),
 		mask: uint32(ringMask(s.Capacity)), valueIsKey: boolTo(s.ValueIsKey),
-		normValue: boolTo(s.NormValue), rotStride: uint32(a.maxHeads), eps: s.Eps,
+		flags: s.flags(), rotStride: uint32(a.maxHeads), eps: s.Eps,
 	}
 	score := scorePush{
 		heads: uint32(s.Heads), kvHeads: uint32(s.KVHeads), headDim: uint32(s.HeadDim),

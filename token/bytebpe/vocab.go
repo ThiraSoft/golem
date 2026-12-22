@@ -60,6 +60,7 @@ type Option func(*loadConfig)
 
 type loadConfig struct {
 	defaultPre string
+	decodeOnly bool
 }
 
 // WithDefaultPre provides a fallback pre-tokenizer name when the GGUF does not
@@ -69,6 +70,13 @@ func WithDefaultPre(pre string) Option {
 	return func(c *loadConfig) {
 		c.defaultPre = pre
 	}
+}
+
+// DecodeOnly accepts a file whose words are cut by rules this package does not
+// have, for a model that writes text and never reads any: a transcriber. Its
+// Encode panics rather than cut a text by another model's rules.
+func DecodeOnly() Option {
+	return func(c *loadConfig) { c.decodeOnly = true }
 }
 
 // Load reads the tokenizer from an already-open GGUF.
@@ -93,7 +101,7 @@ func Load(g *tensors.GGUF, opts ...Option) (*Vocab, error) {
 			return nil, err
 		}
 	}
-	if !knownPre(pre) {
+	if !knownPre(pre) && !cfg.decodeOnly {
 		return nil, fmt.Errorf("pre-tokenizer %q is not one this package implements", pre)
 	}
 
@@ -130,6 +138,9 @@ func Load(g *tensors.GGUF, opts ...Option) (*Vocab, error) {
 	if pre == "qwen4" {
 		v.split = splitQwen4
 		v.wholeWord = true
+	}
+	if cfg.decodeOnly {
+		v.split = func(string) []string { panic("bytebpe: this vocabulary was opened to decode only") }
 	}
 	for i, k := range rawKinds {
 		v.kinds[i] = Kind(k)

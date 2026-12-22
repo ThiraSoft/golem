@@ -79,6 +79,7 @@ const (
 	normFloat              // write the normed vector as floats
 	normQuant              // write its Q8_0 form
 	normRaw                // and leave it unnormed
+	normBias               // the input is a + b + the second vector
 )
 
 // normPush is shaders/norm.comp's block.
@@ -134,6 +135,8 @@ const (
 	// norm, attend, add; norm, feed forward, add. No norm on the way out of
 	// either half, and no scalar over the block.
 	LayoutPreNorm
+	// layoutPreNormBiased is what AddBlock makes of one that brings biases.
+	layoutPreNormBiased
 )
 
 // A Stack is a model's blocks, their norms and their router, over an Attention
@@ -245,6 +248,7 @@ type stackBlock struct {
 	setRouterWP *Set // the logits and the pick in one dispatch, for one column
 	setPick     *Set
 	setCombine  *Set
+	attnBias    *Buffer // nil when the projections have none
 
 	// The per-layer branch, on a block that has one: its gain, the stream's
 	// Q8_0 form, and the end that adds the branch on (vk/perlayer.go). The
@@ -493,6 +497,11 @@ type BlockNorms struct {
 	// router nor PreFFW2, PostFFW1 or PostFFW2, and a LayoutPreNorm block reads
 	// none of those and no PostAttn or PostFFW either.
 	Layout int
+	// AttnBias and FFNBias are what the output projection and the feed
+	// forward's last matrix add to their answer, nil where they add nothing.
+	// Only a LayoutPreNorm block has them: its answers join the stream as they
+	// are, so the bias is added where they do.
+	AttnBias, FFNBias []float32
 }
 
 // AddBlock uploads one block's norms and router. It must be called in the
@@ -513,6 +522,9 @@ func (s *Stack) AddBlock(n BlockNorms) error {
 		gains = [][]float32{n.Attn, n.PostAttn, n.FFN, n.PostFFW, n.PostFFW, n.PostFFW, n.PostFFW}
 	case LayoutPreNorm:
 		gains = [][]float32{n.Attn, n.Attn, n.FFN, n.FFN, n.FFN, n.FFN, n.FFN}
+		if n.FFNBias != nil {
+			gains[6] = n.FFNBias
+		}
 	}
 	for _, gain := range gains {
 		if len(gain) != s.dim {
@@ -534,6 +546,18 @@ func (s *Stack) AddBlock(n BlockNorms) error {
 		if b.downs, err = s.d.Upload(asBytes(n.DownScale)); err != nil {
 			return fail(err)
 		}
+	}
+
+	attnBias := s.none
+	if n.AttnBias != nil || n.FFNBias != nil {
+		if n.Layout != LayoutPreNorm || len(n.AttnBias) != s.dim || len(n.FFNBias) != s.dim {
+			return fail(fmt.Errorf("vk: biases of %d and %d on layout %d of a stream %d wide", len(n.AttnBias), len(n.FFNBias), n.Layout, s.dim))
+		}
+		if b.attnBias, err = s.d.Upload(asBytes(n.AttnBias)); err != nil {
+			return fail(err)
+		}
+		attnBias = b.attnBias
+		b.layout = layoutPreNormBiased
 	}
 
 	attnQ, attnS := s.attn.Input()
@@ -597,7 +621,7 @@ func (s *Stack) AddBlock(n BlockNorms) error {
 	// a, b, gain, vscale, sum, y, yq, ys
 	specs := []setSpec{
 		{&b.setAttnNorm, s.norm, []*Buffer{s.xs, s.none, b.gains[0], s.none, s.none, attnY, attnQ, attnS}},
-		{&b.setResid, s.norm, []*Buffer{s.xs, fromAttn, b.gains[2], s.none, s.resid, shY, shQ, shS}},
+		{&b.setResid, s.norm, []*Buffer{s.xs, fromAttn, b.gains[2], attnBias, s.resid, shY, shQ, shS}},
 		{&b.setCombine, s.combine, []*Buffer{shOut, expOut, s.resid, b.gains[4], b.gains[5], b.gains[6], end}},
 	}
 	if n.PerLayer != nil {
@@ -637,6 +661,13 @@ func (s *Stack) AddBlock(n BlockNorms) error {
 func (s *Stack) PerLayerInputs(proj []byte, gain []float32) error {
 	s.forget()
 	return s.mix.perLayerInputs(s.xs, proj, gain, s.eps)
+}
+
+// UseSplitDecode is Attention.UseSplitDecode, on the attention this stack was
+// given and for the passes recorded from here on.
+func (s *Stack) UseSplitDecode() error {
+	s.forget()
+	return s.attn.UseSplitDecode()
 }
 
 // PerLayerStage is where a pass's per-layer inputs are written, for each
@@ -879,11 +910,15 @@ func (s *Stack) record(r *Recorder, experts, used, columns int, runs []span, see
 		s.attn.Record(r, i, columns, runs)
 		r.Barrier()
 		tl.Stamp(r, "attn out")
-		if b.layout != LayoutPreNorm {
+		if b.layout != LayoutPreNorm && b.layout != layoutPreNormBiased {
 			r.DispatchColumns(b.setPostAttn, 1, cols, unsafe.Pointer(&post))
 			r.Barrier()
 		}
-		r.DispatchColumns(b.setResid, 1, cols, unsafe.Pointer(&resid))
+		residual := resid
+		if b.attnBias != nil {
+			residual.flags |= normBias
+		}
+		r.DispatchColumns(b.setResid, 1, cols, unsafe.Pointer(&residual))
 		r.Barrier()
 		tl.Stamp(r, "post+resid")
 		sharedUp, sharedDown := false, false
@@ -1043,7 +1078,7 @@ func (b *stackBlock) close() {
 			b.gains[i] = nil
 		}
 	}
-	for _, x := range []**Buffer{&b.downs, &b.routerW, &b.routerV} {
+	for _, x := range []**Buffer{&b.attnBias, &b.downs, &b.routerW, &b.routerV} {
 		if *x != nil {
 			(*x).Close()
 			*x = nil

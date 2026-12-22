@@ -65,7 +65,9 @@ func Attention(
 				bw.Q.MatVecRows(normed, q, from, to)
 				for t := 0; t < batch; t++ {
 					head := q[t][from:to]
-					nn.RMSNormPlain(head, bw.QNorm, cfg.Eps)
+					if bw.QNorm != nil {
+						nn.RMSNormPlain(head, bw.QNorm, cfg.Eps)
+					}
 					ropes[t].Apply(head[:bc.RoPEDims])
 					for i, value := range head {
 						qh[t][from+i] = nn.RoundHalf(value)
@@ -80,12 +82,25 @@ func Attention(
 			for t := 0; t < batch; t++ {
 				lc := at[t].Cache.Layers[bc.Index]
 				kh, vh := k[t][from:to], v[t][from:to]
-				nn.RMSNormPlain(kh, bw.KNorm, cfg.Eps)
+				if bw.KNorm != nil {
+					nn.RMSNormPlain(kh, bw.KNorm, cfg.Eps)
+				}
 				ropes[t].Apply(kh[:bc.RoPEDims])
+				if lc.windowK != nil {
+					lc.storeWindow(at[t].Pos, h, kh, vh)
+					continue
+				}
 				lc.Store(at[t].Pos, h, kh, vh)
 			}
 		}
 	})
+
+	set := s.Batch(bc.Heads*bc.HeadDim, batch)
+	if bc.Window > 0 {
+		attendWindow(bc, at, s, q, set)
+		bw.O.MatVecBatch(set, out)
+		return
+	}
 
 	perKV := bc.Heads / bc.KVHeads
 	// llama.cpp passes 1/sqrt(head_dim) into the softmax, which scales the
@@ -96,7 +111,6 @@ func Attention(
 	// And one section for the attention itself, a head of a position to a core.
 	// While an answer is being generated this is short; it is what grows with
 	// the conversation, and what a prompt has most of.
-	set := s.Batch(bc.Heads*bc.HeadDim, batch)
 	nn.InParallel(batch*bc.Heads, 2*batch*bc.Heads*(deepest(at)+1)*bc.HeadDim, func(start, end int) {
 		for u := start; u < end; u++ {
 			t, h := u/bc.Heads, u%bc.Heads

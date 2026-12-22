@@ -93,6 +93,8 @@ const uint FLOAT  = 16u;  // write the normed vector as floats
 const uint QUANT  = 32u;  // write its Q8_0 form
 const uint RAW    = 64u;  // leave it unnormed: only the Q8_0 form of the
                           // stream itself, which Gemma 4's per-layer branch reads
+const uint BIAS   = 128u; // the input is a + b + vscale: a projection's bias,
+                          // added where its answer joins the stream
 
 // MAXN is the widest vector this binary norms, and it is the staging array's
 // size. A model whose hidden state is wider needs the binary built with a
@@ -156,6 +158,7 @@ void main() {
     float s = 0.0;
     for (uint i = t; i < p.n; i += 1024u) {
         float x = ((p.flags & ADD) != 0u) ? (a[base + i] + b[base + i]) : a[base + i];
+        if ((p.flags & BIAS) != 0u) x += vscale[i];
         v[i] = x;
         if ((p.flags & SUM) != 0u) sum[base + i] = x;
         s += x * x;

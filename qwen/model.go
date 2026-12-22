@@ -37,9 +37,11 @@ type Model struct {
 	batch       int
 
 	// The Vulkan path, when the caller asked for it. qwen/vulkan.go.
-	dev   *vk.Device
-	stack *vk.Stack
-	head  *vk.Q40Head
+	dev *vk.Device
+	// borrowed says the device is somebody else's to close. UseDevice.
+	borrowed bool
+	stack    *vk.Stack
+	head     *vk.Q40Head
 	// q6kHead is the same tensor when the quantizer gave the embedding six
 	// bits, which every K-quant mix does: a Q4_K_M leaves token_embd at Q6_K
 	// whatever it does to the blocks.
