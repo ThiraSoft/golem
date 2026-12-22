@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -35,6 +37,8 @@ const (
 	readyDeadline = 15 * time.Minute
 )
 
+var firstShard = regexp.MustCompile(`^(.*)-00001-of-(\d{5})$`)
+
 var listening = regexp.MustCompile(`^listening on http://([^/ ]+)/v1`)
 
 // Supervisor runs at most one child golem-server.
@@ -47,8 +51,9 @@ type Supervisor struct {
 	argv0     []string      // tests run the test binary as the child
 	termGrace time.Duration // between SIGTERM and SIGKILL
 
-	loads  sync.Mutex // one Load or Stop at a time
-	closed bool       // under loads: Close was called, nothing starts again
+	loads  sync.Mutex      // one Load or Stop at a time
+	closed bool            // under loads: Close was called, nothing starts again
+	read   map[string]bool // under loads: files of the models loaded so far, whose pages may still be in memory
 
 	mu          sync.Mutex
 	state       ChildState
@@ -246,6 +251,7 @@ func (s *Supervisor) LoadAt(ctx context.Context, e Entry, gen int) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("%s not started: %w", e.ID, err)
 	}
+	s.makeRoom(e)
 	argv := append(append([]string(nil), s.argv0...), e.Command(s.root, s.o)...)
 	if len(s.argv0) == 0 {
 		argv = append([]string{s.exe}, argv...)
@@ -397,6 +403,63 @@ func (s *Supervisor) Close() {
 	defer s.loads.Unlock()
 	s.closed = true
 	s.stopChild()
+}
+
+// shards are the files of a split GGUF named by its first, or path alone: a
+// GGUF found on disk lists only the shard it was found by.
+func shards(path string) []string {
+	if base, ok := strings.CutSuffix(path, ".gguf"); ok {
+		if m := firstShard.FindStringSubmatch(base); m != nil {
+			n, _ := strconv.Atoi(m[2])
+			out := make([]string, n)
+			for i := range out {
+				out[i] = fmt.Sprintf("%s-%05d-of-%s.gguf", m[1], i+1, m[2])
+			}
+			return out
+		}
+	}
+	return []string{path}
+}
+
+// filesOf are the files e reads, on disk, and whether one of its models
+// wants the page cache.
+func (s *Supervisor) filesOf(e Entry) (files []string, pageCache bool) {
+	for _, m := range append([]Entry{e}, e.Members...) {
+		pageCache = pageCache || m.PageCache
+		for _, f := range m.Files {
+			files = append(files, shards(filepath.Join(s.root, filepath.FromSlash(f.Dest)))...)
+		}
+	}
+	return files, pageCache
+}
+
+// makeRoom drops from the page cache the files of the models put away, when
+// e wants the cache for its own. The kernel does not do it by itself: it
+// counts those pages as available, then keeps them for having been read more
+// than once and evicts e's instead. Seven gigabytes of three models put away
+// took Qwen4-35B-A3B from 35 to 22 tokens a second (2026-12-22). The model
+// coming back later reads its file from the disk again, so nothing is dropped
+// for an e that does not ask. Called with s.loads held and no child running.
+func (s *Supervisor) makeRoom(e Entry) {
+	files, pageCache := s.filesOf(e)
+	if pageCache {
+		mine := map[string]bool{}
+		for _, f := range files {
+			mine[f] = true
+		}
+		for f := range s.read {
+			if !mine[f] {
+				dropPages(f)
+				delete(s.read, f)
+			}
+		}
+	}
+	if s.read == nil {
+		s.read = map[string]bool{}
+	}
+	for _, f := range files {
+		s.read[f] = true
+	}
 }
 
 // stopChild ends the child's process group and waits until it is reaped.

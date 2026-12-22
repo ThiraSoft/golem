@@ -141,6 +141,7 @@
   {
    "id": "qwen4-35b",
    "family": "chat",
+   "page_cache": true,
    "name": "Qwen4 35B A3B (Q4_K_M), MTP drafting",
    "card_gb": 15,
    "notes": "35 to 48 tokens a second on an RX 9070 XT once its expert cache is warm, drafting with its MTP block; the experts the card does not hold stream from memory, which wants 32 GB",

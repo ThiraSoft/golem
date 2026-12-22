@@ -164,7 +164,8 @@ A catalogue entry is `id`, `family`, `name`, `notes`, `licence` (`name`,
 `url`, `gated`), `card_gb` (what it takes of the card), `files` (`url`,
 `dest` under `DIR`, `size`, `sha256`), the speech entries' `voices`,
 `default_voice`, `clone`, `clip_seconds`, `needs_voice_text` and `languages`,
-and its `status`: `present`, `missing` (the dests), `missing_bytes`, and of
+`page_cache` (the model reads its file all along, so loading it drops the
+files of the models put away from the page cache), and its `status`: `present`, `missing` (the dests), `missing_bytes`, and of
 those what the Hugging Face cache holds, `cached_files` and `cached_bytes`.
 The listing checks sizes only; `verify` reads the hashes.
 

@@ -58,17 +58,26 @@ func TestFoundGGUF(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "gguf"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for name, arch := range map[string]string{"known.gguf": "qwen3", "mine.gguf": "qwen3", "proj.gguf": "clip"} {
+	for name, arch := range map[string]string{"known.gguf": "qwen3", "mine.gguf": "qwen3", "zbig-00001-of-00002.gguf": "qwen4exp", "proj.gguf": "clip"} {
 		if err := tensors.WriteGGUF(filepath.Join(root, "gguf", name), map[string]any{"general.architecture": arch}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 	writeSized(t, filepath.Join(root, "gguf", "garbage.gguf"), 10)
 	found := FoundGGUF(root, c)
-	if len(found) != 1 {
+	if len(found) != 2 {
 		t.Fatalf("found %+v", found)
 	}
 	f := found[0]
+	if big := found[1]; f.PageCache || !big.PageCache {
+		t.Fatalf("page cache: %v for qwen3, %v for qwen4exp", f.PageCache, big.PageCache)
+	}
+	s := NewSupervisor("", root, Overrides{}, nil)
+	files, pageCache := s.filesOf(found[1])
+	want := filepath.Join(root, "gguf", "zbig-00002-of-00002.gguf")
+	if !pageCache || len(files) != 2 || files[1] != want {
+		t.Fatalf("files %v, page cache %v", files, pageCache)
+	}
 	if f.Family != "chat" || f.Name != "mine.gguf" || f.ID != "found:mine.gguf" || len(f.Files) != 1 || f.Files[0].Dest != "gguf/mine.gguf" {
 		t.Fatalf("%+v", f)
 	}

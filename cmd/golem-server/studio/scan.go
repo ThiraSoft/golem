@@ -93,7 +93,11 @@ func FoundGGUF(root string, c *Catalog) []Entry {
 			continue
 		}
 		st, err := os.Stat(p)
-		if err != nil || !st.Mode().IsRegular() || !chatGGUF(p) {
+		if err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		arch := archOf(p)
+		if !engine.Supports(arch) {
 			continue
 		}
 		out = append(out, Entry{
@@ -101,6 +105,8 @@ func FoundGGUF(root string, c *Catalog) []Entry {
 			Args:    []string{"-model", "{dest:" + dest + "}", "-vulkan"},
 			Options: []string{"context", "parallel"},
 			Files:   []File{{Dest: dest, Size: st.Size()}},
+			// Qwen4's experts come from the page cache, as the catalogue's do.
+			PageCache: arch == "qwen4exp",
 		})
 	}
 	return out
@@ -129,20 +135,22 @@ var archs = struct {
 	m map[archKey]string
 }{m: map[archKey]string{}}
 
-func chatGGUF(path string) bool {
+// archOf is the architecture the GGUF at path names, "" for a file that is
+// no GGUF.
+func archOf(path string) string {
 	st, err := os.Stat(path)
 	if err != nil {
-		return false
+		return ""
 	}
 	k := archKey{path, st.Size(), st.ModTime()}
 	archs.Lock()
 	arch, ok := archs.m[k]
 	archs.Unlock()
 	if !ok {
-		arch, _ = readArch(path) // "" for a file that is no GGUF
+		arch, _ = readArch(path)
 		archs.Lock()
 		archs.m[k] = arch
 		archs.Unlock()
 	}
-	return engine.Supports(arch)
+	return arch
 }

@@ -46,6 +46,10 @@ type Entry struct {
 	// Options are the parent's flags passed through: "context", "parallel".
 	Options []string `json:"options,omitempty"`
 	Files   []File   `json:"files"`
+	// PageCache says the model reads its file all through a conversation,
+	// from the page cache when it is there: the supervisor makes room for it
+	// by dropping the pages of the models it put away.
+	PageCache bool `json:"page_cache,omitempty"`
 
 	// What the speech tab draws its controls from, without loading the
 	// model: the voices the checkpoint ships, whether it clones and from
