@@ -1023,8 +1023,8 @@ func (p *QwenPipeline) PlanQwen4Experts(stacks [][3]int) error {
 	}
 	p.owned = append(p.owned, q.slotIDs, q.idsBack)
 	if os.Getenv("GOLEM_QWEN4_VERBOSE") != "" {
-		fmt.Fprintf(os.Stderr, "vk: qwen4 plan: %d MiB free, %d resident blocks, %d slots for each of the other %d, arena %d MiB, keep pages %v\n",
-			free>>20, resident, slots, blocks-resident, arena>>20, q.keepPages)
+		fmt.Fprintf(os.Stderr, "vk: qwen4 plan: %d MiB free, %d resident blocks, %d slots for each of the other %d, arena %d MiB, %d MiB of memory available for %d MiB of stacks, keep pages %v\n",
+			free>>20, resident, slots, blocks-resident, arena>>20, memAvailable()>>20, cachedBytes*g.Experts>>20, q.keepPages)
 	}
 	return nil
 }
@@ -1043,8 +1043,13 @@ func planPages(host int) bool {
 	return avail > 0 && int64(host)+headroomBytes <= avail
 }
 
-// headroomBytes is what planPages leaves to the rest of the machine.
-const headroomBytes = 4 << 30
+// headroomBytes is what planPages leaves to the rest of the machine. It was
+// 4 GiB, which a 32 GB desktop stands right on: one run kept the pages, the
+// next dropped nine gigabytes of them, and the one after read those from the
+// disk. Being wrong costs more on that side. With 3 GiB taken by another
+// process, keeping them still drew 33 to 46 tokens a second against 23
+// (Qwen4-35B-A3B, 2026-12-22).
+const headroomBytes = 2 << 30
 
 // narrowWidth is the widest pass read by column. A wider one reads its
 // experts by expert, through the scatter, and a cached block's whole stacks
