@@ -84,7 +84,7 @@ func ExpertFFN(cfg *Config, bw *BlockWeights, s *Scratch, in *nn.Batch, out [][]
 			one := s.ExpertIn(t)
 			copy(one.F[0], in.F[t])
 			one.QuantizeColumnRange(0, 0, cfg.Dim)
-			if bw.GateUpExps.Quant == nn.Q6_K {
+			if bw.GateUpExps.At(0).WantsQ8K() {
 				one.QuantizeK()
 			}
 		}

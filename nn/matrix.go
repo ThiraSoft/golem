@@ -123,11 +123,14 @@ func (m Matrix) MatVecBatch(b *Batch, ys [][]float32) {
 }
 
 // WantsQ8K says the product reads the activation in its Q8_K form rather than
-// its Q8_0 one. Q6_K and Q3_K do, and building that form is the caller's job
+// its Q8_0 one. The K-quants do, Q4_K only where dot_q4_k.go has a kernel for
+// it, and building that form is the caller's job
 // when it calls MatVecRows: QuantizeK writes three slices into the batch, so a
 // worker that started it while another worker read it would hand out one that
 // is allocated and two that are not.
-func (m Matrix) WantsQ8K() bool { return m.Quant == Q6_K || m.Quant == Q3_K || m.Quant == Q2_K }
+func (m Matrix) WantsQ8K() bool {
+	return m.Quant == Q6_K || m.Quant == Q3_K || m.Quant == Q2_K || (m.Quant == Q4_K && q4_kInIntegers)
+}
 
 // MatVecs computes ys[i] = ms[i] * x for matrices that all read x, which is a
 // batch of one: the attention's three projections, a feed forward's gate and

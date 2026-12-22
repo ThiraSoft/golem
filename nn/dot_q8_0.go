@@ -50,8 +50,9 @@ func dotQ8_0Go(w []byte, b *Batch, first, column, n int, state []float32) {
 func matVecQ8_0Rows(data []byte, b *Batch, cols int, ys [][]float32, start, end int) {
 	rowBytes := cols / QuantBlock * q8_0BlockBytes
 	var state [9]float32
-	for c := 0; c < b.Size; c++ {
-		for r := start; r < end; r++ {
+	// The row is the outer loop, so that a batch reads it from memory once.
+	for r := start; r < end; r++ {
+		for c := 0; c < b.Size; c++ {
 			dotQ8_0(data[r*rowBytes:], b, 0, c, cols, state[:], Begin|Finish)
 			ys[c][r] = state[0]
 		}

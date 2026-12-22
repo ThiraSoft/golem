@@ -161,11 +161,15 @@ func (b *Batch) QuantizeK() {
 		panic("nn: the Q8_K form needs a multiple of the superblock size")
 	}
 	b.allocK()
-	for c := 0; c < b.Size; c++ {
-		for block := 0; block < b.Width/SuperBlock; block++ {
-			b.quantizeKBlock(c, block)
+	// Over the cores, a superblock of a column to a task: alone, it was one
+	// core working while seven waited, twice a block of the model. The scalar
+	// loop spends a dozen operations on a value.
+	blocks := b.Width / SuperBlock
+	InParallel(b.Size*blocks, b.Size*b.Width*12, func(start, end int) {
+		for i := start; i < end; i++ {
+			b.quantizeKBlock(i/blocks, i%blocks)
 		}
-	}
+	})
 }
 
 // allocK makes room for the Q8_K form, once.

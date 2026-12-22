@@ -62,8 +62,9 @@ func DequantizeQ4_K(w []byte, n int, out []float32) {
 	}
 }
 
-// matVecQ4_KRows computes y = W * x for Q4_K weights against float32 activations.
-func matVecQ4_KRows(w []byte, b *Batch, cols int, ys [][]float32, start, end int) {
+// matVecQ4_KFloatRows computes y = W * x for Q4_K weights against float32
+// activations, where dot_q4_k.go has no kernel for the integers.
+func matVecQ4_KFloatRows(w []byte, b *Batch, cols int, ys [][]float32, start, end int) {
 	stride := cols / SuperBlock * q4_kBlockBytes
 	rowBuf := make([]float32, cols)
 	for r := start; r < end; r++ {
