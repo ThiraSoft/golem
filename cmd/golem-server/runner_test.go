@@ -3,8 +3,11 @@ package main
 import (
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ThiraSoft/golem/engine"
 )
 
 // One model, driven from one place. Several slots mean several conversations
@@ -91,5 +94,65 @@ func TestTwoConversationsShareOnePass(t *testing.T) {
 	defer e.mu.Unlock()
 	if e.slots < 2 {
 		t.Errorf("no pass carried more than %d conversation, and two were drawing at once", e.slots)
+	}
+}
+
+// busyMedia is a tower that shares the card with an engine: both count
+// themselves in, and two at once is the fault.
+type busyMedia struct {
+	engine.Media
+	busy, clashes *atomic.Int32
+}
+
+func (b busyMedia) EncodeImage([]byte) ([][]float32, error) {
+	occupy(b.busy, b.clashes)
+	return nil, nil
+}
+
+type busyEngine struct {
+	*scriptedEngine
+	busy, clashes *atomic.Int32
+}
+
+func (e busyEngine) ForwardSlots(tokens []int32, slots, positions []int) [][]float32 {
+	occupy(e.busy, e.clashes)
+	return e.scriptedEngine.ForwardSlots(tokens, slots, positions)
+}
+
+func occupy(busy, clashes *atomic.Int32) {
+	if busy.Add(1) > 1 {
+		clashes.Add(1)
+	}
+	time.Sleep(time.Millisecond)
+	busy.Add(-1)
+}
+
+// A picture that arrives while an answer is being drawn waits for the pass in
+// hand. The tower used to run on the request's own goroutine, and on a card
+// that was two recordings in one command buffer.
+func TestPicturesAreEncodedBetweenPasses(t *testing.T) {
+	g, _ := newGenerator(t, []string{"word"}, 8)
+	var busy, clashes atomic.Int32
+	r := running(t, busyEngine{g.ctx.runner.engine.(*scriptedEngine), &busy, &clashes})
+	eyes := r.Between(busyMedia{busy: &busy, clashes: &clashes})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			r.Forward(0, []int32{1}, []int{i}, nil)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			if _, err := eyes.EncodeImage(nil); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	wg.Wait()
+	if n := clashes.Load(); n > 0 {
+		t.Fatalf("the tower and a pass ran together %d times", n)
 	}
 }

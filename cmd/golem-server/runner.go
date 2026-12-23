@@ -171,6 +171,23 @@ const gatherShare = 8
 // SetVision says which encoder carries the batches that hold a picture.
 func (r *Runner) SetVision(v engine.Media) { r.vision = v }
 
+// Between is v with its pictures encoded between two passes rather than on the
+// goroutine of the request that brought them. A tower on the card records into
+// the same command buffer as the passes, and two goroutines recording there at
+// once hung the card and took the process down (2026-12-23, Qwen3.8's tower
+// against a conversation being answered).
+func (r *Runner) Between(v engine.Media) engine.Media { return betweenPasses{v, r} }
+
+type betweenPasses struct {
+	engine.Media
+	r *Runner
+}
+
+func (b betweenPasses) EncodeImage(data []byte) (rows [][]float32, err error) {
+	b.r.do(func() { rows, err = b.Media.EncodeImage(data) })
+	return rows, err
+}
+
 // SetBranches says what carries a batch whose tokens are on branches, which
 // is what lets Weigh put a question's options in one pass.
 func (r *Runner) SetBranches(b engine.Branches) { r.branches = b }

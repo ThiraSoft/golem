@@ -227,6 +227,9 @@ func main() {
 	name := strings.TrimSuffix(filepath.Base(*model), ".gguf")
 	server := NewServer(pool, m.Vocab, name, m.Template, params)
 	if v, ok := m.Media(); ok {
+		if on, _ := m.VisionVulkan(); on {
+			v = runner.Between(v)
+		}
 		server.SetVision(v)
 	}
 	if *sttDir != "" {
