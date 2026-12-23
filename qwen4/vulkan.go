@@ -307,12 +307,10 @@ func (m *Model) forwardPass(ids []int32, rows [][]float32, grid [][3]int, slot i
 		base := len(s.tokens)
 		s.tokens = append(s.tokens, ids[from:to]...)
 		for c := range places {
-			at := qwen35.Place{}
+			at := s.axes.Text(slot, pos+from+c)
 			if rows != nil && rows[from+c] != nil {
-				at = s.axes.picture(pos+from+c, grid[from+c])
+				at = s.axes.Picture(slot, pos+from+c, grid[from+c])
 				s.tokens[base+c] = m.imageToken
-			} else {
-				at = s.axes.text(pos + from + c)
 			}
 			places[c] = vk.QwenPlace{Pos: at.Pos, T: at.T, H: at.H, W: at.W}
 		}
@@ -472,14 +470,11 @@ func (m *Model) SaveCheckpoint(k int) error {
 	}
 	if m.ckLen == nil {
 		m.ckLen = make([][]int, len(m.slots))
-		m.ckAxes = make([][]axes, len(m.slots))
 	}
 	if m.ckLen[m.active] == nil {
 		m.ckLen[m.active] = make([]int, m.pipe.Checkpoints())
-		m.ckAxes[m.active] = make([]axes, m.pipe.Checkpoints())
 	}
 	m.ckLen[m.active][k] = len(m.slots[m.active].tokens)
-	m.ckAxes[m.active][k] = m.slots[m.active].axes
 	return nil
 }
 
@@ -512,6 +507,5 @@ func (m *Model) RestoreCheckpoint(k int) error {
 		return err
 	}
 	s.tokens = s.tokens[:n]
-	s.axes = m.ckAxes[m.active][k]
 	return nil
 }

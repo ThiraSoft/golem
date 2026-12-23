@@ -135,6 +135,9 @@ func (p *Prompt) Places(slot, startPos int) []Place {
 // thing that pass ever asked of a position.
 func (m *Model) ForwardPrompt(p *Prompt, startPos int) [][]float32 {
 	at := p.Places(m.slot, startPos)
+	for t := range at {
+		at[t] = m.axesOf(m.slot).follow(at[t], p.Embeds[t] != nil)
+	}
 	out := make([][]float32, len(p.Tokens))
 
 	if m.gpuPipe != nil {
@@ -201,6 +204,25 @@ func (m *Eyes) SetVisionMarkers(start, pad, end int32) {
 func (m *Eyes) HasVisionMarkers() bool {
 	_, _, _, ok := m.visionMarkers()
 	return ok
+}
+
+// ForwardEmbedded is one pass over tokens some of whose positions are given a
+// row, a picture's. grid is each position's axes as Prompt.Places gives them,
+// and is read only where there is a row.
+func (m *Model) ForwardEmbedded(tokens []int32, rows [][]float32, grid [][3]int, slots, positions []int) [][]float32 {
+	if rows == nil {
+		return m.ForwardSlots(tokens, slots, positions)
+	}
+	at := make([]Place, len(tokens))
+	for i := range at {
+		a := m.axesOf(slots[i])
+		if rows[i] != nil {
+			at[i] = a.Picture(slots[i], positions[i], grid[i])
+		} else {
+			at[i] = a.Text(slots[i], positions[i])
+		}
+	}
+	return m.ForwardEmbeddedPlaces(tokens, rows, at)
 }
 
 // ForwardEmbeddedPlaces is one pass over tokens whose embeddings may be given

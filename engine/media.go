@@ -213,16 +213,7 @@ func (v qwenMedia) ForwardChunk(c Chunk) [][]float32 {
 	if c.Shifts != nil {
 		panic("engine: Qwen3.8 carries no branches, and Model.Branches says so")
 	}
-	at := make([]qwen35.Place, len(c.Tokens))
-	for i := range at {
-		q := c.Positions[i]
-		axes := [3]int{q, q, q}
-		if c.Axes != nil {
-			axes = c.Axes[i]
-		}
-		at[i] = qwen35.Place{Slot: c.Slots[i], Pos: q, T: axes[0], H: axes[1], W: axes[2]}
-	}
-	return v.m.ForwardEmbeddedPlaces(c.Tokens, c.Embeds, at)
+	return v.m.ForwardEmbedded(c.Tokens, c.Embeds, c.Axes, c.Slots, c.Positions)
 }
 
 // qwenPrompt carries Qwen3.8's.

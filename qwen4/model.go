@@ -14,7 +14,7 @@ type sequence struct {
 	index      []indexCache
 	tokens     []int32
 	pleHistory [][]float32
-	axes       axes
+	axes       qwen35.Axes
 }
 type Model struct {
 	// Eyes is the projector, once one is opened: the tower is Qwen3.8's.
@@ -47,7 +47,6 @@ type Model struct {
 	// SetCheckpoints.
 	checkpoints int
 	ckLen       [][]int
-	ckAxes      [][]axes
 
 	// imageToken is what a picture's row counts as in the n-grams.
 	imageToken int32
@@ -324,7 +323,7 @@ func (m *Model) ForwardBatch(ids []int32, pos int) [][]float32 {
 	out := make([][]float32, len(ids))
 	s := &m.slots[m.active]
 	for j, id := range ids {
-		out[j] = m.step(id, nil, s.axes.text(pos+j), s)
+		out[j] = m.step(id, nil, s.axes.Text(m.active, pos+j), s)
 	}
 	return out
 }
@@ -340,7 +339,7 @@ func (m *Model) ForwardSlots(ids []int32, slots, positions []int) [][]float32 {
 	}
 	for j, id := range ids {
 		s := &m.slots[slots[j]]
-		out[j] = m.step(id, nil, s.axes.text(positions[j]), s)
+		out[j] = m.step(id, nil, s.axes.Text(slots[j], positions[j]), s)
 	}
 	return out
 }

@@ -105,7 +105,7 @@ func (s *Speculator) Step(token int32, _ []float32, pos int, pick func([]float32
 	ids[0] = token
 	for k := 0; k < s.depth; k++ {
 		m.embedding.Row(int(ids[k]), s.x)
-		pl := m.slots[m.active].axes.text(pos + k)
+		pl := m.slots[m.active].axes.Text(m.active, pos+k)
 		at := vk.QwenPlace{Pos: pl.Pos, T: pl.T, H: pl.H, W: pl.W}
 		if m.pipe.HasDraftHead() {
 			tok, p, err := m.pipe.DraftQwen4Token(s.x, at, k > 0)

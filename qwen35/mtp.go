@@ -73,7 +73,7 @@ func (m *Model) ResetMTP() {
 // output-normed state for the token before it. draftLogits receives the
 // distribution over the token that would follow `token`.
 func (m *Model) ForwardMTP(token int32, hidden []float32, pos int, draftLogits []float32) []float32 {
-	return m.ForwardMTPAt(token, hidden, Place{Slot: m.slot, Pos: pos, T: pos, H: pos, W: pos}, draftLogits)
+	return m.ForwardMTPAt(token, hidden, m.axesOf(m.slot).Text(m.slot, pos), draftLogits)
 }
 
 // ForwardMTPAt is ForwardMTP for a draft whose axes do not follow the cache

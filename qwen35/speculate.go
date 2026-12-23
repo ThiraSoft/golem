@@ -155,7 +155,7 @@ func (m *Model) NewSpeculator() (*Speculator, error) {
 // It returns the tokens decided after `token`, and the hidden state belonging
 // to the last of them.
 func (s *Speculator) Step(token int32, hidden []float32, pos int, pick func([]float32) int32) ([]int32, []float32, error) {
-	return s.StepAt(token, hidden, Place{Pos: pos, T: pos, H: pos, W: pos}, pick)
+	return s.StepAt(token, hidden, s.m.axesOf(s.m.slot).Text(s.m.slot, pos), pick)
 }
 
 // StepAt is Step for a conversation whose axes do not follow the cache index.

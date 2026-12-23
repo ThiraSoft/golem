@@ -59,6 +59,26 @@ type Model struct {
 
 	// Eyes is the projector, once one is opened; see eyes.go.
 	Eyes
+
+	// axes is where each slot's tokens stand, which its pictures decide.
+	axes []Axes
+}
+
+// axesOf is slot's.
+func (m *Model) axesOf(slot int) *Axes {
+	for len(m.axes) <= slot {
+		m.axes = append(m.axes, Axes{})
+	}
+	return &m.axes[slot]
+}
+
+// text is the places of a run of consecutive text positions in one slot.
+func (m *Model) text(slot, startPos, n int) []Place {
+	at := make([]Place, n)
+	for i := range at {
+		at[i] = m.axesOf(slot).Text(slot, startPos+i)
+	}
+	return at
 }
 
 func Open(path string, maxContext int) (*Model, error) {
@@ -207,10 +227,10 @@ func (m *Model) Forward(token int32, pos int) []float32 {
 func (m *Model) ForwardBatch(tokens []int32, startPos int) [][]float32 {
 	out := make([][]float32, len(tokens))
 	if m.gpuPipe != nil {
-		m.forwardCard(tokens, Run(m.slot, startPos, len(tokens)), out)
+		m.forwardCard(tokens, m.text(m.slot, startPos, len(tokens)), out)
 		return out
 	}
-	places := Run(m.slot, startPos, len(tokens))
+	places := m.text(m.slot, startPos, len(tokens))
 	for t, tok := range tokens {
 		out[t] = m.step(tok, places[t])
 	}
@@ -221,15 +241,14 @@ func (m *Model) ForwardBatch(tokens []int32, startPos int) [][]float32 {
 func (m *Model) ForwardSlots(tokens []int32, slots, positions []int) [][]float32 {
 	at := make([]Place, len(tokens))
 	for t := range tokens {
-		p := positions[t]
-		at[t] = Place{Slot: slots[t], Pos: p, T: p, H: p, W: p}
+		at[t] = m.axesOf(slots[t]).Text(slots[t], positions[t])
 	}
 	return m.ForwardPlaces(tokens, at)
 }
 
 // ForwardPlaces is ForwardSlots for a caller whose positions do not agree on
-// every axis, which is what an image gives. Everything else arrives through
-// Run, and gets places whose axes follow the cache index.
+// every axis and that knows where each goes; it does not look at the slot's
+// pictures.
 func (m *Model) ForwardPlaces(tokens []int32, at []Place) [][]float32 {
 	out := make([][]float32, len(tokens))
 	if m.gpuPipe != nil {
