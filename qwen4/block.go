@@ -97,9 +97,13 @@ func (w pleWeights) apply(x, emb []float32, hist [][]float32, pos int, eps float
 type indexCache struct {
 	sum    [128]float32
 	pooled [][]float32
+	first  [4]int // the axes of the pool's first position
 }
 
-func (b *block) selectPositions(c *indexCache, x []float32, pos int, eps float32, rope *nn.RoPETable, base float64) []int {
+func (b *block) selectPositions(c *indexCache, x []float32, pos int, axes [4]int, eps float32, rope *nn.RoPETable, base float64, sections nn.Sections) []int {
+	if pos%4 == 0 {
+		c.first = axes
+	}
 	k := project(b.indexK, x)
 	for i, v := range k {
 		c.sum[i] += nn.RoundHalf(v)
@@ -111,7 +115,7 @@ func (b *block) selectPositions(c *indexCache, x []float32, pos int, eps float32
 		}
 		clear(c.sum[:])
 		nn.RMSNormPlain(p, b.indexKNorm, eps)
-		rope.Prepare(64, pos-3, base, nil)
+		rope.PrepareMulti(64, c.first, base, sections, nil)
 		rope.Apply(p[:64])
 		nn.RoundHalfRange(p)
 		c.pooled = append(c.pooled, p)
@@ -120,7 +124,7 @@ func (b *block) selectPositions(c *indexCache, x []float32, pos int, eps float32
 		return nil
 	}
 	q := project(b.indexQ, x)
-	rope.Prepare(64, pos, base, nil)
+	rope.PrepareMulti(64, axes, base, sections, nil)
 	for h := 0; h < 4; h++ {
 		v := q[h*128 : (h+1)*128]
 		nn.RMSNormPlain(v, b.indexQNorm, eps)

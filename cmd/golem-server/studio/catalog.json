@@ -142,7 +142,7 @@
    "id": "qwen4-35b",
    "family": "chat",
    "page_cache": true,
-   "name": "Qwen4 35B A3B (Q4_K_M), MTP drafting",
+   "name": "Qwen4 35B A3B (Q4_K_M), with vision, MTP drafting",
    "card_gb": 15,
    "notes": "35 to 48 tokens a second on an RX 9070 XT once its expert cache is warm, drafting with its MTP block; the experts the card does not hold stream from memory, which wants 32 GB",
    "licence": {
@@ -153,6 +153,8 @@
    "args": [
     "-model",
     "{dest:gguf/qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf}",
+    "-mmproj",
+    "{dest:gguf/qwen4/mmproj-Qwen4-35B-A3B-Q8_0.gguf}",
     "-assistant",
     "{dest:gguf/qwen4/mtp-Qwen4-35B-A3B-Q4_0.gguf}",
     "-vulkan"
@@ -179,6 +181,12 @@
      "dest": "gguf/qwen4/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
      "size": 4897230240,
      "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+    },
+    {
+     "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/06c1bf24df22f0045948928730f4ac8169a81f30/mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+     "dest": "gguf/qwen4/mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+     "size": 614194208,
+     "sha256": "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491"
     },
     {
      "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/06c1bf24df22f0045948928730f4ac8169a81f30/mtp-Qwen4-35B-A3B-Q4_0.gguf",

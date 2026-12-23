@@ -1809,6 +1809,7 @@ func (p *QwenPipeline) stagePass(xs [][]float32, at []QwenPlace, slots []int) ([
 		mpos[4*c+2] = uint32(at[c].W)
 		mpos[4*c+3] = 0
 		slotv[c] = uint32(sl)
+		p.stagePool(c, sl, at[c])
 		col[c] = sl
 	}
 	runs := spansOf(col)
@@ -2310,6 +2311,7 @@ func (p *QwenPipeline) setPlace(at QwenPlace) {
 	sl[0] = uint32(p.slot)
 	m := unsafe.Slice((*uint32)(unsafe.Pointer(&p.mposIn.Bytes()[0])), p.shape.width()*4)
 	m[0], m[1], m[2], m[3] = uint32(at.T), uint32(at.H), uint32(at.W), 0
+	p.stagePool(0, p.slot, at)
 }
 
 // copyPlaces carries the columns' positions, axes and slots from their host
@@ -2318,6 +2320,9 @@ func (p *QwenPipeline) copyPlaces(r *Recorder, columns int) {
 	r.Copy(p.posBuf, 0, p.posIn, 4*columns)
 	r.Copy(p.mposBuf, 0, p.mposIn, 16*columns)
 	r.Copy(p.slotBuf, 0, p.slotIn, 4*columns)
+	if p.q4 != nil && p.q4.index != nil {
+		r.Copy(p.q4.index.poolBuf, 0, p.q4.index.poolIn, 16*columns)
+	}
 }
 
 // oneRun is the runs of a one-column pass: the probes' and the prediction

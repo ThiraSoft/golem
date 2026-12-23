@@ -12,6 +12,7 @@ import (
 
 	"github.com/ThiraSoft/golem/gemma"
 	"github.com/ThiraSoft/golem/qwen35"
+	"github.com/ThiraSoft/golem/qwen4"
 )
 
 // Media is what a command drives to put a picture or a recording in a prompt.
@@ -133,6 +134,39 @@ func (g gemmaPrompt) Extras(startPos int) ([]int32, []int, [][3]int) {
 // vision encoder and no audio one.
 type qwenMedia struct{ m *qwen35.Model }
 
+// qwen4Media is Qwen4's: the same projector and the same prompt, over another
+// trunk.
+type qwen4Media struct{ m *qwen4.Model }
+
+func (v qwen4Media) CanSee() bool  { return v.m.HasVision() }
+func (v qwen4Media) CanHear() bool { return false }
+
+func (v qwen4Media) EncodeImage(data []byte) ([][]float32, error) { return v.m.EncodeImage(data) }
+
+func (v qwen4Media) EncodeAudio(data []byte) ([][]float32, error) {
+	return nil, fmt.Errorf("engine: qwen4's projector carries no audio encoder")
+}
+
+func (v qwen4Media) Prompt(tokens []int32, images, audio [][][]float32) (Prompt, error) {
+	return eyesPrompt(&v.m.Eyes, "qwen4", tokens, images, audio)
+}
+
+func (v qwen4Media) ForwardPrompt(p Prompt, startPos int) [][]float32 {
+	c := Chunk{Tokens: p.Tokens(), Embeds: p.Embeds(), Slots: make([]int, p.Len()), Positions: make([]int, p.Len())}
+	for i := range c.Positions {
+		c.Slots[i], c.Positions[i] = v.m.Slot(), startPos+i
+	}
+	_, _, c.Axes = p.Extras(startPos)
+	return v.ForwardChunk(c)
+}
+
+func (v qwen4Media) ForwardChunk(c Chunk) [][]float32 {
+	if c.Shifts != nil {
+		panic("engine: Qwen4 carries no branches, and Model.Branches says so")
+	}
+	return v.m.ForwardEmbedded(c.Tokens, c.Embeds, c.Axes, c.Slots, c.Positions)
+}
+
 func (v qwenMedia) CanSee() bool  { return v.m.HasVision() }
 func (v qwenMedia) CanHear() bool { return false }
 
@@ -143,18 +177,23 @@ func (v qwenMedia) EncodeAudio(data []byte) ([][]float32, error) {
 }
 
 func (v qwenMedia) Prompt(tokens []int32, images, audio [][][]float32) (Prompt, error) {
+	return eyesPrompt(&v.m.Eyes, "qwen35", tokens, images, audio)
+}
+
+// eyesPrompt is the prompt of both models that see with Qwen3.8's projector.
+func eyesPrompt(eyes *qwen35.Eyes, name string, tokens []int32, images, audio [][][]float32) (Prompt, error) {
 	if len(audio) > 0 {
-		return nil, fmt.Errorf("engine: qwen35's projector carries no audio encoder")
+		return nil, fmt.Errorf("engine: %s's projector carries no audio encoder", name)
 	}
 	grids := make([][2]int, len(images))
 	for i := range images {
-		g, ok := v.m.GridFor(images[i])
+		g, ok := eyes.GridFor(images[i])
 		if !ok {
 			return nil, fmt.Errorf("engine: picture %d was not encoded by this model", i)
 		}
 		grids[i] = g
 	}
-	p, err := v.m.BuildPrompt(tokens, images, grids)
+	p, err := eyes.BuildPrompt(tokens, images, grids)
 	if err != nil {
 		return nil, err
 	}
@@ -237,8 +276,16 @@ func (m *Model) OpenProjector(path string) error {
 			return m.useVisionVulkan()
 		}
 		return nil
+	case *qwen4.Model:
+		if err := inner.OpenProjector(path); err != nil {
+			return err
+		}
+		if _, blocks := m.Vulkan(); blocks {
+			return m.useVisionVulkan()
+		}
+		return nil
 	}
-	return fmt.Errorf("engine: %s cannot be given a projector; gemma4 and qwen35 can", m.Name)
+	return fmt.Errorf("engine: %s cannot be given a projector; gemma4, qwen35 and qwen4exp can", m.Name)
 }
 
 // Media answers whether this model can look or listen, and how.
@@ -254,6 +301,11 @@ func (m *Model) Media() (Media, bool) {
 			return nil, false
 		}
 		return qwenMedia{inner}, true
+	case *qwen4.Model:
+		if !inner.HasVision() {
+			return nil, false
+		}
+		return qwen4Media{inner}, true
 	}
 	return nil, false
 }

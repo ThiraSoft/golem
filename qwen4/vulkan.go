@@ -277,12 +277,14 @@ func stack(experts []expert, which int) nn.Matrix {
 
 // forwardCard runs ids through the card from pos, in passes of passWidth.
 func (m *Model) forwardCard(ids []int32, slot int, pos int) [][]float32 {
-	return m.forwardPass(ids, slot, pos, false)
+	return m.forwardPass(ids, nil, nil, slot, pos, false)
 }
 
 // forwardPass is forwardCard, and with speculative set a pass of one
-// committed token and its drafts that RestoreStateAt can undo.
-func (m *Model) forwardPass(ids []int32, slot int, pos int, speculative bool) [][]float32 {
+// committed token and its drafts that RestoreStateAt can undo. rows, when it
+// is not nil, holds a picture's row where a position has one, and grid that
+// row's place as qwen35.Prompt.Places gives it.
+func (m *Model) forwardPass(ids []int32, rows [][]float32, grid [][3]int, slot int, pos int, speculative bool) [][]float32 {
 	s := &m.slots[slot]
 	if err := m.pipe.UseSlot(slot); err != nil {
 		panic(err)
@@ -301,9 +303,19 @@ func (m *Model) forwardPass(ids []int32, slot int, pos int, speculative bool) []
 		to := min(from+width, len(ids))
 		xs := make([][]float32, to-from)
 		ples := make([][]float32, to-from)
-		positions := make([]int, to-from)
+		places := make([]vk.QwenPlace, to-from)
 		base := len(s.tokens)
 		s.tokens = append(s.tokens, ids[from:to]...)
+		for c := range places {
+			at := qwen35.Place{}
+			if rows != nil && rows[from+c] != nil {
+				at = s.axes.picture(pos+from+c, grid[from+c])
+				s.tokens[base+c] = m.imageToken
+			} else {
+				at = s.axes.text(pos + from + c)
+			}
+			places[c] = vk.QwenPlace{Pos: at.Pos, T: at.T, H: at.H, W: at.W}
+		}
 		// The n-gram table is ten gibibytes mapped from the file, and a
 		// token reads a few rows of it at random: mostly page faults to the
 		// disk. One after another they were seconds of a long prompt, so the
@@ -319,12 +331,15 @@ func (m *Model) forwardPass(ids []int32, slot int, pos int, speculative bool) []
 					if c >= to-from {
 						return
 					}
-					id := ids[from+c]
+					id := s.tokens[base+c]
 					xs[c] = make([]float32, m.cfg.Dim)
-					m.embedding.Row(int(id), xs[c])
+					if rows != nil && rows[from+c] != nil {
+						copy(xs[c], rows[from+c])
+					} else {
+						m.embedding.Row(int(id), xs[c])
+					}
 					ples[c] = make([]float32, m.ngram.Width())
 					m.ngram.Lookup(id, s.tokens[:base+c], ples[c])
-					positions[c] = pos + from + c
 				}
 			}()
 		}
@@ -332,9 +347,9 @@ func (m *Model) forwardPass(ids []int32, slot int, pos int, speculative bool) []
 		var h [][]float32
 		var err error
 		if speculative {
-			h, err = m.pipe.ForwardQwen4Speculative(xs, ples, vk.RunColumns(positions))
+			h, err = m.pipe.ForwardQwen4Speculative(xs, ples, places)
 		} else {
-			h, err = m.pipe.ForwardQwen4(xs, ples, vk.RunColumns(positions), nil)
+			h, err = m.pipe.ForwardQwen4(xs, ples, places, nil)
 		}
 		if err != nil {
 			panic(err)
@@ -359,6 +374,8 @@ func (m *Model) VulkanHead() bool  { return m.gpuHead != nil }
 func (m *Model) VulkanStack() bool { return m.pipe != nil }
 
 func (m *Model) Close() error {
+	// The tower before the device it is on.
+	m.CloseEyes()
 	if m.pipe != nil {
 		m.pipe.Close()
 		m.pipe = nil
@@ -455,11 +472,14 @@ func (m *Model) SaveCheckpoint(k int) error {
 	}
 	if m.ckLen == nil {
 		m.ckLen = make([][]int, len(m.slots))
+		m.ckAxes = make([][]axes, len(m.slots))
 	}
 	if m.ckLen[m.active] == nil {
 		m.ckLen[m.active] = make([]int, m.pipe.Checkpoints())
+		m.ckAxes[m.active] = make([]axes, m.pipe.Checkpoints())
 	}
 	m.ckLen[m.active][k] = len(m.slots[m.active].tokens)
+	m.ckAxes[m.active][k] = m.slots[m.active].axes
 	return nil
 }
 
@@ -492,5 +512,6 @@ func (m *Model) RestoreCheckpoint(k int) error {
 		return err
 	}
 	s.tokens = s.tokens[:n]
+	s.axes = m.ckAxes[m.active][k]
 	return nil
 }

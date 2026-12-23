@@ -57,20 +57,8 @@ type Model struct {
 	// which is how a Prism checkpoint's ternary head reaches the card.
 	quantHead *vk.QuantHead
 
-	// vision is nil until a projector is opened. The tower runs once per
-	// image and shares nothing with the text path.
-	// imagePadID is the vocabulary's placeholder for one row of a picture,
-	// which the engine is told rather than looks up: the vocabulary is opened
-	// beside the model and not inside it.
-	visionStartID int32
-	imagePadID    int32
-	visionEndID   int32
-
-	// grids is the shape each encoded picture came from, keyed by its first
-	// row. A row count does not say which way round a grid was.
-	grids map[*float32][2]int
-
-	vision *VisionTower
+	// Eyes is the projector, once one is opened; see eyes.go.
+	Eyes
 }
 
 func Open(path string, maxContext int) (*Model, error) {
@@ -109,10 +97,7 @@ func (m *Model) Close() error {
 	// The tower first: what it holds was allocated on the device closeVulkan
 	// is about to destroy, and a buffer freed after its device is a call into
 	// a handle that no longer names anything.
-	if m.vision != nil {
-		m.vision.Close()
-		m.vision = nil
-	}
+	m.CloseEyes()
 	m.closeVulkan()
 	if m.mtpFile != nil {
 		m.mtpFile.Close()

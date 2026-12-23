@@ -49,7 +49,7 @@ On one RX 9070 XT, every figure a benchmark in this repository:
 | | |
 | --- | --- |
 | **Text** | Gemma 4 (E2B, 12B, 26B A4B), Qwen3, Qwen3.8 27B, Qwen4 35B A3B, and Prism's ternary Bonsai 2 27B |
-| **Vision** | Gemma 4 and Qwen3.8, from a projector file |
+| **Vision** | Gemma 4, Qwen3.8 and Qwen4, from a projector file |
 | **Audio in** | Gemma 4 hears WAV, MP3 and FLAC. Voxtral Realtime writes thirteen languages as they are spoken, on the card or the processor; Kyutai STT does English and French |
 | **Audio out** | Kyutai Pocket TTS, 12 shipped models across 6 languages, and Qwen3-TTS 1.7B in ten languages. Both clone a voice from 20 seconds of audio |
 | **Images** | Krea 2 (with LoRA) and FLUX 3 Image Klein from ComfyUI's files, multi-reference, the same picture as ComfyUI |
@@ -111,7 +111,7 @@ golem-server -model Qwen3-4B-Q4_0.gguf -addr 127.0.0.1:8080 -parallel 4
 golem-cli -model Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -vulkan -context 4096 -stats
 ```
 
-Keep both shards together and pass the first one. With `-vulkan` everything but the token embedding and the n-gram lookup runs on the card. The experts that do not fit stay in system memory, behind a cache in VRAM.
+Keep both shards together and pass the first one. With `-vulkan` everything but the token embedding and the n-gram lookup runs on the card. The experts that do not fit stay in system memory, behind a cache in VRAM. Add `-mmproj mmproj-Qwen4-35B-A3B-Q8_0.gguf -image photo.png` to ask about a picture.
 
 </details>
 

@@ -45,7 +45,7 @@ type ImageSpan struct {
 // the point of writing the pair empty — the count is the tower's answer and is
 // not known when the conversation is rendered. It is gemma/visionprompt.go's
 // arrangement, for the same reason.
-func (m *Model) BuildPrompt(tokens []int32, images [][][]float32, grids [][2]int) (*Prompt, error) {
+func (m *Eyes) BuildPrompt(tokens []int32, images [][][]float32, grids [][2]int) (*Prompt, error) {
 	if len(images) != len(grids) {
 		return nil, fmt.Errorf("qwen35: %d pictures and %d grids", len(images), len(grids))
 	}
@@ -183,7 +183,7 @@ func (p *Prompt) Slice(from, to int) *Prompt {
 
 // visionMarkers are the three identifiers a picture is written with, or false
 // when the vocabulary carries none of them.
-func (m *Model) visionMarkers() (start, pad, end int32, ok bool) {
+func (m *Eyes) visionMarkers() (start, pad, end int32, ok bool) {
 	if m.visionStartID == 0 || m.imagePadID == 0 || m.visionEndID == 0 {
 		return 0, 0, 0, false
 	}
@@ -193,12 +193,12 @@ func (m *Model) visionMarkers() (start, pad, end int32, ok bool) {
 // SetVisionMarkers tells the model which identifiers stand for a picture. The
 // vocabulary is opened beside the model rather than inside it, so whoever
 // opened it is the one that knows.
-func (m *Model) SetVisionMarkers(start, pad, end int32) {
+func (m *Eyes) SetVisionMarkers(start, pad, end int32) {
 	m.visionStartID, m.imagePadID, m.visionEndID = start, pad, end
 }
 
 // HasVisionMarkers reports whether the three are known.
-func (m *Model) HasVisionMarkers() bool {
+func (m *Eyes) HasVisionMarkers() bool {
 	_, _, _, ok := m.visionMarkers()
 	return ok
 }

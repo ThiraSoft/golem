@@ -36,7 +36,7 @@ func TestIndexAndSparseAttention(t *testing.T) {
 		t.Cleanup(p.Close)
 		return p
 	}
-	prep := pipe(qwen4IndexPrepSPIRV, 7, unsafe.Sizeof(indexPrepPush{}))
+	prep := pipe(qwen4IndexPrepSPIRV, 9, unsafe.Sizeof(indexPrepPush{}))
 	score := pipe(qwen4IndexScoreSPIRV, 5, unsafe.Sizeof(indexScorePush{}))
 	sel := pipe(qwen4IndexSelectSPIRV, 3, unsafe.Sizeof(indexSelectPush{}))
 	buf := func(bytes int) *Buffer {
@@ -68,6 +68,22 @@ func TestIndexAndSparseAttention(t *testing.T) {
 	copy(kNorm.Floats(), kNormV)
 	copy(qNorm.Floats(), qNormV)
 	posB, slotB := buf(width*4), buf(width*4)
+	mposB, poolB := buf(width*16), buf(width*16)
+	// A picture of 20 by 15 from position 502 on, which starts and ends
+	// inside a pool; the text after it goes on from its longest side.
+	sections := nn.Sections{11, 11, 10, 0}
+	axes := func(p int) [4]int {
+		const start, wide, high = 502, 20, 15
+		switch {
+		case p < start:
+			return [4]int{p, p, p, 0}
+		case p < start+wide*high:
+			r := p - start
+			return [4]int{start, start + r/wide, start + r%wide, 0}
+		}
+		q := p - wide*high + wide
+		return [4]int{q, q, q, 0}
+	}
 
 	set := func(p *Pipeline, bs ...*Buffer) *Set {
 		s, err := p.NewSet(bs)
@@ -76,7 +92,7 @@ func TestIndexAndSparseAttention(t *testing.T) {
 		}
 		return s
 	}
-	setPrep := set(prep, proj, raw, pooled, kNorm, qNorm, posB, slotB)
+	setPrep := set(prep, proj, raw, pooled, kNorm, qNorm, posB, slotB, mposB, poolB)
 	setScore := set(score, proj, pooled, scores, posB, slotB)
 	setSel := set(sel, scores, mask, posB)
 
@@ -106,13 +122,13 @@ func TestIndexAndSparseAttention(t *testing.T) {
 				}
 				sum = [128]float32{}
 				nn.RMSNormPlain(k, kNormV, eps)
-				rope.Prepare(64, p-3, base, nil)
+				rope.PrepareMulti(64, axes(p-3), base, sections, nil)
 				rope.Apply(k[:64])
 				nn.RoundHalfRange(k)
 				refPools = append(refPools, k)
 			}
 			q := append([]float32(nil), row[128:]...)
-			rope.Prepare(64, p, base, nil)
+			rope.PrepareMulti(64, axes(p), base, sections, nil)
 			for h := 0; h < 4; h++ {
 				v := q[h*128 : (h+1)*128]
 				nn.RMSNormPlain(v, qNormV, eps)
@@ -122,9 +138,18 @@ func TestIndexAndSparseAttention(t *testing.T) {
 			lastPos = append(lastPos, p)
 		}
 		copy(posB.Bytes(), asBytesU32(pos))
+		mpos, pool := asU32(mposB.Bytes()), asU32(poolB.Bytes())
+		for c := 0; c < cols; c++ {
+			for i, v := range axes(from + c) {
+				mpos[4*c+i] = uint32(v)
+			}
+			for i, v := range axes((from + c) / 4 * 4) {
+				pool[4*c+i] = uint32(v)
+			}
+		}
 		clear(slotB.Bytes())
 		prog, err := d.Compile(func(r *Recorder) {
-			pp := indexPrepPush{Mode: 0, Ring: ring, MaxPools: maxPools, Eps: eps, RoPEBase: base}
+			pp := indexPrepPush{Mode: 0, Ring: ring, MaxPools: maxPools, Eps: eps, RoPEBase: base, Sections: [4]uint32{11, 11, 10, 0}}
 			r.Dispatch(setPrep, uint32(cols), unsafe.Pointer(&pp))
 			r.Barrier()
 			pp.Mode = 1

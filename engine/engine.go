@@ -405,15 +405,7 @@ func openQwen35(g *tensors.GGUF, maxContext int) (*Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The three identifiers a picture is written with. The vocabulary is opened
-	// here and not inside the engine, so this is where the engine is told.
-	if start, ok := vocab.ID(qwen35.VisionStart); ok {
-		if pad, ok := vocab.ID(qwen35.ImagePad); ok {
-			if end, ok := vocab.ID(qwen35.VisionEnd); ok {
-				inner.SetVisionMarkers(start, pad, end)
-			}
-		}
-	}
+	seesWith(vocab, &inner.Eyes)
 	tpl, from := fileTemplate(g, qwen35.NewTemplate(), qwen35.FileMedia, qwen.DeveloperAsSystem)
 	return &Model{
 		Forward: inner, Vocab: vocab, Template: tpl, TemplateFrom: from,
@@ -421,6 +413,19 @@ func openQwen35(g *tensors.GGUF, maxContext int) (*Model, error) {
 		Blocks: len(inner.Cfg.Blocks), Sampling: inner.Cfg.Sampling,
 		closer: inner,
 	}, nil
+}
+
+// seesWith tells a model's eyes the three identifiers a picture is written
+// with. The vocabulary is opened here and not inside the engine, so this is
+// where the engine is told.
+func seesWith(vocab interface{ ID(string) (int32, bool) }, eyes *qwen35.Eyes) {
+	if start, ok := vocab.ID(qwen35.VisionStart); ok {
+		if pad, ok := vocab.ID(qwen35.ImagePad); ok {
+			if end, ok := vocab.ID(qwen35.VisionEnd); ok {
+				eyes.SetVisionMarkers(start, pad, end)
+			}
+		}
+	}
 }
 
 func openQwen4(g *tensors.GGUF, maxContext int) (*Model, error) {
@@ -435,7 +440,8 @@ func openQwen4(g *tensors.GGUF, maxContext int) (*Model, error) {
 	// The file has these as control pieces: without Show the answer loses the
 	// markers the template reads calls and reasoning by.
 	vocab.Show("<tool_call>", "</tool_call>", "<think>", "</think>")
-	tpl, from := fileTemplate(g, qwen35.NewTemplate(), nil, qwen.DeveloperAsSystem)
+	seesWith(vocab, &inner.Eyes)
+	tpl, from := fileTemplate(g, qwen35.NewTemplate(), qwen35.FileMedia, qwen.DeveloperAsSystem)
 	return &Model{Forward: inner, Vocab: vocab, Template: tpl, TemplateFrom: from, Recurrent: true, Vocabulary: vocab.Size(), Blocks: 40, Sampling: sample.Defaults(), closer: inner}, nil
 }
 

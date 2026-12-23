@@ -140,12 +140,12 @@ func (m *Model) UseVisionVulkan() error {
 	if err != nil {
 		return err
 	}
-	return m.vision.UseVulkan(d)
+	return m.EyesOnVulkan(d)
 }
 
 // VisionVulkan says whether the tower is on a device and whether the whole of
 // it is resident there.
-func (m *Model) VisionVulkan() (on, resident bool) {
+func (m *Eyes) VisionVulkan() (on, resident bool) {
 	if m.vision == nil {
 		return false, false
 	}

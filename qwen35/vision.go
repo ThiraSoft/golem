@@ -1,9 +1,7 @@
 package qwen35
 
 import (
-	"bytes"
 	"fmt"
-	"math"
 
 	"github.com/ThiraSoft/golem/imageio"
 	"github.com/ThiraSoft/golem/nn"
@@ -110,37 +108,15 @@ func (v *VisionTower) Encode(im *imageio.Image) [][]float32 {
 	return v.merge(xs, len(at), s)
 }
 
-// Fit puts an image on the canvas the tower reads, the way img_tool::resize
-// does under PAD_CEIL — which is the padding style every Qwen-VL projector
-// leaves at its default, because its branch of clip.cpp sets the algorithm and
-// not the padding.
-//
-// It is not a stretch to the target. The image is scaled by whichever of the
-// two ratios is smaller, so its own shape is kept, and what is left over
-// becomes a black border with the image centred in it. Stretching instead
-// moves every pixel of a picture whose aspect ratio does not already match,
-// which is most of them.
-//
-// The scale is float32 because it is float32 there, and the ceiling is taken
-// of the product: at a ratio that lands within a rounding of a whole pixel the
-// two widths differ by one, and one column of border is one column of patches.
+// Fit stretches an image to the size the tower reads: bicubic and without a
+// border, as Qwen's own processor does and llama.cpp since. It used to be
+// bilinear with the ratio held and black around it, which is what llama.cpp did
+// before.
 func (cfg *VisionConfig) Fit(im *imageio.Image, width, height int) *imageio.Image {
 	if im.W == width && im.H == height {
 		return im
 	}
-	scale := float32(width) / float32(im.W)
-	if s := float32(height) / float32(im.H); s < scale {
-		scale = s
-	}
-	inner := min(int(math.Ceil(float64(float32(im.W)*scale))), width)
-	tall := min(int(math.Ceil(float64(float32(im.H)*scale))), height)
-	if im.W != inner || im.H != tall {
-		im = im.ResizeBilinear(inner, tall)
-	}
-	if inner == width && tall == height {
-		return im
-	}
-	return im.PadInto(width, height, [3]uint8{0, 0, 0})
+	return im.ResizeBicubic(width, height)
 }
 
 // merge folds each square of Merge by Merge patches into one row of the
@@ -165,88 +141,4 @@ func (v *VisionTower) merge(xs []float32, patches int, s *visionScratch) [][]flo
 		out[t] = row
 	}
 	return out
-}
-
-// OpenProjector maps a projector file and binds its tower to this model.
-//
-// It is an error when the file declares no vision encoder, when its projector
-// is not the one this engine implements, or when its projection does not land
-// on the model's own width — each said at open rather than left to a wrong
-// answer twenty-seven blocks later.
-func (m *Model) OpenProjector(path string) error {
-	g, err := tensors.OpenGGUF(path)
-	if err != nil {
-		return err
-	}
-	cfg, err := LoadVisionConfig(g)
-	if err != nil {
-		g.Close()
-		return err
-	}
-	if cfg.ProjDim != m.Cfg.Dim {
-		g.Close()
-		return fmt.Errorf("qwen35: the projector lands on %d, and this model is %d wide", cfg.ProjDim, m.Cfg.Dim)
-	}
-	w, err := LoadVisionWeights(g, cfg)
-	if err != nil {
-		g.Close()
-		return err
-	}
-	m.vision = &VisionTower{Cfg: cfg, W: w, file: g}
-	return nil
-}
-
-// HasVision reports whether a projector has been opened.
-func (m *Model) HasVision() bool { return m.vision != nil }
-
-// Vision is the tower, for a caller that wants its geometry.
-func (m *Model) Vision() *VisionTower { return m.vision }
-
-// EncodeImage decodes one encoded image and runs the tower over it. What comes
-// back is one row per output token, each as wide as the model's embedding.
-//
-// The grid each picture came from is kept beside the rows, because a row count
-// does not say what shape it was: two hundred and sixty rows is twenty by
-// thirteen or thirteen by twenty, and the positions differ. GridFor reads it
-// back from the rows themselves.
-//
-// It used to be a list in encoding order, cleared by every prompt. A server
-// keeps the rows of a picture it has already seen and does not encode it
-// again, so the second request with the same picture found no grid at all,
-// and one mixing a cached picture with a new one would have read the wrong
-// one's.
-func (m *Model) EncodeImage(data []byte) ([][]float32, error) {
-	if m.vision == nil {
-		return nil, fmt.Errorf("qwen35: this model was opened without a projector")
-	}
-	im, err := imageio.Decode(bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-	cfg := m.vision.Cfg
-	width, height := cfg.TargetSize(im.W, im.H)
-	rows := m.vision.Encode(im)
-	if len(rows) == 0 {
-		return rows, nil
-	}
-	if m.grids == nil || len(m.grids) >= maxGrids {
-		m.grids = map[*float32][2]int{}
-	}
-	m.grids[&rows[0][0]] = [2]int{width / cfg.Patch / cfg.Merge, height / cfg.Patch / cfg.Merge}
-	return rows, nil
-}
-
-// maxGrids bounds what the grids remember. Each entry keeps its picture's first
-// row alive, twenty kilobytes on the 27B, and a server that has been sent more
-// pictures than this has long since dropped the rows of the first ones.
-const maxGrids = 1024
-
-// GridFor is the merged grid the picture these rows were encoded from had, and
-// false for rows this model did not encode.
-func (m *Model) GridFor(rows [][]float32) ([2]int, bool) {
-	if len(rows) == 0 || len(rows[0]) == 0 {
-		return [2]int{}, false
-	}
-	g, ok := m.grids[&rows[0][0]]
-	return g, ok
 }

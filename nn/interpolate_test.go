@@ -93,3 +93,26 @@ func TestShrinkingAveragesRatherThanSamples(t *testing.T) {
 		}
 	}
 }
+
+// The corners stay the source's corners and what is between goes straight from
+// one sample to the next, whichever way the size changes.
+func TestCornersStayWhereTheyAre(t *testing.T) {
+	src := make([]float32, 5*4)
+	for y := 0; y < 4; y++ {
+		for x := 0; x < 5; x++ {
+			src[y*5+x] = float32(x) + 10*float32(y)
+		}
+	}
+	for _, to := range [][2]int{{9, 7}, {3, 2}, {5, 4}, {1, 1}} {
+		w, h := to[0], to[1]
+		got := ResizeBilinearCorners(src, 5, 4, w, h, 1)
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				want := float32(x)*4/float32(max(w-1, 1)) + 10*float32(y)*3/float32(max(h-1, 1))
+				if d := got[y*w+x] - want; d > 1e-5 || d < -1e-5 {
+					t.Errorf("%dx%d: (%d,%d) is %g, want %g", w, h, x, y, got[y*w+x], want)
+				}
+			}
+		}
+	}
+}

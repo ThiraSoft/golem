@@ -14,8 +14,12 @@ type sequence struct {
 	index      []indexCache
 	tokens     []int32
 	pleHistory [][]float32
+	axes       axes
 }
 type Model struct {
+	// Eyes is the projector, once one is opened: the tower is Qwen3.8's.
+	qwen35.Eyes
+
 	file            *tensors.GGUF
 	device          *vk.Device
 	gpuHead         *vk.QuantHead
@@ -43,6 +47,10 @@ type Model struct {
 	// SetCheckpoints.
 	checkpoints int
 	ckLen       [][]int
+	ckAxes      [][]axes
+
+	// imageToken is what a picture's row counts as in the n-grams.
+	imageToken int32
 }
 
 // mtpWeights is the prediction block: an ordinary attention block behind a
@@ -124,6 +132,13 @@ func New(g *tensors.GGUF, context int) (*Model, error) {
 	m.ngram, err = LoadNGramEmbedding(g)
 	if err != nil {
 		return nil, err
+	}
+	// A picture's rows are no tokens, and the n-grams that hold them hash the
+	// identifier the file names, or the end of text when it names none:
+	// llama.cpp's llm_graph_input_ple.
+	m.imageToken = m.ngram.eos
+	if id, err := g.Uint32("qwen4exp.ple.image_token_id"); err == nil && id != 0 {
+		m.imageToken = int32(id)
 	}
 	pleLayers, err := g.Uint32Slice("qwen4exp.ple.layers")
 	if err != nil || !slices.Equal(pleLayers, []uint32{1}) || m.ngram.Width() != 2048 || len(m.ngram.multipliers) != 3 {
@@ -244,10 +259,15 @@ func (m *Model) SetSlots(n int) error {
 	return nil
 }
 func (m *Model) UseSlot(i int)    { m.active = i }
+func (m *Model) Slot() int        { return m.active }
 func (m *Model) Slots() int       { return len(m.slots) }
 func (m *Model) SlotContext() int { return m.cfg.MaxContext }
 func (m *Model) Reset()           { m.slots[m.active] = sequence{} }
-func (m *Model) step(id int32, s *sequence, pos int) []float32 {
+
+// step runs one position on the processor. row, when it is not nil, is a
+// picture's and stands in for the token's embedding.
+func (m *Model) step(id int32, row []float32, at qwen35.Place, s *sequence) []float32 {
+	pos := at.Pos
 	if pos != len(s.tokens) || pos >= m.cfg.MaxContext {
 		panic("qwen4: invalid recurrent cache position")
 	}
@@ -259,7 +279,12 @@ func (m *Model) step(id int32, s *sequence, pos int) []float32 {
 		s.index = make([]indexCache, len(m.blocks))
 	}
 	res := make([]float32, 8192)
-	m.embedding.Row(int(id), res[:2048])
+	if row != nil {
+		copy(res, row)
+		id = m.imageToken
+	} else {
+		m.embedding.Row(int(id), res[:2048])
+	}
 	for i := 1; i < 4; i++ {
 		copy(res[i*2048:], res[:2048])
 	}
@@ -282,8 +307,7 @@ func (m *Model) step(id int32, s *sequence, pos int) []float32 {
 			stride := bc.KVHeads * bc.HeadDim
 			cache.HalfKeys = extendKV(cache.HalfKeys, stride)
 			cache.HalfValues = extendKV(cache.HalfValues, stride)
-			sel := b.selectPositions(&s.index[i], x, pos, m.cfg.Eps, &m.rope, bc.RoPEBase)
-			at := qwen35.Place{Pos: pos, T: pos, H: pos, W: pos}
+			sel := b.selectPositions(&s.index[i], x, pos, [4]int{at.T, at.H, at.W, 0}, m.cfg.Eps, &m.rope, bc.RoPEBase, m.cfg.RoPESections)
 			qwen35.ForwardSelectedAttnToken(&m.cfg, bc, &b.attention, &s.cache.Blocks[i], &m.rope, at, out, m.scratch, sel)
 		}
 		combine(res, out, inject)
@@ -298,8 +322,9 @@ func (m *Model) ForwardBatch(ids []int32, pos int) [][]float32 {
 		return m.forwardCard(ids, m.active, pos)
 	}
 	out := make([][]float32, len(ids))
+	s := &m.slots[m.active]
 	for j, id := range ids {
-		out[j] = m.step(id, &m.slots[m.active], pos+j)
+		out[j] = m.step(id, nil, s.axes.text(pos+j), s)
 	}
 	return out
 }
@@ -314,7 +339,8 @@ func (m *Model) ForwardSlots(ids []int32, slots, positions []int) [][]float32 {
 		return out
 	}
 	for j, id := range ids {
-		out[j] = m.step(id, &m.slots[slots[j]], positions[j])
+		s := &m.slots[slots[j]]
+		out[j] = m.step(id, nil, s.axes.text(positions[j]), s)
 	}
 	return out
 }

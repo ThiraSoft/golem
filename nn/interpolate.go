@@ -92,3 +92,45 @@ func triangleFilter(x float32) float32 {
 	}
 	return 1 - x
 }
+
+// ResizeBilinearCorners is ggml's bilinear resize with its corners aligned,
+// GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ALIGN_CORNERS: the first and last
+// samples of each side are the source's own, and the ones between read two
+// neighbours however much the picture shrinks. It is how Qwen's processor
+// stretches its position table, and how llama.cpp does since it stopped using
+// the antialiased one above for it.
+//
+// Channel-major, as above.
+func ResizeBilinearCorners(src []float32, srcW, srcH, dstW, dstH, channels int) []float32 {
+	step := func(dst, src int) float32 {
+		if dst > 1 && src > 1 {
+			return float32(dst-1) / float32(src-1)
+		}
+		return float32(dst) / float32(src)
+	}
+	sfW, sfH := step(dstW, srcW), step(dstH, srcH)
+	// The two samples an output reads on a side, and how far it is from the
+	// first.
+	at := func(i, n int, sf float32) (int, int, float32) {
+		x := float32(i) / sf
+		x0 := int(x)
+		x1 := min(x0+1, n-1)
+		x0 = min(x0, n-1)
+		return x0, x1, min(max(x-float32(x0), 0), 1)
+	}
+	out := make([]float32, channels*dstW*dstH)
+	for c := 0; c < channels; c++ {
+		plane := src[c*srcW*srcH : (c+1)*srcW*srcH]
+		dstPlane := out[c*dstW*dstH : (c+1)*dstW*dstH]
+		for j := 0; j < dstH; j++ {
+			y0, y1, dy := at(j, srcH, sfH)
+			for i := 0; i < dstW; i++ {
+				x0, x1, dx := at(i, srcW, sfW)
+				a, b := plane[y0*srcW+x0], plane[y0*srcW+x1]
+				e, f := plane[y1*srcW+x0], plane[y1*srcW+x1]
+				dstPlane[j*dstW+i] = a*(1-dx)*(1-dy) + b*dx*(1-dy) + e*(1-dx)*dy + f*dx*dy
+			}
+		}
+	}
+	return out
+}

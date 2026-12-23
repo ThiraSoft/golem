@@ -45,6 +45,7 @@ func TestTargetSizeIsTheSmartResize(t *testing.T) {
 	}{
 		{768, 768, 768, 768, "already aligned and inside the budget"},
 		{760, 770, 768, 768, "rounded to the nearest 32 either way"},
+		{400, 432, 384, 448, "halfway goes to the even side: 12.5 to 12, 13.5 to 14"},
 		{100, 100, 96, 96, "rounds down, still above the floor"},
 		// Aligning 16 gives 32x32, whose 1024 pixels fall under the floor of
 		// 8192 — so the min branch scales by sqrt(8192/256) and ceils, which

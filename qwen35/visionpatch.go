@@ -24,7 +24,8 @@ func (cfg *VisionConfig) TargetSize(w, h int) (int, int) {
 	minPixels := cfg.MinTokens * area
 	maxPixels := cfg.MaxTokens * area
 
-	round := func(x float64) int { return int(math.Round(x/float64(align))) * align }
+	// Halfway goes to the even side: the processor it follows is in Python.
+	round := func(x float64) int { return int(math.RoundToEven(x/float64(align))) * align }
 	ceil := func(x float64) int { return int(math.Ceil(x/float64(align))) * align }
 	floor := func(x float64) int { return int(math.Floor(x/float64(align))) * align }
 
@@ -100,7 +101,7 @@ func (cfg *VisionConfig) Positions(w *VisionWeights, cols, rows int) []float32 {
 				planes[d*cfg.PosSide*cfg.PosSide+p] = table[p*cfg.Dim+d]
 			}
 		}
-		resized := nn.ResizeBilinearAntialias(planes, cfg.PosSide, cfg.PosSide, cols, rows, cfg.Dim)
+		resized := nn.ResizeBilinearCorners(planes, cfg.PosSide, cfg.PosSide, cols, rows, cfg.Dim)
 		table = make([]float32, cfg.Dim*cols*rows)
 		for p := 0; p < cols*rows; p++ {
 			for d := 0; d < cfg.Dim; d++ {

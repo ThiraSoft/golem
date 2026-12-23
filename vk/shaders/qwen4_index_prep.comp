@@ -27,6 +27,11 @@ layout(std430, binding = 3) readonly buffer KNorm  { float kNorm[];  };
 layout(std430, binding = 4) readonly buffer QNorm  { float qNorm[];  };
 layout(std430, binding = 5) readonly buffer Pos    { uint  posv[];   };
 layout(std430, binding = 6) readonly buffer Slots  { uint  slotv[];  };
+// The rotation's axes, t, h, w and a fourth nothing reads, as in
+// qwen_attn_prep.comp: a column's own, and those of the first position of the
+// pool it stands in. Pos counts the cache; a picture is what makes them part.
+layout(std430, binding = 7) readonly buffer MPos   { uvec4 mposv[];  };
+layout(std430, binding = 8) readonly buffer PoolAt { uvec4 poolv[];  };
 
 layout(push_constant) uniform Push {
     uint mode;
@@ -34,6 +39,10 @@ layout(push_constant) uniform Push {
     uint maxPools;  // pools a slot
     float eps;
     float ropeBase;
+    uint sect0;      // the M-RoPE section widths
+    uint sect1;
+    uint sect2;
+    uint sect3;
 } p;
 
 const uint DIM  = 128u;
@@ -74,9 +83,18 @@ uint toHalf(float f) {
 
 float roundHalf(float f) { return unpackHalf2x16(toHalf(f)).x; }
 
+// axisOf is the axis pair turns by; qwen_attn_prep.comp's mropeAt.
+uint axisOf(uint pair, uvec4 at) {
+    uint sector = pair % (p.sect0 + p.sect1 + p.sect2 + p.sect3);
+    if      (sector % 3u == 1u && sector < 3u * p.sect1) return at.y;
+    else if (sector % 3u == 2u && sector < 3u * p.sect2) return at.z;
+    else if (sector % 3u == 0u && sector < 3u * p.sect0) return at.x;
+    return at.w;
+}
+
 // normTurn is nn.RMSNormPlain with a gain, then the neox rotation of the
 // first 64 dimensions at position at. Every thread holds one dimension.
-float normTurn(float v, float gain, uint at) {
+float normTurn(float v, float gain, uvec4 at) {
     uint t = gl_LocalInvocationID.x;
     float folded = subgroupAdd(v * v);
     if (subgroupElect()) partial[gl_SubgroupID] = folded;
@@ -90,7 +108,7 @@ float normTurn(float v, float gain, uint at) {
     float outv = normed;
     if (t < ROPE) {
         uint pair = t % HALF;
-        float angle = float(at) * pow(p.ropeBase, -float(pair * 2u) / float(ROPE));
+        float angle = float(axisOf(pair, at)) * pow(p.ropeBase, -float(pair * 2u) / float(ROPE));
         float c = cos(angle), s = sin(angle);
         if (t < HALF) outv = normed * c - vals[t + HALF] * s;
         else          outv = vals[t - HALF] * s + normed * c;
@@ -110,7 +128,7 @@ void main() {
         raw[(slot * p.ring + pos % p.ring) * DIM + t] = roundHalf(proj[base + t]);
         for (uint h = 0u; h < 4u; h++) {
             uint at = base + DIM + h * DIM + t;
-            float v = normTurn(proj[at], qNorm[t], pos);
+            float v = normTurn(proj[at], qNorm[t], mposv[col]);
             proj[at] = v;
         }
         return;
@@ -121,7 +139,7 @@ void main() {
     for (uint k = 0u; k < 4u; k++) {
         sum += raw[(slot * p.ring + (pos - 3u + k) % p.ring) * DIM + t];
     }
-    float v = roundHalf(normTurn(sum * 0.25, kNorm[t], pos - 3u));
+    float v = roundHalf(normTurn(sum * 0.25, kNorm[t], poolv[col]));
     vals[t] = v;
     barrier();
     if ((t & 1u) == 0u) {

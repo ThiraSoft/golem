@@ -59,6 +59,7 @@ const IndexDenseLimit = indexTopK*4 + 3
 type indexPrepPush struct {
 	Mode, Ring, MaxPools uint32
 	Eps, RoPEBase        float32
+	Sections             [4]uint32
 }
 
 type indexScorePush struct {
@@ -87,7 +88,14 @@ type qwen4Index struct {
 	proj, scores, mask                    *Buffer
 	setSelect                             *Set
 	ring, maxPools, maskWords             int
-	blocks                                map[int]*indexBlock
+
+	// poolIn and poolBuf are, a column, the axes of the first position of the
+	// pool it stands in, and starts the last four pools' of every slot: four,
+	// because a refused draft goes back into a pool after the next began.
+	poolIn, poolBuf *Buffer
+	starts          [][4]QwenPlace
+
+	blocks map[int]*indexBlock
 }
 
 type indexBlock struct {
@@ -115,7 +123,7 @@ func (p *QwenPipeline) newIndex() (*qwen4Index, error) {
 		binds int
 		push  uintptr
 	}{
-		{&x.prep, qwen4IndexPrepSPIRV, 7, unsafe.Sizeof(indexPrepPush{})},
+		{&x.prep, qwen4IndexPrepSPIRV, 9, unsafe.Sizeof(indexPrepPush{})},
 		{&x.score, qwen4IndexScoreSPIRV, 5, unsafe.Sizeof(indexScorePush{})},
 		{&x.sel, qwen4IndexSelectSPIRV, 3, unsafe.Sizeof(indexSelectPush{})},
 		{&x.sparse, qwenAttnSparseSPIRV, 8, unsafe.Sizeof(attnSparsePush{})},
@@ -139,6 +147,15 @@ func (p *QwenPipeline) newIndex() (*qwen4Index, error) {
 			return nil, err
 		}
 	}
+	if x.poolIn, err = p.d.Host(s.width()*16, bufferUsageStorage|bufferUsageTransferSrc); err != nil {
+		x.close()
+		return nil, err
+	}
+	if x.poolBuf, err = p.d.Local(s.width()*16, bufferUsageStorage|bufferUsageTransferDst); err != nil {
+		x.close()
+		return nil, err
+	}
+	x.starts = make([][4]QwenPlace, s.slots())
 	if x.setSelect, err = x.sel.NewSet([]*Buffer{x.scores, x.mask, p.posBuf}); err != nil {
 		x.close()
 		return nil, err
@@ -155,6 +172,28 @@ func (x *qwen4Index) close() {
 			pipe.Close()
 		}
 	}
+	if x.poolIn != nil {
+		x.poolIn.Close()
+	}
+	if x.poolBuf != nil {
+		x.poolBuf.Close()
+	}
+}
+
+// stagePool writes column c's pool start, once its place is known. Columns
+// come in the order of their positions, so a pool's first one is seen before
+// the others, whichever pass they are read in.
+func (p *QwenPipeline) stagePool(c, slot int, at QwenPlace) {
+	if p.q4 == nil || p.q4.index == nil {
+		return
+	}
+	x := p.q4.index
+	start := &x.starts[slot][at.Pos/4%4]
+	if at.Pos%4 == 0 {
+		*start = at
+	}
+	v := unsafe.Slice((*uint32)(unsafe.Pointer(&x.poolIn.Bytes()[0])), p.shape.width()*4)
+	v[4*c], v[4*c+1], v[4*c+2], v[4*c+3] = uint32(start.T), uint32(start.H), uint32(start.W), 0
 }
 
 // SetQwen4Indexer puts attention block i's indexer on the card and points
@@ -202,7 +241,7 @@ func (p *QwenPipeline) SetQwen4Indexer(i int, d Qwen4Indexer) error {
 	if ib.setProj, err = q.bf16.NewSet([]*Buffer{ib.w, p.normed, x.proj}); err != nil {
 		return err
 	}
-	if ib.setPrep, err = x.prep.NewSet([]*Buffer{x.proj, ib.raw, ib.pooled, ib.kNorm, ib.qNorm, p.posBuf, p.slotBuf}); err != nil {
+	if ib.setPrep, err = x.prep.NewSet([]*Buffer{x.proj, ib.raw, ib.pooled, ib.kNorm, ib.qNorm, p.posBuf, p.slotBuf, p.mposBuf, x.poolBuf}); err != nil {
 		return err
 	}
 	if ib.setScore, err = x.score.NewSet([]*Buffer{x.proj, ib.pooled, x.scores, p.posBuf, p.slotBuf}); err != nil {
@@ -232,7 +271,8 @@ func (p *QwenPipeline) recordIndex(r *Recorder, i, columns int) {
 	cols := uint32(columns)
 	p.productK(r, ib.setProj, indexRows, columns, matvecKPush{Dim: indexRows, FFN: uint32(s.Dim)})
 	r.Barrier()
-	prep := indexPrepPush{Mode: 0, Ring: uint32(x.ring), MaxPools: uint32(x.maxPools), Eps: s.Eps, RoPEBase: s.RoPEBase}
+	prep := indexPrepPush{Mode: 0, Ring: uint32(x.ring), MaxPools: uint32(x.maxPools), Eps: s.Eps, RoPEBase: s.RoPEBase,
+		Sections: [4]uint32{uint32(s.RoPESections[0]), uint32(s.RoPESections[1]), uint32(s.RoPESections[2]), uint32(s.RoPESections[3])}}
 	r.Dispatch(ib.setPrep, cols, unsafe.Pointer(&prep))
 	r.Barrier()
 	prep.Mode = 1

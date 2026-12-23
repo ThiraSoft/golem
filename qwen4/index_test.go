@@ -38,7 +38,7 @@ func TestIndexRetainsSelectedPoolsAndTail(t *testing.T) {
 	for i := range c.pooled[21] {
 		c.pooled[21][i] *= -1
 	}
-	sel := b.selectPositions(&c, x, pos, 1e-6, &rope, 1e7)
+	sel := b.selectPositions(&c, x, pos, [4]int{pos, pos, pos, 0}, 1e-6, &rope, 1e7, nn.Sections{11, 11, 10, 0})
 	if len(sel) != 2050 {
 		t.Fatalf("selected %d positions", len(sel))
 	}
