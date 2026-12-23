@@ -1,0 +1,109 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// The tower's attention for heads of seventy-two, which is every Qwen3-VL
+// tower's: vision_attn.comp's answer, a tile of queries at a time.
+//
+// That kernel takes one query a workgroup and reads every key of the picture
+// from the card's memory for it, so a picture of 2,576 patches read its keys
+// 2,576 times a head and spent 97 of a block's 103 milliseconds here. A
+// workgroup now takes thirty-two queries of one head and stages thirty-two keys
+// and their values in shared memory, where all of them meet: the online softmax
+// over tiles, as in nomic_flash.comp, which says how the lanes share it.
+//
+// Eight lanes own a query, four of the tile's keys each for the scores. A head
+// is eighteen vectors of four, so for the answer six of the eight hold three
+// each and two hold none.
+
+#define THREADS 256
+#define BR 32
+#define BC 32
+#define HD 72
+#define H4 (HD / 4)
+#define S4 (H4 + 1)
+
+layout(local_size_x = THREADS) in;
+
+layout(std430, binding = 0) readonly  buffer Q     { vec4 q[];     };
+layout(std430, binding = 1) readonly  buffer K     { vec4 k[];     };
+layout(std430, binding = 2) readonly  buffer QKV   { vec4 qkv[];   };
+layout(std430, binding = 3) writeonly buffer MIXED { vec4 mixed[]; };
+
+layout(push_constant) uniform Push {
+    uint patches;
+    uint dim;
+    uint head;
+    float scale;
+} p;
+
+shared vec4 sq[BR * S4];
+shared vec4 sk[BC * S4];
+shared vec4 sv[BC * S4];
+shared float sp[BR * (BC + 1)];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint r = t >> 3, l = t & 7u;
+    uint q0 = gl_WorkGroupID.x * uint(BR);
+    uint dim4 = p.dim / 4u;
+    uint off4 = gl_WorkGroupID.y * uint(H4);
+
+    for (uint e = t; e < uint(BR * H4); e += uint(THREADS)) {
+        uint row = e / uint(H4), d = e % uint(H4);
+        sq[row * uint(S4) + d] = (q0 + row < p.patches) ? q[(q0 + row) * dim4 + off4 + d] : vec4(0.0);
+    }
+
+    float m = -1.0e30, total = 0.0;
+    vec4 acc[3];
+    [[unroll]] for (uint i = 0u; i < 3u; i++) acc[i] = vec4(0.0);
+    bool holds = l * 3u < uint(H4);
+
+    for (uint c0 = 0u; c0 < p.patches; c0 += uint(BC)) {
+        barrier();
+        for (uint e = t; e < uint(BC * H4); e += uint(THREADS)) {
+            uint row = e / uint(H4), d = e % uint(H4);
+            uint key = c0 + row;
+            bool live = key < p.patches;
+            sk[row * uint(S4) + d] = live ? k[key * dim4 + off4 + d] : vec4(0.0);
+            sv[row * uint(S4) + d] = live ? qkv[key * 3u * dim4 + 2u * dim4 + off4 + d] : vec4(0.0);
+        }
+        barrier();
+
+        float s[4];
+        float peak = -1.0e30;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uint kk = l * 4u + j;
+            float d = 0.0;
+            [[unroll]] for (uint i = 0u; i < uint(H4); i++) d += dot(sq[r * uint(S4) + i], sk[kk * uint(S4) + i]);
+            s[j] = (c0 + kk < p.patches) ? d * p.scale : -1.0e30;
+            peak = max(peak, s[j]);
+        }
+        float mine  = max(m, subgroupClusteredMax(peak, 8u));
+        float bring = exp(m - mine);
+        float sum = 0.0;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uint kk = l * 4u + j;
+            float e = (c0 + kk < p.patches) ? exp(s[j] - mine) : 0.0;
+            sp[r * uint(BC + 1) + kk] = e;
+            sum += e;
+        }
+        total = total * bring + subgroupClusteredAdd(sum, 8u);
+        m = mine;
+        barrier();
+
+        if (holds) {
+            [[unroll]] for (uint i = 0u; i < 3u; i++) acc[i] *= bring;
+            for (uint kk = 0u; kk < uint(BC); kk++) {
+                float w = sp[r * uint(BC + 1) + kk];
+                [[unroll]] for (uint i = 0u; i < 3u; i++) acc[i] += w * sv[kk * uint(S4) + l * 3u + i];
+            }
+        }
+    }
+
+    if (holds && q0 + r < p.patches) {
+        uint at = (q0 + r) * dim4 + off4 + l * 3u;
+        [[unroll]] for (uint i = 0u; i < 3u; i++) mixed[at + i] = acc[i] / total;
+    }
+}

@@ -31,6 +31,7 @@ import (
 //go:generate glslc -O --target-env=vulkan1.1 -fshader-stage=compute shaders/vision_gemm.comp -o shaders/vision_gemm.spv
 //go:generate glslc -O --target-env=vulkan1.1 -fshader-stage=compute shaders/vision_rope.comp -o shaders/vision_rope.spv
 //go:generate glslc -O --target-env=vulkan1.1 -fshader-stage=compute shaders/vision_attn.comp -o shaders/vision_attn.spv
+//go:generate glslc -O --target-env=vulkan1.1 -fshader-stage=compute shaders/vision_flash.comp -o shaders/vision_flash.spv
 //go:generate glslc -O --target-env=vulkan1.1 -fshader-stage=compute shaders/vision_act.comp -o shaders/vision_act.spv
 
 //go:embed shaders/vision_norm.spv
@@ -45,12 +46,22 @@ var visionRopeSPIRV []byte
 //go:embed shaders/vision_attn.spv
 var visionAttnSPIRV []byte
 
+//go:embed shaders/vision_flash.spv
+var visionFlashSPIRV []byte
+
 //go:embed shaders/vision_act.spv
 var visionActSPIRV []byte
 
 // visionMaxHead is the head width shaders/vision_attn.comp is written for: one
 // lane an element of the accumulator, and a workgroup of that many lanes.
 const visionMaxHead = 128
+
+// visionFlashHead is the head width shaders/vision_flash.comp is written for,
+// and visionFlashTile the queries one of its workgroups answers.
+const (
+	visionFlashHead = 72
+	visionFlashTile = 32
+)
 
 // VisionShape is the projector's geometry.
 type VisionShape struct {
@@ -214,7 +225,11 @@ func NewVisionPipeline(d *Device, s VisionShape) (*VisionPipeline, error) {
 		p.Close()
 		return nil, err
 	}
-	if p.attnPipe, err = d.NewPipeline(visionAttnSPIRV, 4, uint32(unsafe.Sizeof(visionAttnPush{}))); err != nil {
+	attn := visionAttnSPIRV
+	if s.HeadDim == visionFlashHead {
+		attn = visionFlashSPIRV
+	}
+	if p.attnPipe, err = d.NewPipeline(attn, 4, uint32(unsafe.Sizeof(visionAttnPush{}))); err != nil {
 		p.Close()
 		return nil, err
 	}
@@ -557,6 +572,14 @@ func (p *VisionPipeline) act(r *Recorder, set *Set, count int, op uint32) {
 	r.Dispatch(set, uint32((count+255)/256), unsafe.Pointer(&push))
 }
 
+func (p *VisionPipeline) attention(r *Recorder, push visionAttnPush) {
+	columns := push.patches
+	if p.s.HeadDim == visionFlashHead {
+		columns = (columns + visionFlashTile - 1) / visionFlashTile
+	}
+	r.DispatchColumns(p.sc.attn, columns, uint32(p.s.Heads), unsafe.Pointer(&push))
+}
+
 // tap keeps one waypoint of a traced block.
 func (p *VisionPipeline) tap(r *Recorder, name string, src *Buffer, patches int) {
 	if p.trace == nil {
@@ -598,7 +621,7 @@ func (p *VisionPipeline) recordBlock(r *Recorder, i, patches int) {
 		patches: uint32(patches), dim: uint32(s.Dim), head: uint32(s.HeadDim),
 		scale: float32(1 / math.Sqrt(float64(s.HeadDim))),
 	}
-	r.DispatchColumns(sc.attn, uint32(patches), uint32(s.Heads), unsafe.Pointer(&attn))
+	p.attention(r, attn)
 	r.Barrier()
 
 	p.gemm(r, sc.gO, i, &b.o, patches)
