@@ -128,8 +128,8 @@ low-noise steps, from a sigma of 0.83, did not take away.
 
 `Request.Preview` makes it at 0.6 of the size each way with the self
 attention in eight bits (`vk.K2.WanAttn8`, SageAttention 2's way: int8
-scores with the keys less their mean, fp8 values and probabilities; 173 ms a
-block where fp16 takes 224, a call 1 to 3% off ComfyUI's): 38 s a clip of
+scores with the keys less their mean, fp8 values and probabilities; 128 ms a
+block where fp16 takes 226, a call 1 to 3% off ComfyUI's): 38 s a clip of
 832 × 480 asked for. One expert alone was quicker and worse (the low-noise
 one zooms in and loses the face, the high-noise one burns the picture), and
 keeping both between clips is past the driver's 16 GB of GTT.

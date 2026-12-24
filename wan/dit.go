@@ -133,7 +133,7 @@ type DiT struct {
 	ignore []string
 
 	lora *loraState
-	// Attn8 runs the self attention in eight bits (vk.K2.WanAttn8): 22%
+	// Attn8 runs the self attention in eight bits (vk.K2.WanAttn8): 43%
 	// quicker, 1 to 3% off a call.
 	Attn8 bool
 	// paramAt is where each small tensor sits in the parameters, and base

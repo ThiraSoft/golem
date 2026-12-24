@@ -55,9 +55,8 @@ type wanFlash8Push struct {
 var NoFloat8Attention = os.Getenv("GOLEM_WAN_FP16_ATTN") != ""
 
 // WanAttn8 records a's attention, one sequence of heads of 128, in eight bits.
-// At 832 × 480 and 81 frames (32 760 tokens, 40 heads) it takes 173 ms where
-// the fp16 one takes 224: the softmax, not the matrix cores, is most of it
-// now. A call of the DiT comes out 1 to 3% off ComfyUI's where fp16 is 0.1%,
+// At 832 × 480 and 81 frames (32 760 tokens, 40 heads) it takes 128 ms where
+// the fp16 one takes 226 (TestWanAttn8Throughput). A call of the DiT comes out 1 to 3% off ComfyUI's where fp16 is 0.1%,
 // half of it from the values in fp8 (in fp16 beside int8 scores it was
 // slower than fp16 throughout).
 // (shaders/wan_kv8.comp, shaders/wan_flash8.comp): the keys

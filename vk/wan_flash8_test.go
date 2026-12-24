@@ -2,6 +2,8 @@ package vk
 
 import (
 	_ "embed"
+	"math"
+	"math/rand"
 	"testing"
 )
 
@@ -78,6 +80,51 @@ func TestWanFlash8Layout(t *testing.T) {
 			row, col := (lane/16)*8+i, lane%16
 			if got != row*16+col {
 				t.Fatalf("B lane %d element %d is (%d, %d), want (%d, %d)", lane, i, got/16, got%16, row, col)
+			}
+		}
+	}
+}
+
+// TestWanAttn8 holds the eight-bit attention to the attention in float64,
+// at lengths that end inside a tile of keys, a workgroup of queries and a
+// workgroup of the packing.
+func TestWanAttn8(t *testing.T) {
+	r := rand.New(rand.NewSource(3))
+	for _, n := range []int{512, 777, 1100, 2048} {
+		for _, amp := range []float32{1, 2} {
+			const heads, w = 2, 2 * 128
+			mem := randomFloats(r, 4*n*w, amp)
+			// A mean on the keys, which the packing takes off.
+			for i := n * w; i < 2*n*w; i++ {
+				mem[i] += float32(i % 128 % 3)
+			}
+			a := K2Attn{Q: 0, QStride: w, K: uint32(n * w), KStride: w, V: uint32(2 * n * w), VStride: w, O: uint32(3 * n * w), OStride: w,
+				Queries: uint32(n), Keys: uint32(n), Group: 1, Scale: float32(1 / math.Sqrt(128)), Heads: heads, Seqs: 1, HeadDim: 128}
+			want := attention(a, mem)[3*n*w:]
+			k := newK2(t, len(mem), nil)
+			if !k.d.float8 {
+				t.Skip("no fp8 matrix cores")
+			}
+			k.ReserveAttention(n, heads)
+			k.Write(0, mem)
+			run(t, k, func(rec *Recorder) {
+				if !k.WanAttn8(rec, a) {
+					t.Fatal("not taken")
+				}
+			})
+			got, err := k.Read(3*n*w, n*w)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var e, s float64
+			for i := range got {
+				d := float64(got[i] - want[i])
+				e, s = e+d*d, s+float64(want[i])*float64(want[i])
+			}
+			off := math.Sqrt(e / s)
+			t.Logf("%d tokens, amplitude %v: %.2f%% rms off", n, amp, 100*off)
+			if !(off < 0.05) {
+				t.Errorf("%d tokens, amplitude %v: %.2f%% rms off, want under 5%%", n, amp, 100*off)
 			}
 		}
 	}
