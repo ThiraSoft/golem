@@ -31,6 +31,7 @@ function mount({ output, bar, settings }) {
   const progress = el("progress", { max: 1, value: 0, hidden: true });
   const negative = el("textarea", { id: "vid-negative", rows: 2, placeholder: "Wan's own when empty" });
   const size = choiceGrid(sizes, "832x480");
+  const attention = choiceGrid([{ value: "int8", label: "8 bits", sub: "quicker" }, { value: "fp16", label: "FP16", sub: "ComfyUI's" }], "int8");
   const frames = el("input", { id: "vid-frames", type: "number", min: 5, max: 161, step: 4, value: DEFAULTS.frames });
   const fps = el("input", { id: "vid-fps", type: "number", min: 1, max: 60, value: DEFAULTS.fps });
   const steps = el("input", { id: "vid-steps", type: "number", min: 1, max: 50, value: DEFAULTS.steps });
@@ -42,7 +43,7 @@ function mount({ output, bar, settings }) {
   frames.addEventListener("input", showLength);
   fps.addEventListener("input", showLength);
   showLength();
-  made.append(empty("No video yet", "Give a start picture and say what happens, then Make. Five seconds take about two minutes on an RX 9070 XT."));
+  made.append(empty("No video yet", "Give a start picture and say what happens, then Make. Five seconds take about a minute and a half on an RX 9070 XT."));
 
   go.addEventListener("click", async () => {
     if (busy || !chosenModel("video")) return;
@@ -50,7 +51,8 @@ function mount({ output, bar, settings }) {
     if (!picture) { made.replaceChildren(el("p", { class: "error" }, "A start picture is needed.")); return; }
     if (!prompt.value.trim()) { prompt.focus(); return; }
     const params = { prompt: prompt.value.trim(), negative_prompt: negative.value.trim(), size: size.get(),
-      frames: +frames.value || DEFAULTS.frames, fps: +fps.value || DEFAULTS.fps, steps: +steps.value || DEFAULTS.steps, cfg: +cfg.value };
+      frames: +frames.value || DEFAULTS.frames, fps: +fps.value || DEFAULTS.fps, steps: +steps.value || DEFAULTS.steps, cfg: +cfg.value,
+      attn8: attention.get() === "int8" };
     if (seed.value !== "") params.seed = +seed.value;
     if (!params.negative_prompt) delete params.negative_prompt;
     if (lora.get().length) params.loras = lora.get();
@@ -96,6 +98,7 @@ function mount({ output, bar, settings }) {
     card("Video", el("div", { class: "field" }, el("label", {}, "Size"), size.el),
       el("div", { class: "fields" }, field("Frames", frames), field("Frames a second", fps)), length,
       el("div", { class: "fields" }, field("Steps", steps), field("CFG", cfg)), field("Seed", seed)),
+    card("Attention", el("p", { class: "empty" }, "In 8 bits a clip takes about 15 % less time on an RX 9070 XT, 1 to 3 % off a step of FP16's."), attention.el),
     lora.el, card("Negative prompt", negative));
 
   filler = (p, inputs) => {
@@ -105,6 +108,7 @@ function mount({ output, bar, settings }) {
     frames.value = p.frames || DEFAULTS.frames; fps.value = p.fps || DEFAULTS.fps;
     steps.value = p.steps || DEFAULTS.steps; cfg.value = p.cfg ?? DEFAULTS.cfg;
     seed.value = p.seed ?? "";
+    attention.set(p.attn8 ? "int8" : "fp16");
     if (inputs.image) start.set(inputs.image);
     lora.set(p.loras || []);
     showLength();
