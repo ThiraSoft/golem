@@ -183,7 +183,7 @@ const aheadIdle = 3 * time.Minute
 var NoReadAhead = os.Getenv("GOLEM_WAN_NO_AHEAD") != ""
 
 // readAhead starts reading path into system memory, unless it is already.
-func (p *Pipeline) readAhead(path string) {
+func (p *Pipeline) readAhead(path string, reserve int64) {
 	if NoReadAhead {
 		return
 	}
@@ -200,7 +200,7 @@ func (p *Pipeline) readAhead(path string) {
 	// encoder's) goes back first, or it counts against the room.
 	runtime.GC()
 	debug.FreeOSMemory()
-	p.ahead = readImage(path)
+	p.ahead = readImage(path, reserve)
 	if debugJoin {
 		var have int64
 		if p.ahead != nil {
@@ -208,6 +208,24 @@ func (p *Pipeline) readAhead(path string) {
 		}
 		fmt.Fprintf(os.Stderr, "read ahead %s: %d MB, %d MB left\n", filepath.Base(path), have>>20, memAvailable()>>20)
 	}
+}
+
+// fitAhead gives back what of the expert held in memory stands in the way of
+// reserve bytes about to be asked for.
+func (p *Pipeline) fitAhead(reserve int64) {
+	p.aheadMu.Lock()
+	defer p.aheadMu.Unlock()
+	avail := int64(memAvailable())
+	if p.ahead == nil || avail == 0 {
+		return
+	}
+	have := aheadRoom(p.ahead.have, avail+p.ahead.have, reserve)
+	if have == 0 {
+		p.ahead.free()
+		p.ahead = nil
+		return
+	}
+	p.ahead.trim(have)
 }
 
 // takeAhead hands over path's image, read or being read, or nil.
@@ -582,7 +600,18 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 		}(loras[e], files)
 		return nil
 	}
+	loraRoom := func(e int) int64 {
+		files, err := p.loraFiles(r, e)
+		if err != nil {
+			return 0 // readLoRAs says it
+		}
+		return loraMemory(files)
+	}
 	if len(experts) > 0 {
+		// The expert held since the last clip was measured before anything
+		// else took memory: it and the LoRAs together pushed the system
+		// into its swap for minutes.
+		p.fitAhead(loraRoom(experts[0]))
 		if err := readLoRAs(experts[0], nil); err != nil {
 			return tm, err
 		}
@@ -608,7 +637,7 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 	// The first expert reads while the start image is encoded: during the
 	// prompt it would share the disk with the text encoder.
 	if len(experts) > 0 {
-		p.readAhead(expertPath(experts[0]))
+		p.readAhead(expertPath(experts[0]), loraRoom(experts[0]))
 	}
 
 	// The conditioning video: the start frame, then grey.
@@ -729,22 +758,12 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 		// Leave the usual schedule for large LoRA combinations or tight RAM.
 		var nearEnd func()
 		if expert == 0 && len(experts) > 1 && img != nil && !r.SVI && len(r.LoRAs) == 0 {
-			nearEnd = func() { p.tryNext(p.o.Low) }
+			nearEnd = func() { p.tryNext(p.o.Low, loraRoom(1)) }
 		}
 		m, err := openDiT(p.d, path, "", img, plane/4, ditReserve, rank, nearEnd)
 		img.free()
 		if err != nil {
 			return tm, err
-		}
-		// The next expert reads while this one samples: the low-noise one,
-		// or the high-noise one of a clip that goes on from this.
-		if expert == 0 && len(experts) > 1 {
-			if err := readLoRAs(1, func() { p.readAhead(p.o.Low) }); err != nil {
-				m.Close()
-				return tm, err
-			}
-		} else {
-			p.readAhead(expertPath(experts[0]))
 		}
 		if c := loras[expert]; c != nil {
 			got := <-c
@@ -762,6 +781,18 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 				m.Close()
 				return tm, err
 			}
+		}
+		// The next expert reads while this one samples: the low-noise one,
+		// or the high-noise one of a clip that goes on from this, with room
+		// left for that clip's LoRAs. Only now that this one's LoRAs are
+		// out of system memory.
+		if expert == 0 && len(experts) > 1 {
+			if err := readLoRAs(1, func() { p.readAhead(p.o.Low, 0) }); err != nil {
+				m.Close()
+				return tm, err
+			}
+		} else {
+			p.readAhead(expertPath(experts[0]), loraRoom(experts[0]))
 		}
 		m.Attn8 = r.Preview || r.Attn8
 		tm.Load += time.Since(tl)
@@ -928,8 +959,28 @@ func (p *Pipeline) Generate(r Request, emit func(i int, frame *image.NRGBA) erro
 	return tm, err
 }
 
+// loraMemory is the system memory putting files on an expert takes: their
+// fp16 values as floats, twice the files, and the fp16 copy the card gets.
+func loraMemory(files []loraFile) int64 {
+	var n int64
+	for _, f := range files {
+		if st, err := os.Stat(f.path); err == nil {
+			n += 3 * st.Size()
+		}
+	}
+	return n
+}
+
+// combining is held while LoRAs are read, for the collector's setting.
+var combining sync.Mutex
+
 // combineFiles reads LoRA files and puts them together at their strengths.
 func combineFiles(files []loraFile) (*LoRA, error) {
+	// Gigabytes of floats: at Go's usual pace the heap would grow to twice
+	// what is live before the garbage among them is collected.
+	combining.Lock()
+	defer combining.Unlock()
+	defer debug.SetGCPercent(debug.SetGCPercent(20))
 	ls := make([]*LoRA, len(files))
 	ss := make([]float32, len(files))
 	for i, f := range files {
@@ -942,7 +993,7 @@ func combineFiles(files []loraFile) (*LoRA, error) {
 	if len(ls) == 1 && ss[0] == 1 {
 		return ls[0], nil
 	}
-	l, err := Combine(ls, ss)
+	l, err := combine(ls, ss, true)
 	ls = nil
 	runtime.GC()
 	return l, err

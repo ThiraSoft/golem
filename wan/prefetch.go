@@ -50,28 +50,40 @@ const prefetchMargin = 3 << 30
 const prefetchMin = 1 << 30
 
 // tryNext requires space for the whole next expert, plus the normal
-// margin for streamed blocks and another 1.5 GiB for the next LightX2V LoRA.
+// margin for streamed blocks and reserve for the next expert's LoRAs.
 // Otherwise readLoRAs will start it after the first expert is loaded.
-func (p *Pipeline) tryNext(path string) {
+func (p *Pipeline) tryNext(path string, reserve int64) {
 	st, err := os.Stat(path)
-	if err == nil && int64(memAvailable()) >= st.Size()+prefetchMargin+(1536<<20) {
-		p.readAhead(path)
+	if err == nil && int64(memAvailable()) >= st.Size()+prefetchMargin+reserve {
+		p.readAhead(path, reserve)
 	}
 }
 
+// aheadRoom is how much of a file of size bytes to hold in memory when avail
+// bytes are free and reserve of them are wanted for something else; 0 when
+// that is not worth it. An avail of 0 is unknown, and takes the whole file.
+func aheadRoom(size, avail, reserve int64) int64 {
+	have := size
+	if avail > 0 {
+		have = min(have, avail-prefetchMargin-reserve)
+	}
+	if have < prefetchMin {
+		return 0
+	}
+	return have
+}
+
 // readImage starts reading path, as much of it as the system has room for,
-// or returns nil when the file is not there or the room is too little.
-func readImage(path string) *fileImage {
+// less reserve, or returns nil when the file is not there or the room is too
+// little.
+func readImage(path string, reserve int64) *fileImage {
 	st, err := os.Stat(path)
 	if err != nil {
 		return nil
 	}
 	size := st.Size()
-	have := size
-	if avail := int64(memAvailable()); avail > 0 {
-		have = min(have, avail-prefetchMargin)
-	}
-	if have < prefetchMin {
+	have := aheadRoom(size, int64(memAvailable()), reserve)
+	if have == 0 {
 		return nil
 	}
 	return startRead(path, size, have)
@@ -147,6 +159,18 @@ func (img *fileImage) free() {
 		syscall.Munmap(img.buf)
 		img.buf = nil
 	}
+}
+
+// trim keeps the image's first have bytes and gives the rest back, which is
+// then read from the disk.
+func (img *fileImage) trim(have int64) {
+	have = max(have, 0) &^ (directAlign - 1)
+	if have >= img.have {
+		return
+	}
+	<-img.done
+	img.have = have
+	syscall.Madvise(img.buf[have:], syscall.MADV_DONTNEED)
 }
 
 // bytes is the file's bytes from off, n of them, or nil when they were not

@@ -19,10 +19,12 @@ type fileImage struct {
 	have int64
 }
 
-func (*Pipeline) tryNext(string) {}
-func memAvailable() uint64       { return 0 }
+func (*Pipeline) tryNext(string, int64) {}
+func memAvailable() uint64              { return 0 }
+func aheadRoom(size, _, _ int64) int64  { return size }
 
-func readImage(string) *fileImage            { return nil }
+func readImage(string, int64) *fileImage     { return nil }
+func (*fileImage) trim(int64)                {}
 func (*fileImage) free()                     {}
 func (*fileImage) bytes(off, n int64) []byte { return nil }
 func newDirectReaderFrom(m *tensors.Model, _ *fileImage) (*directReader, error) {

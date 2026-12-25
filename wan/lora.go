@@ -385,6 +385,13 @@ func (l *LoRA) Rank() int {
 // for every product any of them changes, their A's stacked and their B's
 // side by side, each B times its strength and its alpha. The ranks add up.
 func Combine(ls []*LoRA, strengths []float32) (*LoRA, error) {
+	return combine(ls, strengths, false)
+}
+
+// combine is Combine; with take, each LoRA gives its matrices up as they are
+// copied, so that the parts and the whole are never both in memory: two
+// LoRAs of rank 128 are 5 GB as floats.
+func combine(ls []*LoRA, strengths []float32, take bool) (*LoRA, error) {
 	if len(ls) != len(strengths) || len(ls) == 0 {
 		return nil, fmt.Errorf("wan: %d LoRAs and %d strengths", len(ls), len(strengths))
 	}
@@ -427,6 +434,9 @@ func Combine(ls []*LoRA, strengths []float32) (*LoRA, error) {
 				}
 			}
 			cd.a, cd.b, cd.rank = a, b, rank
+			if take {
+				delete(l.deltas, target)
+			}
 		}
 	}
 	return c, nil
